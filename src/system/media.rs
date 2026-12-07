@@ -14,12 +14,39 @@ pub struct MediaPlayer {
     pub title: String,
     /// Local path of the album art (downloaded and cached if the player reports a URL).
     pub art: Option<PathBuf>,
+    /// Playback position and track length in microseconds (0 when unknown).
+    pub position_us: u64,
+    pub length_us: u64,
 }
 
 impl MediaPlayer {
     pub fn is_playing(&self) -> bool {
         self.status.eq_ignore_ascii_case("playing")
     }
+
+    /// Same player showing the same track in the same state (ignoring playback position).
+    pub fn same_card(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.status == other.status
+            && self.artist == other.artist
+            && self.title == other.title
+            && self.art == other.art
+    }
+
+    /// Playback progress in `0.0..=1.0` (0 when the length is unknown).
+    pub fn progress(&self) -> f64 {
+        if self.length_us == 0 {
+            0.0
+        } else {
+            (self.position_us as f64 / self.length_us as f64).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Formats microseconds as `m:ss`.
+pub fn format_time(us: u64) -> String {
+    let s = us / 1_000_000;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 fn art_cache_dir() -> PathBuf {
@@ -61,10 +88,19 @@ fn resolve_art(url: &str) -> Option<PathBuf> {
     Some(dest)
 }
 
-/// Lists players that are currently playing or paused (playing first). May block on network
-/// for album art, so call it off the UI thread.
+/// Lists players that are currently playing or paused (ordered by id), with album art.
+/// May block on network for art, so call it off the UI thread.
 pub fn list_players() -> Vec<MediaPlayer> {
-    let fmt = "{{playerName}}\t{{status}}\t{{artist}}\t{{title}}\t{{mpris:artUrl}}\t{{playerInstance}}";
+    query_players(true)
+}
+
+/// Same as [`list_players`] but never touches the network (no album art).
+pub fn list_players_basic() -> Vec<MediaPlayer> {
+    query_players(false)
+}
+
+fn query_players(with_art: bool) -> Vec<MediaPlayer> {
+    let fmt = "{{playerName}}\t{{status}}\t{{artist}}\t{{title}}\t{{mpris:artUrl}}\t{{playerInstance}}\t{{position}}\t{{mpris:length}}";
     let Ok(out) = run_cmd("playerctl", &["-a", "metadata", "--format", fmt]) else {
         return Vec::new();
     };
@@ -72,7 +108,7 @@ pub fn list_players() -> Vec<MediaPlayer> {
         .lines()
         .filter_map(|line| {
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() < 6 {
+            if f.len() < 8 {
                 return None;
             }
             let status = f[1].trim().to_string();
@@ -88,12 +124,25 @@ pub fn list_players() -> Vec<MediaPlayer> {
                 status,
                 artist: f[2].trim().to_string(),
                 title,
-                art: resolve_art(f[4]),
+                art: if with_art { resolve_art(f[4]) } else { None },
+                position_us: f[6].trim().parse().unwrap_or(0),
+                length_us: f[7].trim().parse().unwrap_or(0),
             })
         })
         .collect();
-    players.sort_by_key(|p| !p.is_playing());
+    // Stable order (callers decide how to present it) so lists never reshuffle on pause/play.
+    players.sort_by(|a, b| a.id.cmp(&b.id));
     players
+}
+
+/// Seeks relative to the current position (`secs` may be negative).
+pub fn seek(player_id: &str, secs: i32) -> Result<(), String> {
+    let arg = if secs >= 0 {
+        format!("{secs}+")
+    } else {
+        format!("{}-", -secs)
+    };
+    run_cmd("playerctl", &["-p", player_id, "position", &arg]).map(|_| ())
 }
 
 /// Sends `play-pause`, `next` or `previous` to a specific player.

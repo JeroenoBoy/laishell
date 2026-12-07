@@ -80,7 +80,7 @@ pub fn resolve_theme(config: &Config, name: &str) -> NamedTheme {
 }
 
 pub fn builtin_themes() -> Vec<NamedTheme> {
-    vec![
+    let mut themes = vec![
         NamedTheme {
             name: "laios".to_string(),
             description: "Quickshell LaiOS palette (#111122, #222233, #ccccff)".to_string(),
@@ -213,6 +213,116 @@ pub fn builtin_themes() -> Vec<NamedTheme> {
             },
             is_custom: false,
         },
+    ];
+    themes.extend(extra_themes());
+    themes
+}
+
+/// Compact constructor for presets: `[bg, bg_alt, surface, border, fg, fg_muted, accent, accent2, success, warning, danger]`.
+fn preset(name: &str, description: &str, c: [&str; 11], radius: u32) -> NamedTheme {
+    NamedTheme {
+        name: name.to_string(),
+        description: description.to_string(),
+        palette: ThemePalette {
+            bg: c[0].to_string(),
+            bg_alt: c[1].to_string(),
+            surface: c[2].to_string(),
+            border: c[3].to_string(),
+            fg: c[4].to_string(),
+            fg_muted: c[5].to_string(),
+            accent: c[6].to_string(),
+            accent2: c[7].to_string(),
+            success: c[8].to_string(),
+            warning: c[9].to_string(),
+            danger: c[10].to_string(),
+            bar_opacity: 0.92,
+            overlay_opacity: 0.80,
+            radius,
+        },
+        is_custom: false,
+    }
+}
+
+fn extra_themes() -> Vec<NamedTheme> {
+    vec![
+        preset(
+            "dracula",
+            "Dark purple with vivid pink, cyan and green accents",
+            ["#282a36", "#21222c", "#44475a", "#6272a4", "#f8f8f2", "#bd93f9", "#bd93f9", "#8be9fd", "#50fa7b", "#f1fa8c", "#ff5555"],
+            10,
+        ),
+        preset(
+            "onedark-vivid",
+            "One Dark with saturated, high-chroma accents",
+            ["#282c34", "#21252b", "#353b45", "#4b5263", "#abb2bf", "#7f848e", "#61afef", "#2bbac5", "#89ca78", "#e5c07b", "#ef596f"],
+            8,
+        ),
+        preset(
+            "onedark",
+            "Atom One Dark: balanced slate with soft blue and green",
+            ["#282c34", "#21252b", "#3e4451", "#4b5263", "#abb2bf", "#5c6370", "#61afef", "#56b6c2", "#98c379", "#e5c07b", "#e06c75"],
+            8,
+        ),
+        preset(
+            "solarized-dark",
+            "Ethan Schoonover's low-contrast teal classic",
+            ["#002b36", "#073642", "#0f4552", "#586e75", "#93a1a1", "#657b83", "#268bd2", "#2aa198", "#859900", "#b58900", "#dc322f"],
+            6,
+        ),
+        preset(
+            "solarized-light",
+            "Warm paper-white light variant of Solarized",
+            ["#fdf6e3", "#eee8d5", "#e4dcc3", "#93a1a1", "#073642", "#657b83", "#268bd2", "#2aa198", "#859900", "#b58900", "#dc322f"],
+            6,
+        ),
+        preset(
+            "everforest",
+            "Comfortable green-tinted forest palette",
+            ["#2d353b", "#232a2e", "#3d484d", "#475258", "#d3c6aa", "#859289", "#a7c080", "#83c092", "#a7c080", "#dbbc7f", "#e67e80"],
+            10,
+        ),
+        preset(
+            "ayu-mirage",
+            "Muted dusk blue with warm orange highlights",
+            ["#1f2430", "#1a1f29", "#2d3640", "#3d4752", "#cccac2", "#707a8c", "#ffcc66", "#73d0ff", "#87d96c", "#ffa759", "#f28779"],
+            8,
+        ),
+        preset(
+            "github-dark",
+            "GitHub's dark default: neutral gray with blue links",
+            ["#0d1117", "#010409", "#21262d", "#30363d", "#e6edf3", "#8b949e", "#58a6ff", "#79c0ff", "#3fb950", "#d29922", "#f85149"],
+            8,
+        ),
+        preset(
+            "night-owl",
+            "Deep navy tuned for late-night coding",
+            ["#011627", "#010e1a", "#0b2942", "#1d3b53", "#d6deeb", "#5f7e97", "#82aaff", "#7fdbca", "#addb67", "#ecc48d", "#ef5350"],
+            8,
+        ),
+        preset(
+            "monokai",
+            "Classic high-contrast olive dark with neon accents",
+            ["#272822", "#1e1f1c", "#3e3d32", "#49483e", "#f8f8f2", "#75715e", "#a6e22e", "#66d9ef", "#a6e22e", "#e6db74", "#f92672"],
+            6,
+        ),
+        preset(
+            "oxocarbon",
+            "IBM Carbon-inspired near-black with electric accents",
+            ["#161616", "#0f0f0f", "#262626", "#393939", "#f2f4f8", "#878d96", "#78a9ff", "#33b1ff", "#42be65", "#f1c21b", "#ff7eb6"],
+            6,
+        ),
+        preset(
+            "material-ocean",
+            "Material Design ocean: deep blue-gray with teal",
+            ["#0f111a", "#090b10", "#1a1c25", "#292d3e", "#a6accd", "#464b5d", "#82aaff", "#89ddff", "#c3e88d", "#ffcb6b", "#f07178"],
+            10,
+        ),
+        preset(
+            "synthwave",
+            "Neon magenta and cyan over night purple",
+            ["#262335", "#241b2f", "#34294f", "#495495", "#ffffff", "#848bbd", "#ff7edb", "#36f9f6", "#72f1b8", "#fede5d", "#fe4450"],
+            10,
+        ),
     ]
 }
 
@@ -481,6 +591,31 @@ window, .vim-shell-root {{
     color: {fg};
 }}
 
+.crumb-link {{
+    font-weight: 600;
+    color: {fg_muted};
+    transition: color 100ms ease;
+}}
+
+.crumb-link:hover {{
+    color: {accent2};
+}}
+
+.crumb-current {{
+    font-weight: 800;
+    color: {fg};
+}}
+
+.crumb-sep {{
+    color: {border};
+    font-weight: 700;
+}}
+
+.leader-card.selected {{
+    border-color: {fg};
+    background-color: {accent_soft};
+}}
+
 .header-breadcrumb {{
     font-weight: 700;
     font-size: 14px;
@@ -735,6 +870,97 @@ window, .vim-shell-root {{
 .thumb-card.selected {{
     border: 2px solid {fg};
     background-color: {accent_soft};
+}}
+
+/* Category tabs (emoji board) */
+.tab-bar {{
+    padding: 2px 0 0 0;
+}}
+
+.tab-chip {{
+    font-size: 20px;
+    padding: 6px 12px;
+    border: 2px solid transparent;
+    border-radius: 999px;
+    transition: all 120ms ease;
+}}
+
+.tab-chip:hover {{
+    background-color: {surface_tile};
+}}
+
+.tab-chip.selected {{
+    background-color: {accent_soft};
+    border-color: {fg_border};
+}}
+
+.tab-title {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {fg_muted};
+    padding: 2px 0 4px 0;
+}}
+
+/* Section headings (emoji board) */
+.section-title {{
+    font-size: 12px;
+    font-weight: 800;
+    color: {fg_muted};
+    padding: 10px 6px 4px 6px;
+}}
+
+.emoji-text {{
+    font-size: 15px;
+    font-weight: 600;
+}}
+
+/* Action chips above card grids (wallpaper shuffle / playback mode) */
+.action-bar {{
+    margin: 4px 0 6px 0;
+}}
+
+.action-chip {{
+    background-color: {bg_alt};
+    border: 2px solid {surface};
+    border-radius: 999px;
+    padding: 8px 18px;
+    transition: all 120ms ease;
+}}
+
+.action-chip:hover {{
+    border-color: {border};
+}}
+
+.action-chip.selected {{
+    border-color: {fg};
+    background-color: {accent_soft};
+}}
+
+.action-chip-icon {{
+    font-size: 20px;
+    color: {accent2};
+}}
+
+.media-card.selected {{
+    border-color: {fg};
+    background-color: {accent_soft};
+}}
+
+.media-progress trough {{
+    min-height: 4px;
+    border-radius: 999px;
+    background-color: {surface};
+}}
+
+.media-progress progress {{
+    min-height: 4px;
+    border-radius: 999px;
+    background-color: {accent2};
+}}
+
+.media-time {{
+    font-size: 10px;
+    color: {fg_muted};
 }}
 
 /* Now-playing media cards (bottom of the launcher) */

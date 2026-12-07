@@ -32,6 +32,10 @@ impl CommandModule for PowerModule {
         vec![("j/k", "move"), ("Enter", "execute"), ("Esc", "back")]
     }
 
+    fn view_mode(&self) -> crate::modules::ModuleViewMode {
+        crate::modules::ModuleViewMode::IconGrid
+    }
+
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
         PowerAction::all()
             .iter()

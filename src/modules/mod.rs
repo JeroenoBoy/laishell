@@ -4,6 +4,8 @@ pub mod bluetooth;
 pub mod custom;
 pub mod display;
 pub mod emoji;
+pub mod emoji_data;
+pub mod files;
 pub mod power;
 pub mod theme;
 pub mod wallpaper;
@@ -189,6 +191,10 @@ pub trait CommandModule: Send + Sync {
     fn auto_filter(&self, _config: &Config) -> bool {
         false
     }
+    /// Optional cap on how many filtered results are kept (for very large item sources).
+    fn max_results(&self) -> Option<usize> {
+        None
+    }
     /// Called when the module is freshly opened (resets any nested subview state).
     fn on_open(&self) {}
     /// Steps back one nested subview if active. Returns `true` if handled internally.
@@ -252,6 +258,7 @@ impl ModuleRegistry {
         reg.register(Box::new(wallpaper::WallpaperModule));
         reg.register(Box::new(theme::ThemeModule));
         reg.register(Box::new(emoji::EmojiModule));
+        reg.register(Box::new(files::FilesModule::new(config)));
         reg.register(Box::new(power::PowerModule));
 
         for custom_cfg in &config.custom_modules {

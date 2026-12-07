@@ -38,7 +38,7 @@ impl CommandModule for WallpaperModule {
         vec![
             ("h/j/k/l", "navigate"),
             ("Enter", "apply"),
-            ("t", "cycle static/auto/animated"),
+            ("t", "playback: auto / animated / static"),
             ("/", "filter"),
             ("r", "rescan"),
         ]
@@ -50,15 +50,17 @@ impl CommandModule for WallpaperModule {
 
         let mut items = vec![
             ModuleItem::new("__random", "Random Wallpaper")
-                .with_subtitle("Pick a random wallpaper from your collection")
+                .with_subtitle("Pick one from your collection")
                 .with_icon("󰒝")
                 .with_badge("Shuffle", BadgeStyle::Accent)
-                .with_search("random shuffle wallpaper"),
+                .with_search("random shuffle wallpaper")
+                .with_meta("bar", "1"),
             ModuleItem::new("__mode", format!("Playback: {}", mode.label()))
-                .with_subtitle("Press Enter or t to cycle Auto (AC) / Animated / Static")
+                .with_subtitle("Press t to change")
                 .with_icon("󰕧")
                 .with_badge(mode.label(), BadgeStyle::Normal)
-                .with_search("animation animated static auto mode mpvpaper hyprpaper"),
+                .with_search("animation animated static auto mode mpvpaper hyprpaper")
+                .with_meta("bar", "1"),
         ];
 
         for wp in wallpaper::discover_wallpapers(&ctx.config.wallpaper) {
@@ -109,7 +111,10 @@ impl CommandModule for WallpaperModule {
                     };
                 }
                 if item.id == "__mode" {
-                    return cycle_mode_and_reapply(ctx);
+                    // Informational chip: Enter no longer cycles; `t` or `:wall toggle` does.
+                    return ModuleOutcome::Stay(Some(
+                        "Press t (or :wall toggle) to change static / animated playback".to_string(),
+                    ));
                 }
                 let Some(wp_id) = item.meta.get("wp_id") else {
                     return ModuleOutcome::Stay(None);

@@ -2,6 +2,7 @@ use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
 use crate::system::audio::{self, AudioKind};
+use crate::system::media;
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +165,20 @@ impl CommandModule for AudioModule {
             return ModuleOutcome::Stay(None);
         }
 
+        // Media player entries (play/pause, previous, next)
+        if let Some(player_id) = item.meta.get("player_id") {
+            let action = match action {
+                ItemAction::Select | ItemAction::Toggle => "play-pause",
+                ItemAction::Decrement => "previous",
+                ItemAction::Increment => "next",
+                _ => return ModuleOutcome::Stay(None),
+            };
+            return match media::control(player_id, action) {
+                Ok(()) => ModuleOutcome::Refresh(Some(format!("{player_id}: {action}"))),
+                Err(e) => ModuleOutcome::Error(e),
+            };
+        }
+
         // Media controls
         if item.id == "__media" {
             let res = match action {
@@ -317,6 +332,45 @@ fn default_summary(nodes: &[audio::AudioNode], kind: AudioKind) -> String {
 
 fn build_overview_items() -> Vec<ModuleItem> {
     let mut items = Vec::new();
+
+    // Active media players first: Enter play/pause, h/l previous/next track
+    for player in media::list_players_basic() {
+        let label = if player.artist.is_empty() {
+            player.title.clone()
+        } else {
+            format!("{} — {}", player.artist, player.title)
+        };
+        let playing = player.is_playing();
+        let mut item = ModuleItem::new(format!("player:{}", player.id), label)
+            .with_subtitle(format!(
+                "{} · {} · Enter: play/pause · h: previous · l: next",
+                player.id,
+                if player.length_us > 0 {
+                    format!(
+                        "{} / {}",
+                        media::format_time(player.position_us),
+                        media::format_time(player.length_us)
+                    )
+                } else {
+                    media::format_time(player.position_us)
+                }
+            ))
+            .with_icon(if playing { "󰏤" } else { "󰐊" })
+            .with_badge(
+                player.status.clone(),
+                if playing {
+                    BadgeStyle::Active
+                } else {
+                    BadgeStyle::Normal
+                },
+            )
+            .with_search(format!("media player {} {} {}", player.id, player.title, player.artist))
+            .with_meta("player_id", player.id.clone());
+        if player.length_us > 0 {
+            item = item.with_progress(player.progress());
+        }
+        items.push(item);
+    }
     let nodes = audio::list_audio_nodes();
     let cards = audio::list_audio_cards();
 
@@ -346,32 +400,6 @@ fn build_overview_items() -> Vec<ModuleItem> {
             "HDMI, Duplex, Pro Audio, Bluetooth A2DP/HFP…".to_string(),
             format!("{profile_cards} cards"),
         ));
-    }
-
-    // Media player controls (playerctl)
-    if let Some(media) = audio::media_status() {
-        let label = if !media.artist.is_empty() {
-            format!("{} — {}", media.artist, media.title)
-        } else if !media.title.is_empty() {
-            media.title.clone()
-        } else {
-            "Active Media Player".to_string()
-        };
-        let playing = media.status.eq_ignore_ascii_case("Playing");
-        items.push(
-            ModuleItem::new("__media", label)
-                .with_subtitle("Enter: Play/Pause · h: Previous · l: Next")
-                .with_icon(if playing { "󰏤" } else { "󰐊" })
-                .with_badge(
-                    media.status,
-                    if playing {
-                        BadgeStyle::Accent
-                    } else {
-                        BadgeStyle::Normal
-                    },
-                )
-                .with_search("media music player play pause next previous"),
-        );
     }
 
     items

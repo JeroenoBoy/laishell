@@ -1,5 +1,16 @@
 use crate::calc;
 use crate::modules::{BadgeStyle, ItemAction, ModuleItem, ModuleRegistry, ModuleViewMode};
+use std::cell::RefCell;
+
+thread_local! {
+    /// Wallpaper names offered by `:wallpaper <name>` / `:p <name>` completion (set by the overlay).
+    static WALLPAPER_NAMES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Updates the `(name, pack)` list used to complete `:wallpaper` / `:p` arguments.
+pub fn set_wallpaper_names(names: Vec<(String, String)>) {
+    WALLPAPER_NAMES.with(|w| *w.borrow_mut() = names);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExReturnMode {
@@ -114,6 +125,8 @@ pub enum ExCommand {
     SetWifi(bool),
     SetBluetooth(bool),
     Calc(String),
+    /// `:find <query>` opens the file finder with the query prefilled.
+    Find(String),
     Power(String),
     Unknown(String),
 }
@@ -132,6 +145,14 @@ pub struct CommandCompletion {
     pub category: String,
 }
 
+/// A run of grid items laid out with the same column count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridSection {
+    pub start: usize,
+    pub end: usize,
+    pub cols: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct VimState {
     pub mode: VimMode,
@@ -140,6 +161,11 @@ pub struct VimState {
     pub grid_columns: usize,
     /// Module opened with the search bar focused: `Esc` leaves it instead of dropping to Normal mode.
     pub auto_filter: bool,
+    /// Cap on the number of filtered results kept (large sources such as the file finder).
+    pub max_results: Option<usize>,
+    /// Category tabs `(name, icon)` derived from items' `tab` / `tab_icon` meta (emoji board).
+    pub categories: Vec<(String, String)>,
+    pub category_idx: usize,
     pub all_items: Vec<ModuleItem>,
     pub filtered_indices: Vec<usize>,
     /// Live calculator result shown at index 0 in the App Launcher when `filter_query` is math.
@@ -162,6 +188,9 @@ impl Default for VimState {
             view_mode: ModuleViewMode::List,
             grid_columns: 3,
             auto_filter: false,
+            max_results: None,
+            categories: Vec::new(),
+            category_idx: 0,
             all_items: Vec::new(),
             filtered_indices: Vec::new(),
             calc_item: None,
@@ -181,6 +210,8 @@ impl VimState {
     pub fn reset_to_leader(&mut self) {
         self.mode = VimMode::Leader;
         self.auto_filter = false;
+        self.categories.clear();
+        self.category_idx = 0;
         self.active_module_id = None;
         self.all_items.clear();
         self.filtered_indices.clear();
@@ -199,6 +230,20 @@ impl VimState {
         let prev_selected_id = self.selected_item().map(|it| it.id.clone());
         self.all_items = items;
         self.view_mode = view_mode;
+        self.categories.clear();
+        for it in &self.all_items {
+            if let Some(tab) = it.meta.get("tab") {
+                if !self.categories.iter().any(|(n, _)| n == tab) {
+                    self.categories.push((
+                        tab.clone(),
+                        it.meta.get("tab_icon").cloned().unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        if self.category_idx >= self.categories.len() {
+            self.category_idx = 0;
+        }
         self.recompute_filter();
 
         if let Some(prev_id) = prev_selected_id {
@@ -238,18 +283,59 @@ impl VimState {
         };
 
         if self.filter_query.trim().is_empty() {
-            self.filtered_indices = (0..self.all_items.len()).collect();
+            // Tabbed modules show one category at a time; searching spans all of them
+            self.filtered_indices = match self.categories.get(self.category_idx) {
+                Some((tab, _)) => self
+                    .all_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| it.meta.get("tab") == Some(tab))
+                    .map(|(i, _)| i)
+                    .collect(),
+                None => (0..self.all_items.len()).collect(),
+            };
         } else {
             let mut scored: Vec<(usize, i32)> = self
                 .all_items
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, item)| {
-                    fuzzy_score(&self.filter_query, &item.search_text).map(|score| (idx, score))
+                    fuzzy_score(&self.filter_query, &item.search_text).map(|score| {
+                        let bias = item
+                            .meta
+                            .get("rank")
+                            .and_then(|r| r.parse::<i32>().ok())
+                            .unwrap_or(0);
+                        (idx, score + bias)
+                    })
                 })
                 .collect();
+            // Boards: when real substring matches exist, drop loose subsequence matches (noise)
+            if self.view_mode == ModuleViewMode::CompactGrid {
+                let q = self.filter_query.trim().to_lowercase();
+                let exact: Vec<(usize, i32)> = scored
+                    .iter()
+                    .copied()
+                    .filter(|(idx, _)| self.all_items[*idx].search_text.to_lowercase().contains(&q))
+                    .collect();
+                if !exact.is_empty() {
+                    scored = exact;
+                }
+            }
             scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            // Mixed boards (emoji / symbols / emoticons): keep each kind together, best matches first
+            if self.view_mode == ModuleViewMode::CompactGrid {
+                let kind = |idx: usize| match self.all_items[idx].meta.get("cols").map(String::as_str) {
+                    Some("12") => 0,
+                    Some("14") => 1,
+                    _ => 2,
+                };
+                scored.sort_by_key(|(idx, _)| kind(*idx));
+            }
             self.filtered_indices = scored.into_iter().map(|(i, _)| i).collect();
+        }
+        if let Some(max) = self.max_results {
+            self.filtered_indices.truncate(max);
         }
 
         let total = self.filtered_len();
@@ -484,6 +570,10 @@ impl VimState {
                     VimEffect::TriggerAction(ItemAction::Increment)
                 }
             }
+            KeyInput::Tab | KeyInput::BackTab if self.has_tabs() => {
+                self.switch_category(key == KeyInput::Tab);
+                VimEffect::Redraw
+            }
             KeyInput::Enter => VimEffect::TriggerAction(ItemAction::Select),
             KeyInput::Char(' ') | KeyInput::Char('t') | KeyInput::Char('m') => {
                 VimEffect::TriggerAction(ItemAction::Toggle)
@@ -542,6 +632,9 @@ impl VimState {
                 };
                 VimEffect::Redraw
             }
+            // Secondary actions without leaving the search bar (file finder: open folder / copy path)
+            KeyInput::Ctrl('o') => VimEffect::TriggerAction(ItemAction::Toggle),
+            KeyInput::Ctrl('y') => VimEffect::TriggerAction(ItemAction::Increment),
             KeyInput::Enter => VimEffect::TriggerAction(ItemAction::Select),
             KeyInput::Down => {
                 self.move_vertical(1);
@@ -549,6 +642,10 @@ impl VimState {
             }
             KeyInput::Up => {
                 self.move_vertical(-1);
+                VimEffect::Redraw
+            }
+            KeyInput::Tab | KeyInput::BackTab if self.has_tabs() => {
+                self.switch_category(key == KeyInput::Tab);
                 VimEffect::Redraw
             }
             KeyInput::Right | KeyInput::Ctrl('n') | KeyInput::Tab => {
@@ -662,6 +759,14 @@ impl VimState {
             }
             KeyInput::Enter => {
                 let mut cmd = parse_ex_command(&self.command_buffer, registry);
+                // A highlight the user moved to (Down/Up) wins over the typed prefix
+                if self.ex_selected > 0 {
+                    if let Some(comp) = completions.get(self.ex_selected) {
+                        if !comp.insert_text.ends_with(' ') {
+                            cmd = parse_ex_command(&comp.insert_text, registry);
+                        }
+                    }
+                }
                 // If user typed a partial prefix (e.g. `:blu` or empty + arrow-selected a completion),
                 // fill or execute the highlighted completion!
                 if matches!(cmd, ExCommand::Unknown(_)) {
@@ -704,39 +809,169 @@ impl VimState {
         }
     }
 
-    fn move_vertical(&mut self, rows: isize) {
-        if !self.view_mode.is_grid() {
-            self.move_selection(rows);
+    /// Moves the selection to the item with this id (no-op when it is not visible).
+    pub fn select_by_id(&mut self, id: &str) -> bool {
+        for pos in 0..self.filtered_len() {
+            if self.visible_item(pos).is_some_and(|it| it.id == id) {
+                self.selected = pos;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when category tabs are active (tabbed module and no search query).
+    pub fn has_tabs(&self) -> bool {
+        !self.categories.is_empty() && self.filter_query.trim().is_empty()
+    }
+
+    /// Switches to the next/previous category tab (wrapping) and resets the selection.
+    pub fn switch_category(&mut self, forward: bool) {
+        let n = self.categories.len();
+        if n == 0 {
             return;
         }
+        self.category_idx = if forward {
+            (self.category_idx + 1) % n
+        } else {
+            (self.category_idx + n - 1) % n
+        };
+        self.selected = 0;
+        self.recompute_filter();
+    }
+
+    /// Number of leading selectable items rendered as a header row above the grid
+    /// (the calculator banner, or wallpaper action chips flagged with `bar` meta).
+    pub fn header_len(&self) -> usize {
+        if self.calc_item.is_some() {
+            return 1;
+        }
+        let mut n = 0;
+        while self
+            .visible_item(n)
+            .is_some_and(|it| it.meta.contains_key("bar"))
+        {
+            n += 1;
+        }
+        n
+    }
+
+    /// Contiguous blocks of the grid body (after the header), each with its own column count.
+    /// Emoji sections come from `section` / `cols` item meta while no search query is active.
+    pub fn grid_sections(&self) -> Vec<GridSection> {
+        let header = self.header_len();
+        let len = self.filtered_len();
+        let default_cols = self.grid_columns.max(1);
+        if header >= len {
+            return Vec::new();
+        }
+        let sectioned = self.view_mode == ModuleViewMode::CompactGrid;
+        let named = self.filter_query.trim().is_empty();
+        if !sectioned {
+            return vec![GridSection {
+                start: header,
+                end: len,
+                cols: default_cols,
+            }];
+        }
+        let mut out: Vec<GridSection> = Vec::new();
+        let mut current: Option<(String, usize, usize)> = None;
+        for pos in header..len {
+            let (name, cols) = self
+                .visible_item(pos)
+                .map(|it| {
+                    (
+                        if named {
+                            it.meta.get("section").cloned().unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        it.meta
+                            .get("cols")
+                            .and_then(|c| c.parse::<usize>().ok())
+                            .unwrap_or(default_cols),
+                    )
+                })
+                .unwrap_or_default();
+            match &current {
+                Some((n, _, c)) if *n == name && *c == cols.max(1) => {}
+                _ => {
+                    if let Some((_, start, cols)) = current.take() {
+                        out.push(GridSection {
+                            start,
+                            end: pos,
+                            cols,
+                        });
+                    }
+                    current = Some((name, pos, cols.max(1)));
+                }
+            }
+        }
+        if let Some((_, start, cols)) = current {
+            out.push(GridSection {
+                start,
+                end: len,
+                cols,
+            });
+        }
+        out
+    }
+
+    /// Moves one grid row up or down, hopping across header and section boundaries.
+    fn step_vertical(&mut self, down: bool) {
+        let header = self.header_len();
+        let sections = self.grid_sections();
         let len = self.filtered_len();
         if len == 0 {
             self.selected = 0;
             return;
         }
-        let cols = self.grid_columns.max(1) as isize;
-        let has_calc = self.calc_item.is_some();
+        let sel = self.selected.min(len - 1);
 
-        if has_calc && self.selected == 0 {
-            if rows > 0 && len > 1 {
-                let target = 1 + (rows - 1) * cols;
-                self.selected = target.clamp(0, (len - 1) as isize) as usize;
+        if sel < header {
+            if down {
+                if let Some(first) = sections.first() {
+                    let col = sel.min(first.cols - 1);
+                    self.selected = (first.start + col).min(first.end - 1);
+                }
             }
             return;
         }
 
-        if has_calc && rows < 0 {
-            let grid_idx = (self.selected - 1) as isize;
-            let next_grid = grid_idx + rows * cols;
-            if next_grid < 0 {
-                self.selected = 0;
-            } else {
-                self.selected = (next_grid + 1).clamp(0, (len - 1) as isize) as usize;
+        let Some(idx) = sections.iter().position(|s| sel >= s.start && sel < s.end) else {
+            return;
+        };
+        let sec = sections[idx];
+        let rel = sel - sec.start;
+        let (row, col) = (rel / sec.cols, rel % sec.cols);
+        let sec_len = sec.end - sec.start;
+
+        if down {
+            if (row + 1) * sec.cols < sec_len {
+                self.selected = sec.start + ((row + 1) * sec.cols + col).min(sec_len - 1);
+            } else if let Some(next) = sections.get(idx + 1) {
+                self.selected = next.start + col.min(next.cols - 1).min(next.end - next.start - 1);
             }
+        } else if row > 0 {
+            self.selected = sec.start + (row - 1) * sec.cols + col;
+        } else if idx > 0 {
+            let prev = sections[idx - 1];
+            let prev_len = prev.end - prev.start;
+            let last_row = (prev_len - 1) / prev.cols;
+            self.selected = prev.start + (last_row * prev.cols + col).min(prev_len - 1);
+        } else if header > 0 {
+            self.selected = col.min(header - 1);
+        }
+    }
+
+    fn move_vertical(&mut self, rows: isize) {
+        if !self.view_mode.is_grid() {
+            self.move_selection(rows);
             return;
         }
-
-        self.move_selection(rows * cols);
+        for _ in 0..rows.unsigned_abs() {
+            self.step_vertical(rows > 0);
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -852,6 +1087,7 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             }
         }
         "calc" | "eval" if !arg.is_empty() => ExCommand::Calc(arg.to_string()),
+        "find" | "files" | "locate" if !arg.is_empty() => ExCommand::Find(arg.to_string()),
         _ => {
             if let Some(module) = registry.by_id(&verb) {
                 ExCommand::OpenModule(module.id().to_string())
@@ -880,6 +1116,9 @@ pub fn ex_command_completions(
     let lower = trimmed.to_lowercase();
 
     // `:= 2+2` shorthand and `:calc <expr>` show the live result as the only completion
+    if let Some(query) = lower.strip_prefix("find ") {
+        return vec![find_completion(query.trim())];
+    }
     if let Some(expr) = lower.strip_prefix('=') {
         return vec![calc_completion(expr.trim())];
     }
@@ -1082,6 +1321,25 @@ pub fn ex_command_completions(
     scored.into_iter().map(|(_, _, c)| c).collect()
 }
 
+/// Completion entry for `:find <query>`.
+fn find_completion(query: &str) -> CommandCompletion {
+    CommandCompletion {
+        insert_text: if query.is_empty() {
+            "find ".to_string()
+        } else {
+            format!("find {query}")
+        },
+        label: if query.is_empty() {
+            ":find <query>".to_string()
+        } else {
+            format!(":find {query}")
+        },
+        description: "Search files and folders".to_string(),
+        icon: "󰍉".to_string(),
+        category: "Files".to_string(),
+    }
+}
+
 /// Single live-evaluating completion for `:calc`.
 fn calc_completion(expr: &str) -> CommandCompletion {
     if expr.is_empty() {
@@ -1118,6 +1376,31 @@ fn complete_arguments(
 ) -> Vec<CommandCompletion> {
     let mut options: Vec<CommandCompletion> = Vec::new();
     match verb {
+        "wall" | "wallpaper" | "wp" | "p" | "bg" => {
+            for (val, desc) in [
+                ("random", "Pick a random wallpaper"),
+                ("toggle", "Cycle static / animated playback"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰒝".to_string(),
+                    category: "Wallpaper".to_string(),
+                });
+            }
+            WALLPAPER_NAMES.with(|names| {
+                for (name, pack) in names.borrow().iter() {
+                    options.push(CommandCompletion {
+                        insert_text: format!("{verb} {name}"),
+                        label: format!(":{verb} {name}"),
+                        description: format!("Set wallpaper · {pack}"),
+                        icon: "󰸉".to_string(),
+                        category: "Wallpaper".to_string(),
+                    });
+                }
+            });
+        }
         "theme" => {
             for t in theme_names {
                 options.push(CommandCompletion {
@@ -1267,20 +1550,6 @@ fn complete_arguments(
                 });
             }
         }
-        "wall" | "wallpaper" | "wp" | "p" => {
-            for (val, desc) in [
-                ("random", "Apply a random wallpaper"),
-                ("toggle", "Cycle animation mode (auto / always / static)"),
-            ] {
-                options.push(CommandCompletion {
-                    insert_text: format!("{verb} {val}"),
-                    label: format!(":{verb} {val}"),
-                    description: desc.to_string(),
-                    icon: "󰸉".to_string(),
-                    category: "Wallpaper".to_string(),
-                });
-            }
-        }
         "sink" | "output" => {
             for (val, desc) in [
                 ("speakers", "Switch output port to Speakers"),
@@ -1349,10 +1618,31 @@ pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
     }
     let h = haystack.to_lowercase();
 
-    // Fast boost for exact substring match
-    if let Some(pos) = h.find(&q) {
-        let bonus = if pos == 0 { 120 } else { 80 };
-        return Some(bonus - (pos as i32));
+    // Substring matches: prefer whole words and word starts over mid-word hits, and shorter
+    // haystacks over longer ones, so the closest match ranks first.
+    let mut best: Option<i32> = None;
+    for (pos, _) in h.match_indices(&q) {
+        let prev = h[..pos].chars().next_back();
+        let next = h[pos + q.len()..].chars().next();
+        let word_start = prev.is_none_or(|c| !c.is_alphanumeric());
+        let word_end = next.is_none_or(|c| !c.is_alphanumeric());
+        let mut s = if pos == 0 {
+            120
+        } else if word_start {
+            100 - (pos / 4).min(25) as i32
+        } else {
+            60 - pos.min(50) as i32
+        };
+        if word_start && word_end {
+            s += 60;
+        }
+        if pos == 0 && next.is_none() {
+            s += 100;
+        }
+        best = Some(best.map_or(s, |b| b.max(s)));
+    }
+    if let Some(s) = best {
+        return Some(s - (h.len() as i32) / 12);
     }
 
     let q_chars: Vec<char> = q.chars().collect();

@@ -72,6 +72,8 @@ pub struct VimConfig {
     pub leader_columns: u32,
     /// Width of the centered content column inside the full-screen overlay (clamped to the screen).
     pub overlay_width: i32,
+    /// Directories indexed by the file finder (`~` allowed). Empty means your home directory.
+    pub file_roots: Vec<String>,
 }
 
 impl Default for VimConfig {
@@ -85,6 +87,7 @@ impl Default for VimConfig {
             confirm_destructive: true,
             leader_columns: 3,
             overlay_width: 1120,
+            file_roots: Vec::new(),
         }
     }
 }

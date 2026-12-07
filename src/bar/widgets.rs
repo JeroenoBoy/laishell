@@ -46,10 +46,6 @@ impl BuiltBarWidgets {
         let workspaces = hyprland::list_workspaces();
         let active_id = hyprland::active_workspace_id();
         for container in &self.workspaces_boxes {
-            while let Some(child) = container.first_child() {
-                container.remove(&child);
-            }
-
             // Show active & existing Hyprland workspaces (matching Quickshell Workspaces.qml)
             let mut ids: Vec<i32> = workspaces.iter().map(|w| w.id).collect();
             if !ids.contains(&active_id) && active_id > 0 {
@@ -61,21 +57,51 @@ impl BuiltBarWidgets {
             ids.sort_unstable();
             ids.dedup();
 
+            // Update pills in place (never rebuild them) so the CSS transitions animate
+            // the active pill growing/shrinking and the colour changes.
+            let mut existing: Vec<(i32, gtk4::Button)> = Vec::new();
+            let mut child = container.first_child();
+            while let Some(w) = child {
+                child = w.next_sibling();
+                let id = w.widget_name().strip_prefix("ws-").and_then(|n| n.parse::<i32>().ok());
+                match (id, w.downcast::<gtk4::Button>()) {
+                    (Some(id), Ok(btn)) if ids.contains(&id) => existing.push((id, btn)),
+                    (_, Ok(btn)) => container.remove(&btn),
+                    (_, Err(w)) => container.remove(&w),
+                }
+            }
+
+            let mut prev: Option<gtk4::Button> = None;
             for id in ids {
                 let occupied = workspaces.iter().any(|w| w.id == id && w.windows > 0);
                 let is_active = id == active_id;
-                let btn = gtk4::Button::with_label(&id.to_string());
-                btn.add_css_class("ws-btn");
-                btn.set_valign(gtk4::Align::Fill);
+                let btn = match existing.iter().find(|(i, _)| *i == id) {
+                    Some((_, b)) => b.clone(),
+                    None => {
+                        let btn = gtk4::Button::with_label(&id.to_string());
+                        btn.set_widget_name(&format!("ws-{id}"));
+                        btn.add_css_class("ws-btn");
+                        btn.set_valign(gtk4::Align::Fill);
+                        btn.connect_clicked(move |_| {
+                            let _ = hyprland::switch_workspace(id);
+                        });
+                        container.append(&btn);
+                        btn
+                    }
+                };
                 if is_active {
+                    btn.remove_css_class("occupied");
                     btn.add_css_class("active");
-                } else if occupied {
-                    btn.add_css_class("occupied");
+                } else {
+                    btn.remove_css_class("active");
+                    if occupied {
+                        btn.add_css_class("occupied");
+                    } else {
+                        btn.remove_css_class("occupied");
+                    }
                 }
-                btn.connect_clicked(move |_| {
-                    let _ = hyprland::switch_workspace(id);
-                });
-                container.append(&btn);
+                container.reorder_child_after(&btn, prev.as_ref());
+                prev = Some(btn);
             }
         }
     }

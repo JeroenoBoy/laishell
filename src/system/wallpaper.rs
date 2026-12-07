@@ -254,9 +254,35 @@ pub fn restore_last_wallpaper(cfg: &WallpaperConfig, state: &mut RuntimeState) {
     }
 }
 
+/// Stops running wallpaper daemons. Nix wraps these binaries, so the live process is often
+/// named `.mpvpaper-wrapped` (comm is cut to 15 chars); matching only `mpvpaper` left the old
+/// animated wallpaper running underneath every new one.
 fn kill_wallpaper_daemons() {
-    let _ = Command::new("pkill").arg("-x").arg("mpvpaper").status();
-    let _ = Command::new("pkill").arg("-x").arg("hyprpaper").status();
+    for name in [
+        "mpvpaper",
+        ".mpvpaper-wrapp",
+        "hyprpaper",
+        ".hyprpaper-wrap",
+    ] {
+        let _ = Command::new("pkill").arg("-x").arg(name).status();
+    }
+    // Give the compositor a moment to drop the old background surfaces.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+}
+
+/// Spawns a detached daemon and reaps it in the background so it never lingers as a zombie.
+fn spawn_reaped(mut cmd: Command) -> Result<(), String> {
+    let program = cmd.get_program().to_string_lossy().to_string();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start {program}: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn start_hyprpaper(image: &Path, fit_mode: &str) -> Result<(), String> {
@@ -274,32 +300,15 @@ fn start_hyprpaper(image: &Path, fit_mode: &str) -> Result<(), String> {
     fs::write(&conf_path, config_text)
         .map_err(|e| format!("Failed to write {}: {e}", conf_path.display()))?;
 
-    Command::new("hyprpaper")
-        .arg("--config")
-        .arg(&conf_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to start hyprpaper: {e}"))?;
-
-    Ok(())
+    let mut cmd = Command::new("hyprpaper");
+    cmd.arg("--config").arg(&conf_path);
+    spawn_reaped(cmd)
 }
 
 fn start_mpvpaper(video: &Path, options: &str) -> Result<(), String> {
     kill_wallpaper_daemons();
 
-    Command::new("mpvpaper")
-        .arg("-fp")
-        .arg("-o")
-        .arg(options)
-        .arg("*")
-        .arg(video)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to start mpvpaper: {e}"))?;
-
-    Ok(())
+    let mut cmd = Command::new("mpvpaper");
+    cmd.arg("-fp").arg("-o").arg(options).arg("*").arg(video);
+    spawn_reaped(cmd)
 }

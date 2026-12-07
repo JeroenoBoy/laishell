@@ -1,4 +1,6 @@
-use crate::modules::{BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome};
+use crate::modules::{
+    BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome, ModuleViewMode,
+};
 use crate::theme;
 
 pub struct ThemeModule;
@@ -28,6 +30,10 @@ impl CommandModule for ThemeModule {
         vec!["themes", "color", "colors", "style"]
     }
 
+    fn view_mode(&self) -> ModuleViewMode {
+        ModuleViewMode::ThumbnailGrid
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("j/k", "move"),
@@ -48,15 +54,22 @@ impl CommandModule for ThemeModule {
             .into_iter()
             .map(|t| {
                 let is_active = t.name.eq_ignore_ascii_case(active_name);
-                let sub = format!(
-                    "{} · bg {} · accent {} · {}",
-                    t.description, t.palette.bg, t.palette.accent, t.palette.accent2
-                );
+                let p = &t.palette;
+                let sub = t.description.clone();
+                let palette = [
+                    &p.bg, &p.bg_alt, &p.surface, &p.fg, &p.accent, &p.accent2, &p.success,
+                    &p.warning, &p.danger,
+                ]
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
                 let mut item = ModuleItem::new(format!("theme:{}", t.name), t.name.clone())
                     .with_subtitle(sub)
                     .with_icon("󰏘")
                     .with_search(format!("{} {}", t.name, t.description))
-                    .with_meta("theme_name", t.name.clone());
+                    .with_meta("theme_name", t.name.clone())
+                    .with_meta("palette", palette);
 
                 if is_active {
                     item = item.with_badge("Active", BadgeStyle::Active);
