@@ -1,0 +1,296 @@
+pub mod apps;
+pub mod audio;
+pub mod bluetooth;
+pub mod custom;
+pub mod display;
+pub mod emoji;
+pub mod power;
+pub mod theme;
+pub mod wallpaper;
+pub mod wifi;
+
+use crate::config::{Config, RuntimeState};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeStyle {
+    Normal,
+    Active,
+    Accent,
+    Warning,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleViewMode {
+    List,
+    IconGrid,
+    /// Dense grid of large glyphs without per-item titles (emoji board).
+    CompactGrid,
+    ThumbnailGrid,
+}
+
+impl ModuleViewMode {
+    pub fn is_grid(self) -> bool {
+        matches!(
+            self,
+            Self::IconGrid | Self::CompactGrid | Self::ThumbnailGrid
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    /// Nerd Font glyph OR icon name (if `icon_name` is set, GTK icon theme is preferred).
+    pub icon: String,
+    pub icon_name: Option<String>,
+    pub badge: Option<String>,
+    pub badge_style: BadgeStyle,
+    /// Optional 0.0..=1.0 progress bar (volume, brightness, signal, scale).
+    pub progress: Option<f64>,
+    /// Optional image file path for thumbnail cards (wallpapers).
+    pub preview_image: Option<PathBuf>,
+    /// Extra text indexed by the Vim `/` fuzzy filter.
+    pub search_text: String,
+    /// Arbitrary key-value payload passed back to `activate()`.
+    pub meta: HashMap<String, String>,
+}
+
+impl ModuleItem {
+    pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
+        let title_str = title.into();
+        let id_str = id.into();
+        Self {
+            search_text: title_str.clone(),
+            id: id_str,
+            title: title_str,
+            subtitle: String::new(),
+            icon: String::new(),
+            icon_name: None,
+            badge: None,
+            badge_style: BadgeStyle::Normal,
+            progress: None,
+            preview_image: None,
+            meta: HashMap::new(),
+        }
+    }
+
+    pub fn with_subtitle(mut self, s: impl Into<String>) -> Self {
+        self.subtitle = s.into();
+        self
+    }
+
+    pub fn with_icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = icon.into();
+        self
+    }
+
+    pub fn with_icon_name(mut self, name: Option<String>) -> Self {
+        self.icon_name = name;
+        self
+    }
+
+    pub fn with_badge(mut self, text: impl Into<String>, style: BadgeStyle) -> Self {
+        self.badge = Some(text.into());
+        self.badge_style = style;
+        self
+    }
+
+    pub fn with_progress(mut self, p: f64) -> Self {
+        self.progress = Some(p.clamp(0.0, 1.0));
+        self
+    }
+
+    pub fn with_preview(mut self, path: Option<PathBuf>) -> Self {
+        self.preview_image = path;
+        self
+    }
+
+    pub fn with_search(mut self, text: impl Into<String>) -> Self {
+        self.search_text = text.into();
+        self
+    }
+
+    pub fn with_meta(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
+        self.meta.insert(key.into(), val.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemAction {
+    /// `Enter`
+    Select,
+    /// `Space` / `t` / `m`
+    Toggle,
+    /// `l` / `Right`
+    Increment,
+    /// `h` / `Left`
+    Decrement,
+    /// `d`
+    Delete,
+    /// `r`
+    Refresh,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModuleOutcome {
+    Close(Option<String>),
+    Refresh(Option<String>),
+    Stay(Option<String>),
+    Error(String),
+    CopyToClipboard {
+        text: String,
+        message: String,
+    },
+    Prompt {
+        prompt: String,
+        secret: bool,
+        context_id: String,
+    },
+    Confirm {
+        prompt: String,
+        action_id: String,
+    },
+    /// Copy to clipboard, then dismiss the overlay.
+    CopyAndClose {
+        text: String,
+        message: String,
+    },
+    ApplyTheme(String),
+    ReloadConfig,
+}
+
+pub struct ModuleContext<'a> {
+    pub config: &'a Config,
+    pub state: &'a mut RuntimeState,
+}
+
+/// Extensible trait for all Vim command-mode modules (both built-in and user-defined).
+///
+/// Implement this trait and register it with [`ModuleRegistry::register`] to add a first-class
+/// Rust module, or define a declarative module in `config.yaml` under `custom_modules`.
+pub trait CommandModule: Send + Sync {
+    fn id(&self) -> &str;
+    fn name(&self) -> &str;
+    fn description(&self) -> &str;
+    fn icon(&self) -> &str;
+    fn key(&self) -> char;
+    fn aliases(&self) -> Vec<&str> {
+        Vec::new()
+    }
+    fn view_mode(&self) -> ModuleViewMode {
+        ModuleViewMode::List
+    }
+    fn auto_filter(&self, _config: &Config) -> bool {
+        false
+    }
+    /// Called when the module is freshly opened (resets any nested subview state).
+    fn on_open(&self) {}
+    /// Steps back one nested subview if active. Returns `true` if handled internally.
+    fn go_back(&self) -> bool {
+        false
+    }
+    /// Optional breadcrumb suffix for nested subviews (e.g. `"eDP-1 › Resolution"`).
+    fn breadcrumb_suffix(&self) -> Option<String> {
+        None
+    }
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("j/k", "move"),
+            ("/", "filter"),
+            ("Enter", "select"),
+            ("r", "refresh"),
+            ("Esc", "back"),
+        ]
+    }
+    fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem>;
+    fn activate(
+        &self,
+        item: Option<&ModuleItem>,
+        action: ItemAction,
+        ctx: &mut ModuleContext<'_>,
+    ) -> ModuleOutcome;
+
+    fn submit_prompt(
+        &self,
+        _context_id: &str,
+        _input: &str,
+        _ctx: &mut ModuleContext<'_>,
+    ) -> ModuleOutcome {
+        ModuleOutcome::Stay(None)
+    }
+
+    fn confirm(&self, _action_id: &str, _ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        ModuleOutcome::Stay(None)
+    }
+}
+
+pub struct ModuleRegistry {
+    modules: Vec<Box<dyn CommandModule>>,
+}
+
+impl ModuleRegistry {
+    pub fn empty() -> Self {
+        Self {
+            modules: Vec::new(),
+        }
+    }
+
+    /// Creates the default registry containing all built-in modules plus any custom modules from `config.yaml`.
+    pub fn from_config(config: &Config) -> Self {
+        let mut reg = Self::empty();
+        reg.register(Box::new(apps::AppsModule));
+        reg.register(Box::new(wifi::WifiModule));
+        reg.register(Box::new(bluetooth::BluetoothModule));
+        reg.register(Box::new(audio::AudioModule::new()));
+        reg.register(Box::new(display::DisplayModule::new()));
+        reg.register(Box::new(wallpaper::WallpaperModule));
+        reg.register(Box::new(theme::ThemeModule));
+        reg.register(Box::new(emoji::EmojiModule));
+        reg.register(Box::new(power::PowerModule));
+
+        for custom_cfg in &config.custom_modules {
+            reg.register(Box::new(custom::CustomCommandModule::new(
+                custom_cfg.clone(),
+            )));
+        }
+
+        reg
+    }
+
+    /// Registers a custom [`CommandModule`] (replacing any existing module with the same ID).
+    pub fn register(&mut self, module: Box<dyn CommandModule>) {
+        if let Some(pos) = self.modules.iter().position(|m| m.id() == module.id()) {
+            self.modules[pos] = module;
+        } else {
+            self.modules.push(module);
+        }
+    }
+
+    pub fn all(&self) -> &[Box<dyn CommandModule>] {
+        &self.modules
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&dyn CommandModule> {
+        let lower = id.to_lowercase();
+        self.modules
+            .iter()
+            .find(|m| {
+                m.id().eq_ignore_ascii_case(&lower)
+                    || m.aliases().iter().any(|a| a.eq_ignore_ascii_case(&lower))
+            })
+            .map(|b| b.as_ref())
+    }
+
+    pub fn by_key(&self, key: char) -> Option<&dyn CommandModule> {
+        self.modules
+            .iter()
+            .find(|m| m.key() == key)
+            .map(|b| b.as_ref())
+    }
+}

@@ -1,0 +1,521 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Top-level portable YAML configuration (`~/.config/vim-shell/config.yaml`).
+///
+/// Generated automatically by the Nix Home Manager module (`programs.vim-shell.settings`)
+/// or written directly by hand on any Linux distribution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Active theme name (built-in preset or user-defined entry in `themes`).
+    pub theme: String,
+    /// Terminal emulator used for `.desktop` apps with `Terminal=true`.
+    pub terminal: String,
+    /// Optional shell command executed when switching themes.
+    /// Supports placeholders: `{name}`, `{bg}`, `{bg_alt}`, `{fg}`, `{accent}`, `{accent2}`.
+    pub on_theme_change: Option<String>,
+    /// Font family used across bar & overlay.
+    pub font_family: String,
+    /// Base font size in pixels.
+    pub font_size: u32,
+    /// Vim modal behavior settings.
+    pub vim: VimConfig,
+    /// Top/bottom bar layout and widget settings.
+    pub bar: BarConfig,
+    /// Wallpaper scanner and static/animated engine settings.
+    pub wallpaper: WallpaperConfig,
+    /// Power / lock command overrides.
+    pub power: PowerConfig,
+    /// User-defined or overridden theme palettes.
+    pub themes: HashMap<String, ThemePalette>,
+    /// User-defined extensible command-mode modules.
+    pub custom_modules: Vec<CustomModuleConfig>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            theme: "laios".to_string(),
+            terminal: "kitty".to_string(),
+            on_theme_change: None,
+            font_family: "JetBrainsMono Nerd Font".to_string(),
+            font_size: 11,
+            vim: VimConfig::default(),
+            bar: BarConfig::default(),
+            wallpaper: WallpaperConfig::default(),
+            power: PowerConfig::default(),
+            themes: HashMap::new(),
+            custom_modules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VimConfig {
+    /// View opened when running `vim-shell toggle` (e.g. `"apps"`, `"leader"`, or any module id).
+    pub default_view: String,
+    /// Automatically enter FILTER mode when opening the App Launcher (`a` / `Space`).
+    pub auto_filter_apps: bool,
+    /// Render the App Launcher as a GNOME-style large icon grid (`true`) or compact list (`false`).
+    pub apps_grid: bool,
+    /// Number of columns in the GNOME-style App Launcher icon grid.
+    pub app_grid_columns: u32,
+    /// Close the overlay automatically after launching an app.
+    pub close_on_launch: bool,
+    /// Require confirmation before running destructive power actions (shutdown/reboot/logout).
+    pub confirm_destructive: bool,
+    /// Number of columns in the Leader (which-key) overview grid.
+    pub leader_columns: u32,
+    /// Width of the centered content column inside the full-screen overlay (clamped to the screen).
+    pub overlay_width: i32,
+}
+
+impl Default for VimConfig {
+    fn default() -> Self {
+        Self {
+            default_view: "apps".to_string(),
+            auto_filter_apps: true,
+            apps_grid: true,
+            app_grid_columns: 8,
+            close_on_launch: true,
+            confirm_destructive: true,
+            leader_columns: 3,
+            overlay_width: 1120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarPosition {
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarConfig {
+    pub enabled: bool,
+    pub position: BarPosition,
+    /// Render left/center/right as separate floating rounded islands (Quickshell style) vs a single full-width bar.
+    pub floating_islands: bool,
+    pub height: i32,
+    pub margin_top: i32,
+    pub margin_bottom: i32,
+    pub margin_left: i32,
+    pub margin_right: i32,
+    pub spacing: i32,
+    pub exclusive_zone: bool,
+    /// Optional monitor connector names (e.g. `["eDP-1"]`). Empty means all monitors.
+    pub monitors: Vec<String>,
+    /// `strftime` format string for the `clock` widget.
+    pub clock_format: String,
+    /// Widgets on the left side of the bar.
+    pub left: Vec<String>,
+    /// Widgets in the center of the bar.
+    pub center: Vec<String>,
+    /// Widgets on the right side of the bar.
+    pub right: Vec<String>,
+    /// User-defined extensible bar widgets referenced as `custom:<id>`.
+    pub custom_widgets: Vec<CustomBarWidgetConfig>,
+}
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: BarPosition::Top,
+            floating_islands: true,
+            height: 20,
+            margin_top: 3,
+            margin_bottom: 0,
+            margin_left: 4,
+            margin_right: 4,
+            spacing: 10,
+            exclusive_zone: true,
+            monitors: Vec::new(),
+            clock_format: "%a %d %b %H:%M".to_string(),
+            left: vec![
+                "battery".to_string(),
+                "memory".to_string(),
+                "cpu".to_string(),
+                "storage".to_string(),
+                "temp".to_string(),
+            ],
+            center: vec!["workspaces".to_string()],
+            right: vec![
+                "audio".to_string(),
+                "network".to_string(),
+                "bluetooth".to_string(),
+                "clock".to_string(),
+                "mode_indicator".to_string(),
+            ],
+            custom_widgets: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomBarWidgetConfig {
+    /// Referenced in `bar.left/center/right` as `custom:<id>`.
+    pub id: String,
+    /// Optional Nerd Font icon prefix.
+    pub icon: String,
+    /// Shell command executed periodically; stdout is displayed (or parsed as JSON `{text, tooltip, class}`).
+    pub exec: String,
+    /// Polling interval in milliseconds.
+    pub interval_ms: u64,
+    /// Optional click handler: either `open:<module_id>`, `cmd:<ex_command>`, or a shell command.
+    pub on_click: Option<String>,
+    /// Parse command stdout as JSON (`{"text": "...", "tooltip": "...", "class": "..."}`).
+    pub json: bool,
+}
+
+impl Default for CustomBarWidgetConfig {
+    fn default() -> Self {
+        Self {
+            id: "custom".to_string(),
+            icon: String::new(),
+            exec: "echo ok".to_string(),
+            interval_ms: 5000,
+            on_click: None,
+            json: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnimationMode {
+    /// Use animated video wallpaper when plugged into AC power, static image on battery.
+    Auto,
+    /// Always use animated wallpaper when a video file exists.
+    Always,
+    /// Always use static image wallpaper (`hyprpaper`).
+    Never,
+}
+
+impl AnimationMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Always,
+            Self::Always => Self::Never,
+            Self::Never => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (AC)",
+            Self::Always => "Animated",
+            Self::Never => "Static",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperConfig {
+    /// Directories scanned for wallpapers (supports both folder packs & flat image/video files).
+    pub directories: Vec<String>,
+    /// Static vs animated policy.
+    pub animation_mode: AnimationMode,
+    /// Restore last active wallpaper when `vim-shell daemon` starts.
+    pub restore_on_start: bool,
+    /// `hyprpaper` fit mode (`cover`, `contain`, `tile`, `fill`).
+    pub hyprpaper_fit_mode: String,
+    /// Extra options passed to `mpvpaper -o "..."`.
+    pub mpvpaper_options: String,
+    /// Optional power supply name in `/sys/class/power_supply/` (auto-detected if absent).
+    pub ac_power_supply: Option<String>,
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self {
+            directories: vec!["~/Documents/Wallpapers".to_string()],
+            animation_mode: AnimationMode::Auto,
+            restore_on_start: true,
+            hyprpaper_fit_mode: "cover".to_string(),
+            mpvpaper_options: "no-audio --loop-file=inf --panscan=1.0".to_string(),
+            ac_power_supply: Some("ACAD".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PowerConfig {
+    pub lock_cmd: String,
+    pub suspend_cmd: String,
+    pub hibernate_cmd: String,
+    pub logout_cmd: String,
+    pub reboot_cmd: String,
+    pub shutdown_cmd: String,
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        Self {
+            lock_cmd: "hyprlock".to_string(),
+            suspend_cmd: "systemctl suspend".to_string(),
+            hibernate_cmd: "sh -c 'hyprlock & sleep 0.5 && systemctl hibernate'".to_string(),
+            logout_cmd: "hyprctl dispatch 'hl.dsp.exit()' | grep -qx ok || hyprctl dispatch exit".to_string(),
+            reboot_cmd: "systemctl reboot".to_string(),
+            shutdown_cmd: "systemctl poweroff".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemePalette {
+    pub bg: String,
+    pub bg_alt: String,
+    pub surface: String,
+    pub border: String,
+    pub fg: String,
+    pub fg_muted: String,
+    pub accent: String,
+    pub accent2: String,
+    pub success: String,
+    pub warning: String,
+    pub danger: String,
+    pub bar_opacity: f64,
+    pub overlay_opacity: f64,
+    pub radius: u32,
+}
+
+impl Default for ThemePalette {
+    fn default() -> Self {
+        // Matches Quickshell Theme.qml (gray1..gray8, txt1, blue2, green2, yellow, red2)
+        Self {
+            bg: "#111122".to_string(),
+            bg_alt: "#222233".to_string(),
+            surface: "#333344".to_string(),
+            border: "#222233".to_string(),
+            fg: "#ccccff".to_string(),
+            fg_muted: "#8888aa".to_string(),
+            accent: "#0066dd".to_string(),
+            accent2: "#00bb88".to_string(),
+            success: "#00bb88".to_string(),
+            warning: "#aa5500".to_string(),
+            danger: "#cc0022".to_string(),
+            bar_opacity: 0.90,
+            overlay_opacity: 0.80,
+            radius: 8,
+        }
+    }
+}
+
+/// Declarative custom command-mode module defined in `config.yaml`.
+///
+/// Users can supply either static `items` or a `list_cmd` shell command that emits either:
+/// - JSON array of `{ "id": "...", "title": "...", "subtitle": "...", "badge": "...", "value": "..." }`
+/// - or newline-delimited `id\ttitle\tsubtitle` (or plain lines).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomModuleConfig {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    /// Single leader key in Normal mode (e.g. `'r'`, `'c'`, `'m'`).
+    pub key: char,
+    /// Optional Ex-command aliases (e.g. `["scripts", "sc"]`).
+    pub aliases: Vec<String>,
+    /// Static items (used when `list_cmd` is not set, or prepended before `list_cmd` items).
+    pub items: Vec<CustomModuleItemConfig>,
+    /// Dynamic shell command that produces items on stdout.
+    pub list_cmd: Option<String>,
+    /// Shell command executed on `Enter`. Placeholders: `{id}`, `{title}`, `{subtitle}`, `{value}`.
+    pub on_select: Option<String>,
+    /// Shell command executed on `Space` / `t` (secondary/toggle action).
+    pub on_toggle: Option<String>,
+    /// Shell command executed on `d` (delete action).
+    pub on_delete: Option<String>,
+    /// Shell command executed on `h` (decrement action).
+    pub on_decrement: Option<String>,
+    /// Shell command executed on `l` (increment action).
+    pub on_increment: Option<String>,
+    /// Whether `Enter` closes the overlay after executing `on_select`.
+    pub close_on_select: bool,
+    /// Automatically enter FILTER mode when opening this module.
+    pub auto_filter: bool,
+}
+
+impl Default for CustomModuleConfig {
+    fn default() -> Self {
+        Self {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            description: "User-defined module".to_string(),
+            icon: "󰒓".to_string(),
+            key: 'c',
+            aliases: Vec::new(),
+            items: Vec::new(),
+            list_cmd: None,
+            on_select: None,
+            on_toggle: None,
+            on_delete: None,
+            on_decrement: None,
+            on_increment: None,
+            close_on_select: true,
+            auto_filter: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomModuleItemConfig {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub badge: String,
+    pub value: String,
+    /// Per-item shell command override when selected.
+    pub exec: Option<String>,
+}
+
+/// Persisted runtime state (`~/.cache/vim-shell/state.yaml`) so interactive choices
+/// (theme selection, wallpaper, animation mode) survive restarts without mutating Nix-managed YAML.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeState {
+    pub active_theme: Option<String>,
+    pub active_wallpaper: Option<String>,
+    pub animation_mode: Option<AnimationMode>,
+    pub app_launches: HashMap<String, u32>,
+}
+
+impl RuntimeState {
+    pub fn path() -> PathBuf {
+        cache_dir().join("state.yaml")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::path();
+        match fs::read_to_string(&path) {
+            Ok(content) => serde_yaml::from_str(&content).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let yaml = serde_yaml::to_string(self).map_err(|e| e.to_string())?;
+        fs::write(&path, yaml).map_err(|e| e.to_string())
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("vim-shell");
+        }
+    }
+    home_dir().join(".config").join("vim-shell")
+}
+
+pub fn cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("vim-shell");
+        }
+    }
+    home_dir().join(".cache").join("vim-shell")
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else if path == "~" {
+        home_dir()
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+pub fn default_config_path() -> PathBuf {
+    config_dir().join("config.yaml")
+}
+
+pub fn load_config(path: Option<&Path>) -> (Config, PathBuf) {
+    let config_path = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_config_path);
+
+    let config = match fs::read_to_string(&config_path) {
+        Ok(raw) => match serde_yaml::from_str::<Config>(&raw) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!(
+                    "vim-shell: failed to parse {}: {err}; falling back to defaults",
+                    config_path.display()
+                );
+                Config::default()
+            }
+        },
+        Err(_) => Config::default(),
+    };
+
+    (config, config_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_roundtrips_yaml() {
+        let cfg = Config::default();
+        let yaml = serde_yaml::to_string(&cfg).expect("serialize default config");
+        let parsed: Config = serde_yaml::from_str(&yaml).expect("deserialize default config");
+        assert_eq!(parsed.theme, "laios");
+        assert_eq!(parsed.vim.default_view, "apps");
+        assert_eq!(parsed.bar.height, 20);
+        assert!(parsed.bar.floating_islands);
+        assert!(parsed.bar.center.contains(&"workspaces".to_string()));
+    }
+
+    #[test]
+    fn partial_yaml_uses_defaults() {
+        let raw = r#"
+theme: tokyo-night
+bar:
+  height: 40
+  left:
+    - workspaces
+custom_modules:
+  - id: scripts
+    name: Scripts
+    key: r
+    items:
+      - id: hello
+        title: Say Hello
+        exec: echo hi
+"#;
+        let cfg: Config = serde_yaml::from_str(raw).expect("parse partial yaml");
+        assert_eq!(cfg.theme, "tokyo-night");
+        assert_eq!(cfg.bar.height, 40);
+        assert_eq!(cfg.bar.left, vec!["workspaces"]);
+        assert_eq!(cfg.terminal, "kitty");
+        assert_eq!(cfg.custom_modules.len(), 1);
+        assert_eq!(cfg.custom_modules[0].key, 'r');
+    }
+}

@@ -1,0 +1,860 @@
+use crate::config::{config_dir, Config, ThemePalette};
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::Command;
+
+#[derive(Debug, Clone)]
+pub struct NamedTheme {
+    pub name: String,
+    pub description: String,
+    pub palette: ThemePalette,
+    pub is_custom: bool,
+}
+
+/// Returns all built-in themes merged with themes from `config.yaml` and `~/.config/vim-shell/themes/*.yaml`.
+pub fn all_themes(config: &Config) -> Vec<NamedTheme> {
+    let mut map: BTreeMap<String, NamedTheme> = BTreeMap::new();
+
+    for t in builtin_themes() {
+        map.insert(t.name.clone(), t);
+    }
+
+    // Load optional standalone theme files from ~/.config/vim-shell/themes/*.yaml
+    let themes_dir = config_dir().join("themes");
+    if let Ok(entries) = fs::read_dir(themes_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("yaml" | "yml")
+            ) {
+                if let (Some(stem), Ok(raw)) = (
+                    path.file_stem().and_then(|s| s.to_str()),
+                    fs::read_to_string(&path),
+                ) {
+                    if let Ok(palette) = serde_yaml::from_str::<ThemePalette>(&raw) {
+                        map.insert(
+                            stem.to_string(),
+                            NamedTheme {
+                                name: stem.to_string(),
+                                description: "Custom file theme".to_string(),
+                                palette,
+                                is_custom: true,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Config-defined themes override built-in/file presets with the same name
+    for (name, palette) in &config.themes {
+        map.insert(
+            name.clone(),
+            NamedTheme {
+                name: name.clone(),
+                description: "Config theme".to_string(),
+                palette: palette.clone(),
+                is_custom: true,
+            },
+        );
+    }
+
+    map.into_values().collect()
+}
+
+pub fn resolve_theme(config: &Config, name: &str) -> NamedTheme {
+    let themes = all_themes(config);
+    themes
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(name))
+        .cloned()
+        .or_else(|| themes.into_iter().find(|t| t.name == "laios"))
+        .unwrap_or_else(|| NamedTheme {
+            name: "laios".to_string(),
+            description: "Default".to_string(),
+            palette: ThemePalette::default(),
+            is_custom: false,
+        })
+}
+
+pub fn builtin_themes() -> Vec<NamedTheme> {
+    vec![
+        NamedTheme {
+            name: "laios".to_string(),
+            description: "Quickshell LaiOS palette (#111122, #222233, #ccccff)".to_string(),
+            palette: ThemePalette::default(),
+            is_custom: false,
+        },
+        NamedTheme {
+            name: "catppuccin-mocha".to_string(),
+            description: "Soothing pastel dark palette".to_string(),
+            palette: ThemePalette {
+                bg: "#1e1e2e".to_string(),
+                bg_alt: "#181825".to_string(),
+                surface: "#313244".to_string(),
+                border: "#45475a".to_string(),
+                fg: "#cdd6f4".to_string(),
+                fg_muted: "#a6adc8".to_string(),
+                accent: "#cba6f7".to_string(),
+                accent2: "#89b4fa".to_string(),
+                success: "#a6e3a1".to_string(),
+                warning: "#f9e2af".to_string(),
+                danger: "#f38ba8".to_string(),
+                bar_opacity: 0.92,
+                overlay_opacity: 0.80,
+                radius: 10,
+            },
+            is_custom: false,
+        },
+        NamedTheme {
+            name: "tokyo-night".to_string(),
+            description: "Clean dark blue with neon indigo & cyan highlights".to_string(),
+            palette: ThemePalette {
+                bg: "#1a1b26".to_string(),
+                bg_alt: "#16161e".to_string(),
+                surface: "#24283b".to_string(),
+                border: "#3b4261".to_string(),
+                fg: "#c0caf5".to_string(),
+                fg_muted: "#7aa2f7".to_string(),
+                accent: "#7aa2f7".to_string(),
+                accent2: "#7dcfff".to_string(),
+                success: "#9ece6a".to_string(),
+                warning: "#e0af68".to_string(),
+                danger: "#f7768e".to_string(),
+                bar_opacity: 0.92,
+                overlay_opacity: 0.80,
+                radius: 10,
+            },
+            is_custom: false,
+        },
+        NamedTheme {
+            name: "nord".to_string(),
+            description: "Arctic bluish-gray with frost highlights".to_string(),
+            palette: ThemePalette {
+                bg: "#2e3440".to_string(),
+                bg_alt: "#242933".to_string(),
+                surface: "#3b4252".to_string(),
+                border: "#4c566a".to_string(),
+                fg: "#eceff4".to_string(),
+                fg_muted: "#9aa5ba".to_string(),
+                accent: "#88c0d0".to_string(),
+                accent2: "#81a1c1".to_string(),
+                success: "#a3be8c".to_string(),
+                warning: "#ebcb8b".to_string(),
+                danger: "#bf616a".to_string(),
+                bar_opacity: 0.92,
+                overlay_opacity: 0.80,
+                radius: 8,
+            },
+            is_custom: false,
+        },
+        NamedTheme {
+            name: "rose-pine".to_string(),
+            description: "All natural pine, faux fur and a bit of soho vibes".to_string(),
+            palette: ThemePalette {
+                bg: "#191724".to_string(),
+                bg_alt: "#1f1d2e".to_string(),
+                surface: "#26233a".to_string(),
+                border: "#403d52".to_string(),
+                fg: "#e0def4".to_string(),
+                fg_muted: "#908caa".to_string(),
+                accent: "#ebbcba".to_string(),
+                accent2: "#c4a7e7".to_string(),
+                success: "#9ccfd8".to_string(),
+                warning: "#f6c177".to_string(),
+                danger: "#eb6f92".to_string(),
+                bar_opacity: 0.92,
+                overlay_opacity: 0.80,
+                radius: 10,
+            },
+            is_custom: false,
+        },
+        NamedTheme {
+            name: "gruvbox-dark".to_string(),
+            description: "Warm retro groove with amber & aqua accents".to_string(),
+            palette: ThemePalette {
+                bg: "#282828".to_string(),
+                bg_alt: "#1d2021".to_string(),
+                surface: "#3c3836".to_string(),
+                border: "#504945".to_string(),
+                fg: "#ebdbb2".to_string(),
+                fg_muted: "#a89984".to_string(),
+                accent: "#fabd2f".to_string(),
+                accent2: "#8ec07c".to_string(),
+                success: "#b8bb26".to_string(),
+                warning: "#fe8019".to_string(),
+                danger: "#fb4934".to_string(),
+                bar_opacity: 0.94,
+                overlay_opacity: 0.80,
+                radius: 6,
+            },
+            is_custom: false,
+        },
+        NamedTheme {
+            name: "kanagawa".to_string(),
+            description: "Sumi ink dark tones inspired by Hokusai".to_string(),
+            palette: ThemePalette {
+                bg: "#1f1f28".to_string(),
+                bg_alt: "#16161d".to_string(),
+                surface: "#2a2a37".to_string(),
+                border: "#363646".to_string(),
+                fg: "#dcd7ba".to_string(),
+                fg_muted: "#938aa9".to_string(),
+                accent: "#7e9cd8".to_string(),
+                accent2: "#957fb8".to_string(),
+                success: "#98bb6c".to_string(),
+                warning: "#e6c384".to_string(),
+                danger: "#e82424".to_string(),
+                bar_opacity: 0.93,
+                overlay_opacity: 0.80,
+                radius: 8,
+            },
+            is_custom: false,
+        },
+    ]
+}
+
+fn hex_to_rgba(hex: &str, alpha: f64) -> String {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&trimmed[0..2], 16),
+            u8::from_str_radix(&trimmed[2..4], 16),
+            u8::from_str_radix(&trimmed[4..6], 16),
+        ) {
+            return format!("rgba({r}, {g}, {b}, {:.2})", alpha.clamp(0.0, 1.0));
+        }
+    }
+    hex.to_string()
+}
+
+/// Generates complete GTK4 CSS from the active theme + config typography + optional `~/.config/vim-shell/custom.css`.
+pub fn generate_css(config: &Config, theme: &NamedTheme) -> String {
+    let p = &theme.palette;
+    let bar_bg = hex_to_rgba(&p.bg, p.bar_opacity);
+    let overlay_bg = hex_to_rgba(&p.bg, p.overlay_opacity);
+    let surface_soft = hex_to_rgba(&p.surface, 0.78);
+    let surface_tile = hex_to_rgba(&p.surface, 0.52);
+    let fg_soft = hex_to_rgba(&p.fg, 0.14);
+    let fg_tile_sel = hex_to_rgba(&p.fg, 0.16);
+    let fg_border = hex_to_rgba(&p.fg, 0.48);
+    let accent_soft = hex_to_rgba(&p.accent, 0.28);
+    let r = p.radius;
+    let r_sm = (r * 3 / 4).max(6);
+    let r_tile = (r + 4).max(14);
+    let font = &config.font_family;
+    let font_size = config.font_size;
+    let overlay_font_size = (font_size + 2).max(13);
+    let bar_font_size = font_size.saturating_sub(1).max(9);
+
+    let mut css = format!(
+        r#"
+window, .vim-shell-root {{
+    background: transparent;
+    color: {fg};
+    font-family: "{font}", monospace;
+    font-size: {font_size}px;
+}}
+
+/* ================= TOP / BOTTOM BAR (Quickshell BarGroup style) ================= */
+.bar-root-islands {{
+    background: transparent;
+}}
+
+.bar-root-islands button,
+.bar-container button {{
+    min-height: 0;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    box-shadow: none;
+}}
+
+.bar-island {{
+    background-color: {bar_bg};
+    border: 1px solid {border};
+    border-radius: {r}px;
+    padding: 0 7px;
+    min-height: 0;
+    font-size: {bar_font_size}px;
+}}
+
+/* Keep every bar label vertically centered: no stray padding or extra line spacing */
+.bar-island label,
+.bar-container label {{
+    padding-top: 0;
+    padding-bottom: 0;
+    margin-top: 0;
+    margin-bottom: 0;
+    min-height: 0;
+    line-height: 1;
+}}
+
+.bar-container {{
+    background-color: {bar_bg};
+    border: 1px solid {border};
+    border-radius: {r}px;
+    padding: 0 7px;
+    min-height: 0;
+    font-size: {bar_font_size}px;
+}}
+
+.bar-pill {{
+    background: transparent;
+    border-radius: 999px;
+    padding: 0 3px;
+    min-height: 0;
+    color: {fg};
+}}
+
+.bar-pill:hover {{
+    background-color: {surface_soft};
+}}
+
+.bar-button,
+.bar-button:hover,
+.bar-button:active,
+.bar-button:focus,
+.bar-button:focus-visible {{
+    background: none;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+.bar-button {{
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+    margin: 0;
+    min-height: 0;
+    min-width: 0;
+    color: {fg};
+}}
+
+.bar-mode-pill {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    color: {fg};
+    font-weight: 700;
+    border-radius: {r_sm}px;
+    padding: 0 5px;
+    min-height: 0;
+}}
+
+.bar-mode-pill:hover {{
+    background-color: {accent};
+    color: {fg};
+}}
+
+/* Quickshell WorkspaceItem pill aesthetic */
+.bar-workspaces {{
+    background: transparent;
+    padding: 0 2px;
+    min-height: 0;
+}}
+
+.bar-workspaces .ws-btn {{
+    background-color: {fg_muted};
+    border: none;
+    border-radius: 999px;
+    color: {fg};
+    padding: 1px 4px 0 4px;
+    margin: 0 2px;
+    min-height: 11px;
+    min-width: 20px;
+    font-size: 8px;
+    font-weight: 700;
+    transition: all 220ms ease;
+}}
+
+.bar-workspaces .ws-btn:hover {{
+    background-color: {surface};
+    color: {fg};
+}}
+
+.bar-workspaces .ws-btn.occupied {{
+    background-color: {fg_muted};
+    color: {fg};
+}}
+
+.bar-workspaces .ws-btn.active {{
+    background-color: {fg};
+    color: {bg};
+    min-width: 40px;
+    min-height: 11px;
+    margin: 0 2px;
+    font-weight: 800;
+}}
+
+.bar-active-window {{
+    color: {fg_muted};
+    padding: 0 4px;
+}}
+
+.bar-clock {{
+    font-weight: 600;
+    color: {fg};
+    padding: 0 3px;
+}}
+
+.bar-separator {{
+    color: {border};
+    padding: 0 2px;
+}}
+
+/* Quickshell Battery alert tiers (warn <30%, low <15%, crit <10%) */
+.bar-warn {{
+    background-color: {warning};
+    color: {fg};
+    border-radius: 999px;
+    padding: 0 6px;
+    font-weight: 700;
+}}
+
+.bar-danger {{
+    background-color: {danger};
+    color: {fg};
+    border-radius: 999px;
+    padding: 0 6px;
+    font-weight: 700;
+}}
+
+.bar-crit {{
+    background-color: #ff0022;
+    color: {fg};
+    border-radius: 999px;
+    padding: 0 10px;
+    font-weight: 800;
+}}
+
+.bar-muted {{
+    color: {fg_muted};
+}}
+
+/* ================= VIM COMMAND OVERLAY (GNOME Launcher + Quickshell palette) ================= */
+.overlay-backdrop {{
+    background-color: transparent;
+}}
+
+.overlay-panel {{
+    background-color: {overlay_bg};
+    border: none;
+    border-radius: 0;
+    font-size: {overlay_font_size}px;
+}}
+
+.overlay-topbar {{
+    padding: 14px 28px 8px 28px;
+}}
+
+.mode-badge {{
+    border-radius: 999px;
+    padding: 3px 11px;
+    font-size: 11px;
+    font-weight: 800;
+    color: {bg};
+    background-color: {fg};
+}}
+
+.mode-badge.mode-filter {{
+    background-color: {accent2};
+    color: {bg};
+}}
+
+.mode-badge.mode-command {{
+    background-color: {accent};
+    color: {fg};
+}}
+
+.mode-badge.mode-prompt {{
+    background-color: {warning};
+    color: {fg};
+}}
+
+.mode-badge.mode-confirm {{
+    background-color: {danger};
+    color: {fg};
+}}
+
+.header-breadcrumb {{
+    font-weight: 700;
+    font-size: 14px;
+    color: {fg};
+    margin-left: 4px;
+}}
+
+.header-count {{
+    color: {fg_muted};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+/* GNOME-style centered pill search / command bar */
+.search-bar-wrap {{
+    padding: 8px 24px 12px 24px;
+}}
+
+.search-pill {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: 999px;
+    padding: 10px 18px;
+    transition: all 140ms ease;
+}}
+
+.search-pill.inline {{
+    padding: 6px 18px;
+}}
+
+.search-pill:hover {{
+    border-color: {border};
+}}
+
+.search-pill.focused {{
+    background-color: {bg};
+    border: 1px solid {fg_border};
+    box-shadow: 0 0 0 2px {fg_soft};
+}}
+
+.search-pill-icon {{
+    color: {accent2};
+    font-size: 15px;
+    font-weight: 800;
+}}
+
+.search-pill-text {{
+    color: {fg};
+    font-size: 14px;
+    font-weight: 500;
+}}
+
+.search-pill-text.placeholder {{
+    color: {fg_muted};
+    font-weight: 400;
+}}
+
+/* Calculator Hero Banner (shown above the GNOME app grid) */
+.calc-hero {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    padding: 14px 20px;
+    margin: 4px 2px 10px 2px;
+}}
+
+.calc-hero.selected {{
+    background-color: {fg_tile_sel};
+    border: 1px solid {fg_border};
+}}
+
+.calc-hero-icon {{
+    font-size: 28px;
+    color: {accent2};
+}}
+
+.calc-hero-value {{
+    font-size: 22px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.calc-hero-sub {{
+    font-size: 12px;
+    color: {fg_muted};
+}}
+
+/* GNOME-style App Launcher Icon Grid */
+.app-tile {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: {r_tile}px;
+    padding: 16px 10px 14px 10px;
+    transition: all 120ms ease;
+}}
+
+.app-tile:hover {{
+    background-color: {surface_tile};
+    border-color: {surface};
+}}
+
+.app-tile.selected {{
+    background-color: {fg_tile_sel};
+    border: 1px solid {fg_border};
+}}
+
+.app-tile-glyph {{
+    font-size: 38px;
+    color: {fg};
+}}
+
+.app-tile-title {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {fg};
+}}
+
+/* Emoji board */
+.emoji-tile {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: {r_sm}px;
+    padding: 6px 0;
+    transition: all 100ms ease;
+}}
+
+.emoji-tile:hover {{
+    background-color: {surface_tile};
+    border-color: {surface};
+}}
+
+.emoji-tile.selected {{
+    background-color: {fg_tile_sel};
+    border: 1px solid {fg_border};
+}}
+
+.emoji-glyph {{
+    font-size: 28px;
+}}
+
+/* Leader / Which-Key Grid */
+.leader-card {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    padding: 16px 18px;
+    transition: all 120ms ease;
+}}
+
+.leader-card:hover {{
+    border-color: {fg_border};
+    background-color: {surface};
+}}
+
+.leader-key {{
+    background-color: {surface_soft};
+    color: {fg};
+    border: 1px solid {fg_border};
+    border-radius: {r_sm}px;
+    padding: 6px 12px;
+    font-size: 14px;
+    font-weight: 800;
+    min-width: 28px;
+}}
+
+.leader-title {{
+    font-size: 14px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.leader-desc {{
+    color: {fg_muted};
+    font-size: 12px;
+}}
+
+/* Module List Rows */
+.item-row {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: {r_sm}px;
+    padding: 9px 14px;
+    margin: 2px 4px;
+}}
+
+.item-row.selected {{
+    background-color: {fg_soft};
+    border-color: {fg_border};
+}}
+
+.item-title {{
+    font-size: 13px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.item-subtitle {{
+    color: {fg_muted};
+    font-size: 12px;
+}}
+
+.item-badge {{
+    background-color: {surface};
+    color: {fg};
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 700;
+}}
+
+.item-badge.active {{
+    background-color: {success};
+    color: {bg};
+}}
+
+.item-badge.warning {{
+    background-color: {warning};
+    color: {fg};
+}}
+
+.item-badge.danger {{
+    background-color: {danger};
+    color: {fg};
+}}
+
+.item-badge.accent {{
+    background-color: {accent};
+    color: {fg};
+}}
+
+.item-bar-track {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: 999px;
+    min-height: 6px;
+}}
+
+.item-bar-fill {{
+    background-color: {fg};
+    border-radius: 999px;
+    min-height: 6px;
+}}
+
+/* Wallpaper Thumbnail Cards */
+.thumb-card {{
+    background-color: {bg_alt};
+    border: 2px solid {surface};
+    border-radius: {r_tile}px;
+    padding: 8px;
+}}
+
+.thumb-card.selected {{
+    border: 2px solid {fg};
+    background-color: {accent_soft};
+}}
+
+/* Now-playing media cards (bottom of the launcher) */
+.media-bar {{
+    padding: 8px 16px 12px 16px;
+}}
+
+.media-card {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    padding: 8px 10px;
+}}
+
+.media-card.playing {{
+    border-color: {fg_border};
+}}
+
+.media-art {{
+    border-radius: {r_sm}px;
+    background-color: {surface};
+}}
+
+.media-art-fallback {{
+    font-size: 24px;
+    color: {fg_muted};
+}}
+
+.media-title {{
+    font-size: 13px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.media-artist {{
+    font-size: 11px;
+    color: {fg_muted};
+}}
+
+.media-btn {{
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    border-radius: 999px;
+    min-height: 0;
+    min-width: 0;
+    padding: 6px 9px;
+    color: {fg};
+    font-size: 15px;
+}}
+
+.media-btn:hover {{
+    background-color: {surface_tile};
+}}
+
+/* Statusline */
+.overlay-statusline {{
+    background-color: {bg_alt};
+    border-top: 1px solid {surface};
+    padding: 8px 28px;
+    font-size: 11px;
+}}
+
+.status-hints {{
+    color: {fg_muted};
+}}
+
+.status-message {{
+    color: {accent2};
+    font-weight: 700;
+}}
+
+.status-error {{
+    color: {danger};
+    font-weight: 700;
+}}
+
+.empty-state {{
+    color: {fg_muted};
+    font-size: 14px;
+    padding: 48px;
+}}
+"#,
+        bg = p.bg,
+        bg_alt = p.bg_alt,
+        surface = p.surface,
+        border = p.border,
+        fg = p.fg,
+        fg_muted = p.fg_muted,
+        accent = p.accent,
+        accent2 = p.accent2,
+        success = p.success,
+        warning = p.warning,
+        danger = p.danger,
+    );
+
+    let custom_css_path = config_dir().join("custom.css");
+    if let Ok(extra) = fs::read_to_string(custom_css_path) {
+        if !extra.trim().is_empty() {
+            css.push_str("\n/* User custom.css */\n");
+            css.push_str(&extra);
+        }
+    }
+
+    css
+}
+
+/// Runs the user's optional `on_theme_change` shell hook after a theme switch.
+pub fn run_theme_hook(config: &Config, theme: &NamedTheme) {
+    let Some(template) = &config.on_theme_change else {
+        return;
+    };
+    let p = &theme.palette;
+    let cmd = template
+        .replace("{name}", &theme.name)
+        .replace("{bg}", &p.bg)
+        .replace("{bg_alt}", &p.bg_alt)
+        .replace("{fg}", &p.fg)
+        .replace("{accent}", &p.accent)
+        .replace("{accent2}", &p.accent2);
+
+    let _ = Command::new("sh").arg("-c").arg(cmd).spawn();
+}

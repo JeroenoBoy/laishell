@@ -1,0 +1,1608 @@
+use crate::calc;
+use crate::modules::{BadgeStyle, ItemAction, ModuleItem, ModuleRegistry, ModuleViewMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExReturnMode {
+    Leader,
+    ModuleNormal,
+    Filter,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VimMode {
+    /// Root which-key leader screen.
+    Leader,
+    /// Normal Vim navigation inside an active module.
+    ModuleNormal,
+    /// `/` fuzzy filtering (and calculator) inside an active module.
+    Filter,
+    /// `:` Ex-command prompt with live autocompletion.
+    ExCommand { return_mode: ExReturnMode },
+    /// Inline input prompt (e.g. Wi-Fi password).
+    PromptInput {
+        prompt: String,
+        secret: bool,
+        context_id: String,
+        buffer: String,
+    },
+    /// Confirmation guard (e.g. Shutdown / Reboot / Logout).
+    Confirm { prompt: String, action_id: String },
+}
+
+impl VimMode {
+    pub fn badge_label(&self) -> &'static str {
+        match self {
+            Self::Leader => "LEADER",
+            Self::ModuleNormal => "NORMAL",
+            Self::Filter => "FILTER",
+            Self::ExCommand { .. } => "COMMAND",
+            Self::PromptInput { .. } => "INPUT",
+            Self::Confirm { .. } => "CONFIRM",
+        }
+    }
+
+    pub fn css_class(&self) -> &'static str {
+        match self {
+            Self::Leader | Self::ModuleNormal => "mode-normal",
+            Self::Filter => "mode-filter",
+            Self::ExCommand { .. } => "mode-command",
+            Self::PromptInput { .. } => "mode-prompt",
+            Self::Confirm { .. } => "mode-confirm",
+        }
+    }
+}
+
+/// Abstract key input decoupled from GTK4 so the modal FSM can be unit-tested cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyInput {
+    Char(char),
+    Ctrl(char),
+    Escape,
+    Enter,
+    Backspace,
+    Tab,
+    BackTab,
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VimEffect {
+    None,
+    Redraw,
+    CloseOverlay,
+    OpenModule { id: String, start_filter: bool },
+    ReturnToLeader,
+    TriggerAction(ItemAction),
+    SubmitPrompt { context_id: String, input: String },
+    ConfirmAction { action_id: String },
+    ExecuteExCommand(ExCommand),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExCommand {
+    Quit,
+    Reload,
+    OpenLeader,
+    OpenModule(String),
+    SetTheme(String),
+    WallpaperQuery(String),
+    WallpaperRandom,
+    WallpaperToggleMode,
+    SetVolume(String),
+    ToggleMute,
+    SetMicVolume(String),
+    ToggleMicMute,
+    SetAudioSink(String),
+    SetAudioSource(String),
+    SetBrightness(String),
+    SetScale {
+        scale: f64,
+        monitor: Option<String>,
+    },
+    SetRotate {
+        transform: u8,
+        monitor: Option<String>,
+    },
+    SetVrr(String),
+    SetDpms {
+        state: String,
+        monitor: Option<String>,
+    },
+    SetWifi(bool),
+    SetBluetooth(bool),
+    Calc(String),
+    Power(String),
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandCompletion {
+    /// Text inserted into `command_buffer` when selected via Tab (trailing space means expects an argument).
+    pub insert_text: String,
+    /// Display command syntax shown in the completion list (e.g. `:vol <0-150|+N|-N|mute>`).
+    pub label: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Nerd Font glyph.
+    pub icon: String,
+    /// Category badge (`Module`, `Setting`, `Power`, `Theme`, `Shell`).
+    pub category: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VimState {
+    pub mode: VimMode,
+    pub active_module_id: Option<String>,
+    pub view_mode: ModuleViewMode,
+    pub grid_columns: usize,
+    /// Module opened with the search bar focused: `Esc` leaves it instead of dropping to Normal mode.
+    pub auto_filter: bool,
+    pub all_items: Vec<ModuleItem>,
+    pub filtered_indices: Vec<usize>,
+    /// Live calculator result shown at index 0 in the App Launcher when `filter_query` is math.
+    pub calc_item: Option<ModuleItem>,
+    pub selected: usize,
+    pub filter_query: String,
+    pub command_buffer: String,
+    pub ex_selected: usize,
+    pub count_prefix: Option<usize>,
+    pub pending_g: bool,
+    pub status_message: Option<String>,
+    pub status_is_error: bool,
+}
+
+impl Default for VimState {
+    fn default() -> Self {
+        Self {
+            mode: VimMode::Leader,
+            active_module_id: None,
+            view_mode: ModuleViewMode::List,
+            grid_columns: 3,
+            auto_filter: false,
+            all_items: Vec::new(),
+            filtered_indices: Vec::new(),
+            calc_item: None,
+            selected: 0,
+            filter_query: String::new(),
+            command_buffer: String::new(),
+            ex_selected: 0,
+            count_prefix: None,
+            pending_g: false,
+            status_message: None,
+            status_is_error: false,
+        }
+    }
+}
+
+impl VimState {
+    pub fn reset_to_leader(&mut self) {
+        self.mode = VimMode::Leader;
+        self.auto_filter = false;
+        self.active_module_id = None;
+        self.all_items.clear();
+        self.filtered_indices.clear();
+        self.calc_item = None;
+        self.selected = 0;
+        self.filter_query.clear();
+        self.command_buffer.clear();
+        self.ex_selected = 0;
+        self.count_prefix = None;
+        self.pending_g = false;
+        self.status_message = None;
+        self.status_is_error = false;
+    }
+
+    pub fn set_items(&mut self, items: Vec<ModuleItem>, view_mode: ModuleViewMode) {
+        let prev_selected_id = self.selected_item().map(|it| it.id.clone());
+        self.all_items = items;
+        self.view_mode = view_mode;
+        self.recompute_filter();
+
+        if let Some(prev_id) = prev_selected_id {
+            let total = self.filtered_len();
+            for pos in 0..total {
+                if let Some(it) = self.visible_item(pos) {
+                    if it.id == prev_id {
+                        self.selected = pos;
+                        return;
+                    }
+                }
+            }
+        }
+        let total = self.filtered_len();
+        if total > 0 {
+            self.selected = self.selected.min(total - 1);
+        } else {
+            self.selected = 0;
+        }
+    }
+
+    pub fn recompute_filter(&mut self) {
+        self.calc_item = if self.active_module_id.as_deref() == Some("apps") {
+            calc::evaluate_launcher_expr(&self.filter_query).map(|res| {
+                let mut sub = format!("{} · Enter to copy result", res.expression);
+                if let Some(hex) = &res.alt_hint {
+                    sub = format!("{} ({hex}) · Enter to copy result", res.expression);
+                }
+                ModuleItem::new("__calc", format!("= {}", res.value_str))
+                    .with_subtitle(sub)
+                    .with_icon("󰃬")
+                    .with_badge("Calc", BadgeStyle::Accent)
+                    .with_meta("calc_result", res.value_str)
+            })
+        } else {
+            None
+        };
+
+        if self.filter_query.trim().is_empty() {
+            self.filtered_indices = (0..self.all_items.len()).collect();
+        } else {
+            let mut scored: Vec<(usize, i32)> = self
+                .all_items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    fuzzy_score(&self.filter_query, &item.search_text).map(|score| (idx, score))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            self.filtered_indices = scored.into_iter().map(|(i, _)| i).collect();
+        }
+
+        let total = self.filtered_len();
+        if total == 0 {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(total - 1);
+        }
+    }
+
+    pub fn visible_item(&self, pos: usize) -> Option<&ModuleItem> {
+        if let Some(calc) = &self.calc_item {
+            if pos == 0 {
+                return Some(calc);
+            }
+            let idx = *self.filtered_indices.get(pos - 1)?;
+            self.all_items.get(idx)
+        } else {
+            let idx = *self.filtered_indices.get(pos)?;
+            self.all_items.get(idx)
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<&ModuleItem> {
+        self.visible_item(self.selected)
+    }
+
+    pub fn filtered_len(&self) -> usize {
+        self.filtered_indices.len() + usize::from(self.calc_item.is_some())
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = Some(msg.into());
+        self.status_is_error = is_error;
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status_message = None;
+        self.status_is_error = false;
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: KeyInput,
+        registry: &ModuleRegistry,
+        theme_names: &[String],
+    ) -> VimEffect {
+        // Clear transient error/status on next keypress
+        self.status_message = None;
+        self.status_is_error = false;
+
+        match self.mode.clone() {
+            VimMode::Leader => self.handle_leader_key(key, registry),
+            VimMode::ModuleNormal => self.handle_module_normal_key(key),
+            VimMode::Filter => self.handle_filter_key(key),
+            VimMode::ExCommand { return_mode } => {
+                self.handle_ex_command_key(key, return_mode, registry, theme_names)
+            }
+            VimMode::PromptInput {
+                prompt,
+                secret,
+                context_id,
+                mut buffer,
+            } => match key {
+                KeyInput::Escape | KeyInput::Ctrl('[') => {
+                    self.mode = VimMode::ModuleNormal;
+                    VimEffect::Redraw
+                }
+                KeyInput::Enter => {
+                    self.mode = VimMode::ModuleNormal;
+                    VimEffect::SubmitPrompt {
+                        context_id,
+                        input: buffer,
+                    }
+                }
+                KeyInput::Backspace => {
+                    buffer.pop();
+                    self.mode = VimMode::PromptInput {
+                        prompt,
+                        secret,
+                        context_id,
+                        buffer,
+                    };
+                    VimEffect::Redraw
+                }
+                KeyInput::Ctrl('u') => {
+                    buffer.clear();
+                    self.mode = VimMode::PromptInput {
+                        prompt,
+                        secret,
+                        context_id,
+                        buffer,
+                    };
+                    VimEffect::Redraw
+                }
+                KeyInput::Char(c) => {
+                    buffer.push(c);
+                    self.mode = VimMode::PromptInput {
+                        prompt,
+                        secret,
+                        context_id,
+                        buffer,
+                    };
+                    VimEffect::Redraw
+                }
+                _ => VimEffect::None,
+            },
+            VimMode::Confirm { action_id, .. } => match key {
+                KeyInput::Enter | KeyInput::Char('y') | KeyInput::Char('Y') => {
+                    self.mode = VimMode::ModuleNormal;
+                    VimEffect::ConfirmAction { action_id }
+                }
+                KeyInput::Escape
+                | KeyInput::Ctrl('[')
+                | KeyInput::Char('n')
+                | KeyInput::Char('N')
+                | KeyInput::Char('q') => {
+                    self.mode = VimMode::ModuleNormal;
+                    self.set_status("Cancelled", false);
+                    VimEffect::Redraw
+                }
+                _ => VimEffect::None,
+            },
+        }
+    }
+
+    fn handle_leader_key(&mut self, key: KeyInput, registry: &ModuleRegistry) -> VimEffect {
+        match key {
+            KeyInput::Escape | KeyInput::Ctrl('[') | KeyInput::Char('q') => VimEffect::CloseOverlay,
+            KeyInput::Char(':') => {
+                self.command_buffer.clear();
+                self.ex_selected = 0;
+                self.mode = VimMode::ExCommand {
+                    return_mode: ExReturnMode::Leader,
+                };
+                VimEffect::Redraw
+            }
+            KeyInput::Char('/') | KeyInput::Char(' ') => VimEffect::OpenModule {
+                id: "apps".to_string(),
+                start_filter: true,
+            },
+            KeyInput::Char(ch) => {
+                if let Some(module) = registry.by_key(ch) {
+                    VimEffect::OpenModule {
+                        id: module.id().to_string(),
+                        start_filter: false,
+                    }
+                } else {
+                    self.set_status(format!("No module bound to `{ch}`"), true);
+                    VimEffect::Redraw
+                }
+            }
+            _ => VimEffect::None,
+        }
+    }
+
+    fn handle_module_normal_key(&mut self, key: KeyInput) -> VimEffect {
+        // Handle `gg` motion
+        if self.pending_g {
+            self.pending_g = false;
+            if key == KeyInput::Char('g') {
+                self.selected = 0;
+                self.count_prefix = None;
+                return VimEffect::Redraw;
+            }
+        }
+
+        // Numeric Vim count prefix (`5j`, `12G`)
+        if let KeyInput::Char(d @ '0'..='9') = key {
+            let digit = (d as u8 - b'0') as usize;
+            if digit > 0 || self.count_prefix.is_some() {
+                let next = self
+                    .count_prefix
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit)
+                    .min(999);
+                self.count_prefix = Some(next);
+                return VimEffect::Redraw;
+            }
+        }
+
+        let count = self.count_prefix.take().unwrap_or(1);
+
+        match key {
+            KeyInput::Char('j') | KeyInput::Down | KeyInput::Ctrl('n') => {
+                self.move_vertical(count as isize);
+                VimEffect::Redraw
+            }
+            KeyInput::Char('k') | KeyInput::Up | KeyInput::Ctrl('p') => {
+                self.move_vertical(-(count as isize));
+                VimEffect::Redraw
+            }
+            KeyInput::Ctrl('d') => {
+                let step = if self.view_mode.is_grid() { 2 } else { 6 };
+                self.move_vertical(step);
+                VimEffect::Redraw
+            }
+            KeyInput::Ctrl('u') => {
+                let step = if self.view_mode.is_grid() { -2 } else { -6 };
+                self.move_vertical(step);
+                VimEffect::Redraw
+            }
+            KeyInput::Char('g') => {
+                self.pending_g = true;
+                VimEffect::Redraw
+            }
+            KeyInput::Char('G') => {
+                let total = self.filtered_len();
+                if total > 0 {
+                    self.selected = if count > 1 {
+                        (count - 1).min(total - 1)
+                    } else {
+                        total - 1
+                    };
+                }
+                VimEffect::Redraw
+            }
+            KeyInput::Char('h') | KeyInput::Left => {
+                if self.view_mode.is_grid() {
+                    self.move_selection(-(count as isize));
+                    VimEffect::Redraw
+                } else {
+                    VimEffect::TriggerAction(ItemAction::Decrement)
+                }
+            }
+            KeyInput::Char('l') | KeyInput::Right => {
+                if self.view_mode.is_grid() {
+                    self.move_selection(count as isize);
+                    VimEffect::Redraw
+                } else {
+                    VimEffect::TriggerAction(ItemAction::Increment)
+                }
+            }
+            KeyInput::Enter => VimEffect::TriggerAction(ItemAction::Select),
+            KeyInput::Char(' ') | KeyInput::Char('t') | KeyInput::Char('m') => {
+                VimEffect::TriggerAction(ItemAction::Toggle)
+            }
+            KeyInput::Char('d') => VimEffect::TriggerAction(ItemAction::Delete),
+            KeyInput::Char('r') => VimEffect::TriggerAction(ItemAction::Refresh),
+            KeyInput::Char('/') => {
+                self.mode = VimMode::Filter;
+                VimEffect::Redraw
+            }
+            KeyInput::Char(':') => {
+                self.command_buffer.clear();
+                self.ex_selected = 0;
+                self.mode = VimMode::ExCommand {
+                    return_mode: ExReturnMode::ModuleNormal,
+                };
+                VimEffect::Redraw
+            }
+            KeyInput::Backspace | KeyInput::Char('-') => VimEffect::ReturnToLeader,
+            KeyInput::Char('q') => VimEffect::CloseOverlay,
+            KeyInput::Escape | KeyInput::Ctrl('[') => {
+                if !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                    self.recompute_filter();
+                    VimEffect::Redraw
+                } else {
+                    VimEffect::ReturnToLeader
+                }
+            }
+            _ => VimEffect::None,
+        }
+    }
+
+    fn handle_filter_key(&mut self, key: KeyInput) -> VimEffect {
+        match key {
+            KeyInput::Escape | KeyInput::Ctrl('[') => {
+                if self.auto_filter {
+                    // Search-first modules (apps, emoji): a single Esc goes to the leader menu
+                    VimEffect::ReturnToLeader
+                } else if !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                    self.recompute_filter();
+                    self.selected = 0;
+                    VimEffect::Redraw
+                } else {
+                    self.mode = VimMode::ModuleNormal;
+                    VimEffect::Redraw
+                }
+            }
+            // Typing `:` at the start of the filter bar seamlessly enters Ex-command mode (`:b`, `:w`, `:vol 50`, etc.)
+            KeyInput::Char(':') if self.filter_query.is_empty() => {
+                self.command_buffer.clear();
+                self.ex_selected = 0;
+                self.mode = VimMode::ExCommand {
+                    return_mode: ExReturnMode::Filter,
+                };
+                VimEffect::Redraw
+            }
+            KeyInput::Enter => VimEffect::TriggerAction(ItemAction::Select),
+            KeyInput::Down => {
+                self.move_vertical(1);
+                VimEffect::Redraw
+            }
+            KeyInput::Up => {
+                self.move_vertical(-1);
+                VimEffect::Redraw
+            }
+            KeyInput::Right | KeyInput::Ctrl('n') | KeyInput::Tab => {
+                self.move_selection(1);
+                VimEffect::Redraw
+            }
+            KeyInput::Left | KeyInput::Ctrl('p') | KeyInput::BackTab => {
+                self.move_selection(-1);
+                VimEffect::Redraw
+            }
+            KeyInput::Backspace => {
+                self.filter_query.pop();
+                self.recompute_filter();
+                self.selected = 0;
+                VimEffect::Redraw
+            }
+            KeyInput::Ctrl('u') => {
+                self.filter_query.clear();
+                self.recompute_filter();
+                self.selected = 0;
+                VimEffect::Redraw
+            }
+            KeyInput::Ctrl('w') => {
+                let trimmed = self.filter_query.trim_end();
+                let new_len = trimmed
+                    .rfind(char::is_whitespace)
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                self.filter_query.truncate(new_len);
+                self.recompute_filter();
+                self.selected = 0;
+                VimEffect::Redraw
+            }
+            KeyInput::Char(c) => {
+                self.filter_query.push(c);
+                self.recompute_filter();
+                self.selected = 0;
+                VimEffect::Redraw
+            }
+            _ => VimEffect::None,
+        }
+    }
+
+    fn restore_ex_return_mode(&mut self, return_mode: ExReturnMode) {
+        self.mode = match return_mode {
+            ExReturnMode::Leader => VimMode::Leader,
+            ExReturnMode::ModuleNormal => VimMode::ModuleNormal,
+            ExReturnMode::Filter => VimMode::Filter,
+        };
+    }
+
+    fn handle_ex_command_key(
+        &mut self,
+        key: KeyInput,
+        return_mode: ExReturnMode,
+        registry: &ModuleRegistry,
+        theme_names: &[String],
+    ) -> VimEffect {
+        let completions = ex_command_completions(&self.command_buffer, registry, theme_names);
+        if !completions.is_empty() {
+            self.ex_selected = self.ex_selected.min(completions.len() - 1);
+        } else {
+            self.ex_selected = 0;
+        }
+
+        match key {
+            KeyInput::Escape | KeyInput::Ctrl('[') => {
+                self.command_buffer.clear();
+                self.ex_selected = 0;
+                self.restore_ex_return_mode(return_mode);
+                VimEffect::Redraw
+            }
+            KeyInput::Down | KeyInput::Ctrl('n') => {
+                if !completions.is_empty() {
+                    self.ex_selected = (self.ex_selected + 1) % completions.len();
+                }
+                VimEffect::Redraw
+            }
+            KeyInput::Up | KeyInput::Ctrl('p') => {
+                if !completions.is_empty() {
+                    self.ex_selected = if self.ex_selected == 0 {
+                        completions.len() - 1
+                    } else {
+                        self.ex_selected - 1
+                    };
+                }
+                VimEffect::Redraw
+            }
+            KeyInput::Tab => {
+                if let Some(comp) = completions.get(self.ex_selected) {
+                    if self.command_buffer == comp.insert_text && completions.len() > 1 {
+                        self.ex_selected = (self.ex_selected + 1) % completions.len();
+                        self.command_buffer = completions[self.ex_selected].insert_text.clone();
+                    } else {
+                        self.command_buffer = comp.insert_text.clone();
+                        self.ex_selected = 0;
+                    }
+                }
+                VimEffect::Redraw
+            }
+            KeyInput::BackTab => {
+                if !completions.is_empty() {
+                    self.ex_selected = if self.ex_selected == 0 {
+                        completions.len() - 1
+                    } else {
+                        self.ex_selected - 1
+                    };
+                    self.command_buffer = completions[self.ex_selected].insert_text.clone();
+                }
+                VimEffect::Redraw
+            }
+            KeyInput::Enter => {
+                let mut cmd = parse_ex_command(&self.command_buffer, registry);
+                // If user typed a partial prefix (e.g. `:blu` or empty + arrow-selected a completion),
+                // fill or execute the highlighted completion!
+                if matches!(cmd, ExCommand::Unknown(_)) {
+                    if let Some(comp) = completions.get(self.ex_selected) {
+                        if comp.insert_text.ends_with(' ') {
+                            // Needs an argument (e.g. `:vol `) — complete into buffer and let user type value
+                            self.command_buffer = comp.insert_text.clone();
+                            self.ex_selected = 0;
+                            return VimEffect::Redraw;
+                        } else {
+                            cmd = parse_ex_command(&comp.insert_text, registry);
+                        }
+                    }
+                }
+                self.command_buffer.clear();
+                self.ex_selected = 0;
+                self.restore_ex_return_mode(return_mode);
+                VimEffect::ExecuteExCommand(cmd)
+            }
+            KeyInput::Backspace => {
+                if self.command_buffer.pop().is_none() {
+                    self.ex_selected = 0;
+                    self.restore_ex_return_mode(return_mode);
+                } else {
+                    self.ex_selected = 0;
+                }
+                VimEffect::Redraw
+            }
+            KeyInput::Ctrl('u') => {
+                self.command_buffer.clear();
+                self.ex_selected = 0;
+                VimEffect::Redraw
+            }
+            KeyInput::Char(c) => {
+                self.command_buffer.push(c);
+                self.ex_selected = 0;
+                VimEffect::Redraw
+            }
+            _ => VimEffect::None,
+        }
+    }
+
+    fn move_vertical(&mut self, rows: isize) {
+        if !self.view_mode.is_grid() {
+            self.move_selection(rows);
+            return;
+        }
+        let len = self.filtered_len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        let cols = self.grid_columns.max(1) as isize;
+        let has_calc = self.calc_item.is_some();
+
+        if has_calc && self.selected == 0 {
+            if rows > 0 && len > 1 {
+                let target = 1 + (rows - 1) * cols;
+                self.selected = target.clamp(0, (len - 1) as isize) as usize;
+            }
+            return;
+        }
+
+        if has_calc && rows < 0 {
+            let grid_idx = (self.selected - 1) as isize;
+            let next_grid = grid_idx + rows * cols;
+            if next_grid < 0 {
+                self.selected = 0;
+            } else {
+                self.selected = (next_grid + 1).clamp(0, (len - 1) as isize) as usize;
+            }
+            return;
+        }
+
+        self.move_selection(rows * cols);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let len = self.filtered_len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        let current = self.selected as isize;
+        let next = (current + delta).clamp(0, (len - 1) as isize);
+        self.selected = next as usize;
+    }
+}
+
+fn parse_bool_toggle(arg: &str) -> Option<bool> {
+    match arg.trim().to_lowercase().as_str() {
+        "on" | "1" | "true" | "enable" | "up" => Some(true),
+        "off" | "0" | "false" | "disable" | "down" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
+    let trimmed = raw.trim().trim_start_matches(':').trim();
+    if trimmed.is_empty() {
+        return ExCommand::Unknown(String::new());
+    }
+
+    // `:= 2 + 2` shorthand for calculator
+    if let Some(expr) = trimmed.strip_prefix('=') {
+        return ExCommand::Calc(expr.trim().to_string());
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or("").to_lowercase();
+    let arg = parts.next().map(str::trim).unwrap_or("");
+
+    match verb.as_str() {
+        "q" | "quit" | "close" => ExCommand::Quit,
+        "reload" => ExCommand::Reload,
+        "source" if arg.is_empty() => ExCommand::Reload,
+        "leader" | "menu" | "hub" => ExCommand::OpenLeader,
+        "lock" | "sleep" | "suspend" | "hibernate" | "logout" | "reboot" | "restart"
+        | "shutdown" | "poweroff" => ExCommand::Power(verb),
+        "mute" => ExCommand::ToggleMute,
+        "mic-mute" | "micmute" => ExCommand::ToggleMicMute,
+        "vol" | "volume" if !arg.is_empty() => ExCommand::SetVolume(arg.to_string()),
+        "mic" if !arg.is_empty() => {
+            if arg.eq_ignore_ascii_case("mute") || arg.eq_ignore_ascii_case("toggle") {
+                ExCommand::ToggleMicMute
+            } else {
+                ExCommand::SetMicVolume(arg.to_string())
+            }
+        }
+        "sink" | "output" if !arg.is_empty() => ExCommand::SetAudioSink(arg.to_string()),
+        "source" | "input" if !arg.is_empty() => ExCommand::SetAudioSource(arg.to_string()),
+        "bright" | "brightness" | "bl" if !arg.is_empty() => {
+            ExCommand::SetBrightness(arg.to_string())
+        }
+        "scale" if !arg.is_empty() => {
+            let mut sp = arg.split_whitespace();
+            let val = sp
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('x')
+                .parse::<f64>();
+            let monitor = sp.next().map(String::from);
+            match val {
+                Ok(scale) => ExCommand::SetScale { scale, monitor },
+                Err(_) => ExCommand::Unknown(trimmed.to_string()),
+            }
+        }
+        "rotate" | "rot" | "transform" if !arg.is_empty() => {
+            let mut sp = arg.split_whitespace();
+            let deg = sp.next().unwrap_or("").trim_end_matches('°');
+            let transform = match deg {
+                "0" => Some(0),
+                "90" => Some(1),
+                "180" => Some(2),
+                "270" => Some(3),
+                _ => deg.parse::<u8>().ok().filter(|&v| v < 8),
+            };
+            let monitor = sp.next().map(String::from);
+            match transform {
+                Some(t) => ExCommand::SetRotate {
+                    transform: t,
+                    monitor,
+                },
+                None => ExCommand::Unknown(trimmed.to_string()),
+            }
+        }
+        "vrr" if !arg.is_empty() => ExCommand::SetVrr(arg.to_string()),
+        "dpms" if !arg.is_empty() => {
+            let mut sp = arg.split_whitespace();
+            let state = sp.next().unwrap_or("").to_string();
+            let monitor = sp.next().map(String::from);
+            ExCommand::SetDpms { state, monitor }
+        }
+        "wifi" | "w" if !arg.is_empty() => match parse_bool_toggle(arg) {
+            Some(on) => ExCommand::SetWifi(on),
+            None => ExCommand::Unknown(trimmed.to_string()),
+        },
+        "bt" | "bluetooth" | "b" if !arg.is_empty() => match parse_bool_toggle(arg) {
+            Some(on) => ExCommand::SetBluetooth(on),
+            None => ExCommand::Unknown(trimmed.to_string()),
+        },
+        "theme" if !arg.is_empty() => ExCommand::SetTheme(arg.to_string()),
+        "wall" | "wallpaper" | "wp" | "p" if !arg.is_empty() => {
+            match arg.to_lowercase().as_str() {
+                "random" | "shuffle" => ExCommand::WallpaperRandom,
+                "toggle" | "animate" | "mode" => ExCommand::WallpaperToggleMode,
+                _ => ExCommand::WallpaperQuery(arg.to_string()),
+            }
+        }
+        "calc" | "eval" if !arg.is_empty() => ExCommand::Calc(arg.to_string()),
+        _ => {
+            if let Some(module) = registry.by_id(&verb) {
+                ExCommand::OpenModule(module.id().to_string())
+            } else if verb.chars().count() == 1 && arg.is_empty() {
+                // Single-letter module key shortcuts (`:b`, `:w`, `:d`, `:p`, `:s`, `:t`, `:x`, `:a`, custom keys)
+                let ch = verb.chars().next().unwrap();
+                if let Some(module) = registry.by_key(ch) {
+                    ExCommand::OpenModule(module.id().to_string())
+                } else {
+                    ExCommand::Unknown(trimmed.to_string())
+                }
+            } else {
+                ExCommand::Unknown(trimmed.to_string())
+            }
+        }
+    }
+}
+
+/// Returns live autocompletion suggestions for `:` Ex-command mode (both commands and arguments).
+pub fn ex_command_completions(
+    buffer: &str,
+    registry: &ModuleRegistry,
+    theme_names: &[String],
+) -> Vec<CommandCompletion> {
+    let trimmed = buffer.trim_start();
+    let lower = trimmed.to_lowercase();
+
+    // `:= 2+2` shorthand and `:calc <expr>` show the live result as the only completion
+    if let Some(expr) = lower.strip_prefix('=') {
+        return vec![calc_completion(expr.trim())];
+    }
+    // Argument completions when a space has been typed after the verb
+    if let Some((verb_raw, rest_raw)) = lower.split_once(char::is_whitespace) {
+        let arg_prefix = rest_raw.trim_start();
+        if matches!(verb_raw, "calc" | "eval") {
+            return vec![calc_completion(arg_prefix.trim())];
+        }
+        return complete_arguments(verb_raw, arg_prefix, theme_names);
+    }
+
+    let mut all: Vec<CommandCompletion> = Vec::new();
+
+    // 1. All registered modules (built-in + user custom_modules) with single-key shortcut hint
+    for m in registry.all() {
+        all.push(CommandCompletion {
+            insert_text: m.id().to_string(),
+            label: format!(":{}  (:{})", m.id(), m.key()),
+            description: m.description().to_string(),
+            icon: m.icon().to_string(),
+            category: "Module".to_string(),
+        });
+    }
+
+    all.push(CommandCompletion {
+        insert_text: "leader".to_string(),
+        label: ":leader  (:menu)".to_string(),
+        description: "Open the Vim Leader command hub".to_string(),
+        icon: "".to_string(),
+        category: "Module".to_string(),
+    });
+
+    // 2. Direct value-setting commands
+    let settings_cmds: &[(&str, &str, &str, &str)] = &[
+        (
+            "calc ",
+            ":calc <expression>",
+            "Evaluate math, show the result live and copy it",
+            "󰃬",
+        ),
+        (
+            "vol ",
+            ":vol <0-150 | +N | -N | mute>",
+            "Set output volume or adjust by ±N%",
+            "󰕾",
+        ),
+        (
+            "mute",
+            ":mute",
+            "Toggle default audio output mute",
+            "󰖁",
+        ),
+        (
+            "mic ",
+            ":mic <0-150 | +N | -N | mute>",
+            "Set microphone input level or mute",
+            "󰍬",
+        ),
+        (
+            "sink ",
+            ":sink <id | name>",
+            "Switch default audio output device or port",
+            "󰋋",
+        ),
+        (
+            "source ",
+            ":source <id | name>",
+            "Switch default audio input device or mic port",
+            "󰍬",
+        ),
+        (
+            "bright ",
+            ":bright <1-100 | +N | -N>",
+            "Set screen brightness or adjust by ±N%",
+            "󰃠",
+        ),
+        (
+            "scale ",
+            ":scale <factor> [monitor]",
+            "Set Hyprland monitor HiDPI scale (e.g. 1.5)",
+            "󰍉",
+        ),
+        (
+            "rotate ",
+            ":rotate <0|90|180|270> [mon]",
+            "Rotate focused or named display",
+            "󰑵",
+        ),
+        (
+            "vrr ",
+            ":vrr <off | on | fullscreen>",
+            "Set Hyprland Adaptive Sync (VRR) mode",
+            "󰾪",
+        ),
+        (
+            "dpms ",
+            ":dpms <on | off> [monitor]",
+            "Turn display panel power on or off",
+            "󰐥",
+        ),
+        (
+            "wifi ",
+            ":wifi <on | off>",
+            "Enable or disable Wi-Fi radio",
+            "󰖩",
+        ),
+        (
+            "bt ",
+            ":bt <on | off>",
+            "Power Bluetooth adapter on or off",
+            "󰂯",
+        ),
+        (
+            "theme ",
+            ":theme <name>",
+            "Switch live color theme immediately",
+            "󰏘",
+        ),
+        (
+            "wall ",
+            ":wall <random | toggle | name>",
+            "Set wallpaper, randomize, or toggle animation mode",
+            "󰸉",
+        ),
+    ];
+
+    for &(insert, label, desc, icon) in settings_cmds {
+        all.push(CommandCompletion {
+            insert_text: insert.to_string(),
+            label: label.to_string(),
+            description: desc.to_string(),
+            icon: icon.to_string(),
+            category: "Setting".to_string(),
+        });
+    }
+
+    // 3. Power & Shell commands
+    let extra_cmds: &[(&str, &str, &str, &str, &str)] = &[
+        ("lock", ":lock", "Lock the screen now", "󰌾", "Power"),
+        ("sleep", ":sleep", "Suspend system to RAM", "󰤄", "Power"),
+        ("hibernate", ":hibernate", "Hibernate system to disk", "󰒲", "Power"),
+        ("logout", ":logout", "Exit Hyprland session", "󰍃", "Power"),
+        ("reboot", ":reboot", "Restart the computer", "󰜉", "Power"),
+        ("shutdown", ":shutdown", "Power off the computer", "󰐥", "Power"),
+        ("reload", ":reload", "Reload config.yaml, bar & theme", "󰑓", "Shell"),
+        ("quit", ":quit  (:q)", "Close the overlay", "󰅖", "Shell"),
+    ];
+
+    for &(insert, label, desc, icon, cat) in extra_cmds {
+        all.push(CommandCompletion {
+            insert_text: insert.to_string(),
+            label: label.to_string(),
+            description: desc.to_string(),
+            icon: icon.to_string(),
+            category: cat.to_string(),
+        });
+    }
+
+    if lower.is_empty() {
+        return all;
+    }
+
+    // Rank: exact single-letter module key match > prefix match > fuzzy match
+    let mut scored: Vec<(i32, usize, CommandCompletion)> = all
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            let cmd_name = c.insert_text.trim().to_lowercase();
+            // Check exact single-letter key shortcut for modules (e.g. `:b` -> bluetooth, `:w` -> wifi)
+            if lower.chars().count() == 1 {
+                let ch = lower.chars().next().unwrap();
+                if c.category == "Module"
+                    && registry
+                        .by_key(ch)
+                        .map(|m| m.id() == cmd_name)
+                        .unwrap_or(false)
+                {
+                    return Some((500, idx, c));
+                }
+                if ch == 'q' && cmd_name == "quit" {
+                    return Some((500, idx, c));
+                }
+                if ch == 'v' && cmd_name == "audio" {
+                    return Some((450, idx, c));
+                }
+            }
+            if cmd_name == lower {
+                return Some((400, idx, c));
+            }
+            if cmd_name.starts_with(&lower) {
+                return Some((300 - (cmd_name.len() as i32), idx, c));
+            }
+            let hay = format!("{} {} {}", c.label, c.description, c.category);
+            fuzzy_score(&lower, &hay).map(|s| (s, idx, c))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// Single live-evaluating completion for `:calc`.
+fn calc_completion(expr: &str) -> CommandCompletion {
+    if expr.is_empty() {
+        return CommandCompletion {
+            insert_text: "calc ".to_string(),
+            label: ":calc <expression>".to_string(),
+            description: "Type a math expression, e.g. sqrt(144) or 0xff + 1".to_string(),
+            icon: "󰃬".to_string(),
+            category: "Calc".to_string(),
+        };
+    }
+    match calc::evaluate_explicit(expr) {
+        Ok(r) => CommandCompletion {
+            insert_text: format!("calc {expr}"),
+            label: format!("= {}", r.value_str),
+            description: format!("{} · Enter to copy", r.expression),
+            icon: "󰃬".to_string(),
+            category: "Calc".to_string(),
+        },
+        Err(e) => CommandCompletion {
+            insert_text: format!("calc {expr}"),
+            label: format!(":calc {expr}"),
+            description: e,
+            icon: "󰃬".to_string(),
+            category: "Calc".to_string(),
+        },
+    }
+}
+
+fn complete_arguments(
+    verb: &str,
+    arg_prefix: &str,
+    theme_names: &[String],
+) -> Vec<CommandCompletion> {
+    let mut options: Vec<CommandCompletion> = Vec::new();
+    match verb {
+        "theme" => {
+            for t in theme_names {
+                options.push(CommandCompletion {
+                    insert_text: format!("theme {t}"),
+                    label: format!(":theme {t}"),
+                    description: "Apply color theme immediately".to_string(),
+                    icon: "󰏘".to_string(),
+                    category: "Theme".to_string(),
+                });
+            }
+        }
+        "vol" | "volume" => {
+            for (val, desc) in [
+                ("+5", "Increase output volume by 5%"),
+                ("-5", "Decrease output volume by 5%"),
+                ("25", "Set output volume to 25%"),
+                ("50", "Set output volume to 50%"),
+                ("75", "Set output volume to 75%"),
+                ("100", "Set output volume to 100%"),
+                ("mute", "Toggle output mute"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰕾".to_string(),
+                    category: "Audio".to_string(),
+                });
+            }
+        }
+        "mic" => {
+            for (val, desc) in [
+                ("mute", "Toggle microphone mute"),
+                ("+5", "Increase mic level by 5%"),
+                ("-5", "Decrease mic level by 5%"),
+                ("50", "Set mic level to 50%"),
+                ("80", "Set mic level to 80%"),
+                ("100", "Set mic level to 100%"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("mic {val}"),
+                    label: format!(":mic {val}"),
+                    description: desc.to_string(),
+                    icon: "󰍬".to_string(),
+                    category: "Audio".to_string(),
+                });
+            }
+        }
+        "bright" | "brightness" | "bl" => {
+            for (val, desc) in [
+                ("+10", "Increase screen brightness by 10%"),
+                ("-10", "Decrease screen brightness by 10%"),
+                ("10", "Set brightness to 10%"),
+                ("25", "Set brightness to 25%"),
+                ("50", "Set brightness to 50%"),
+                ("75", "Set brightness to 75%"),
+                ("100", "Set brightness to 100%"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰃠".to_string(),
+                    category: "Display".to_string(),
+                });
+            }
+        }
+        "scale" => {
+            for val in ["1.0", "1.25", "1.33", "1.5", "1.67", "1.75", "2.0"] {
+                options.push(CommandCompletion {
+                    insert_text: format!("scale {val}"),
+                    label: format!(":scale {val}"),
+                    description: format!("Set focused monitor scale to {val}x"),
+                    icon: "󰍉".to_string(),
+                    category: "Display".to_string(),
+                });
+            }
+        }
+        "rotate" | "rot" | "transform" => {
+            for (val, desc) in [
+                ("0", "Normal landscape (0°)"),
+                ("90", "Rotate 90° clockwise"),
+                ("180", "Invert 180°"),
+                ("270", "Rotate 270° clockwise"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰑵".to_string(),
+                    category: "Display".to_string(),
+                });
+            }
+        }
+        "vrr" => {
+            for (val, desc) in [
+                ("off", "Disable Adaptive Sync (0)"),
+                ("on", "Enable Adaptive Sync always (1)"),
+                ("fullscreen", "Enable Adaptive Sync for fullscreen apps (2)"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("vrr {val}"),
+                    label: format!(":vrr {val}"),
+                    description: desc.to_string(),
+                    icon: "󰾪".to_string(),
+                    category: "Display".to_string(),
+                });
+            }
+        }
+        "dpms" => {
+            for (val, desc) in [
+                ("on", "Wake displays"),
+                ("off", "Turn off display panels"),
+                ("toggle", "Toggle display power"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("dpms {val}"),
+                    label: format!(":dpms {val}"),
+                    description: desc.to_string(),
+                    icon: "󰐥".to_string(),
+                    category: "Display".to_string(),
+                });
+            }
+        }
+        "wifi" | "w" => {
+            for (val, desc) in [("on", "Enable Wi-Fi radio"), ("off", "Disable Wi-Fi radio")] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰖩".to_string(),
+                    category: "Network".to_string(),
+                });
+            }
+        }
+        "bt" | "bluetooth" | "b" => {
+            for (val, desc) in [
+                ("on", "Power Bluetooth adapter on"),
+                ("off", "Power Bluetooth adapter off"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰂯".to_string(),
+                    category: "Bluetooth".to_string(),
+                });
+            }
+        }
+        "wall" | "wallpaper" | "wp" | "p" => {
+            for (val, desc) in [
+                ("random", "Apply a random wallpaper"),
+                ("toggle", "Cycle animation mode (auto / always / static)"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰸉".to_string(),
+                    category: "Wallpaper".to_string(),
+                });
+            }
+        }
+        "sink" | "output" => {
+            for (val, desc) in [
+                ("speakers", "Switch output port to Speakers"),
+                ("headphones", "Switch output port to Headphones"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰋋".to_string(),
+                    category: "Audio".to_string(),
+                });
+            }
+        }
+        "source" | "input" => {
+            for (val, desc) in [
+                ("internal", "Switch input to Internal Microphone"),
+                ("headset", "Switch input to Headset Microphone"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰍬".to_string(),
+                    category: "Audio".to_string(),
+                });
+            }
+        }
+        _ => {}
+    }
+
+    if arg_prefix.is_empty() {
+        return options;
+    }
+
+    options
+        .into_iter()
+        .filter(|o| {
+            let arg_part = o
+                .insert_text
+                .split_once(' ')
+                .map(|(_, a)| a)
+                .unwrap_or(&o.insert_text)
+                .to_lowercase();
+            arg_part.starts_with(arg_prefix) || fuzzy_score(arg_prefix, &arg_part).is_some()
+        })
+        .collect()
+}
+
+pub fn complete_ex_command(
+    buffer: &str,
+    registry: &ModuleRegistry,
+    theme_names: &[String],
+) -> Option<String> {
+    ex_command_completions(buffer, registry, theme_names)
+        .into_iter()
+        .map(|c| c.insert_text)
+        .find(|s| s != buffer)
+}
+
+/// Fast subsequence fuzzy scorer (favors prefix matches, word-boundary matches, and tight spans).
+pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let h = haystack.to_lowercase();
+
+    // Fast boost for exact substring match
+    if let Some(pos) = h.find(&q) {
+        let bonus = if pos == 0 { 120 } else { 80 };
+        return Some(bonus - (pos as i32));
+    }
+
+    let q_chars: Vec<char> = q.chars().collect();
+    let mut qi = 0usize;
+    let mut score: i32 = 0;
+    let mut prev_match_idx: Option<usize> = None;
+    let mut prev_char = ' ';
+
+    for (hi, hc) in h.chars().enumerate() {
+        if qi < q_chars.len() && hc == q_chars[qi] {
+            score += 10;
+            if hi == 0 || matches!(prev_char, ' ' | '-' | '_' | '/' | '.') {
+                score += 12;
+            }
+            if let Some(prev) = prev_match_idx {
+                if hi == prev + 1 {
+                    score += 8;
+                } else {
+                    score -= ((hi - prev) as i32).min(5);
+                }
+            }
+            prev_match_idx = Some(hi);
+            qi += 1;
+        }
+        prev_char = hc;
+    }
+
+    if qi == q_chars.len() {
+        Some(score)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn leader_keys_open_registered_modules() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut state = VimState::default();
+
+        assert_eq!(
+            state.handle_key(KeyInput::Char('w'), &reg, &[]),
+            VimEffect::OpenModule {
+                id: "wifi".to_string(),
+                start_filter: false,
+            }
+        );
+        assert_eq!(
+            state.handle_key(KeyInput::Char(' '), &reg, &[]),
+            VimEffect::OpenModule {
+                id: "apps".to_string(),
+                start_filter: true,
+            }
+        );
+        assert_eq!(
+            state.handle_key(KeyInput::Escape, &reg, &[]),
+            VimEffect::CloseOverlay
+        );
+    }
+
+    #[test]
+    fn filter_mode_enters_ex_command_on_colon_and_runs_short_keys() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut state = VimState {
+            mode: VimMode::Filter,
+            active_module_id: Some("apps".to_string()),
+            ..Default::default()
+        };
+
+        // Typing `:` from empty filter prompt enters COMMAND mode
+        state.handle_key(KeyInput::Char(':'), &reg, &[]);
+        assert!(matches!(
+            state.mode,
+            VimMode::ExCommand {
+                return_mode: ExReturnMode::Filter
+            }
+        ));
+
+        // Typing `b` + Enter opens Bluetooth
+        state.handle_key(KeyInput::Char('b'), &reg, &[]);
+        let effect = state.handle_key(KeyInput::Enter, &reg, &[]);
+        assert_eq!(
+            effect,
+            VimEffect::ExecuteExCommand(ExCommand::OpenModule("bluetooth".to_string()))
+        );
+    }
+
+    #[test]
+    fn vim_counts_and_gg_g_navigation_work() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut state = VimState {
+            mode: VimMode::ModuleNormal,
+            ..Default::default()
+        };
+        let items: Vec<ModuleItem> = (0..10)
+            .map(|i| ModuleItem::new(format!("id-{i}"), format!("Item {i}")))
+            .collect();
+        state.set_items(items, ModuleViewMode::List);
+
+        // 4j moves from 0 -> 4
+        state.handle_key(KeyInput::Char('4'), &reg, &[]);
+        state.handle_key(KeyInput::Char('j'), &reg, &[]);
+        assert_eq!(state.selected, 4);
+
+        // G jumps to last item (9)
+        state.handle_key(KeyInput::Char('G'), &reg, &[]);
+        assert_eq!(state.selected, 9);
+
+        // gg jumps back to 0
+        state.handle_key(KeyInput::Char('g'), &reg, &[]);
+        state.handle_key(KeyInput::Char('g'), &reg, &[]);
+        assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn ex_command_parsing_and_completion() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(
+            parse_ex_command(":theme tokyo-night", &reg),
+            ExCommand::SetTheme("tokyo-night".to_string())
+        );
+        assert_eq!(
+            parse_ex_command("bt", &reg),
+            ExCommand::OpenModule("bluetooth".to_string())
+        );
+        assert_eq!(
+            parse_ex_command(":w", &reg),
+            ExCommand::OpenModule("wifi".to_string())
+        );
+        assert_eq!(
+            parse_ex_command(":d", &reg),
+            ExCommand::OpenModule("display".to_string())
+        );
+        assert_eq!(
+            parse_ex_command(":bright +10", &reg),
+            ExCommand::SetBrightness("+10".to_string())
+        );
+        assert_eq!(
+            parse_ex_command(":vol 50", &reg),
+            ExCommand::SetVolume("50".to_string())
+        );
+        assert_eq!(
+            parse_ex_command(":mic mute", &reg),
+            ExCommand::ToggleMicMute
+        );
+        assert_eq!(
+            parse_ex_command(":wifi off", &reg),
+            ExCommand::SetWifi(false)
+        );
+        assert_eq!(
+            parse_ex_command(":scale 1.5", &reg),
+            ExCommand::SetScale {
+                scale: 1.5,
+                monitor: None
+            }
+        );
+        assert_eq!(
+            parse_ex_command("wall random", &reg),
+            ExCommand::WallpaperRandom
+        );
+
+        let themes = vec!["laios".to_string(), "tokyo-night".to_string()];
+        assert_eq!(
+            complete_ex_command("theme tok", &reg, &themes),
+            Some("theme tokyo-night".to_string())
+        );
+        let comps = ex_command_completions("b", &reg, &themes);
+        assert_eq!(comps[0].insert_text, "bluetooth");
+    }
+
+    #[test]
+    fn launcher_injects_calculator_result_at_top() {
+        let mut state = VimState {
+            mode: VimMode::Filter,
+            active_module_id: Some("apps".to_string()),
+            ..Default::default()
+        };
+        state.set_items(
+            vec![ModuleItem::new("kitty", "Kitty")],
+            ModuleViewMode::List,
+        );
+        state.filter_query = "6 * 7".to_string();
+        state.recompute_filter();
+        assert_eq!(state.filtered_len(), 1);
+        let top = state.selected_item().unwrap();
+        assert_eq!(top.id, "__calc");
+        assert_eq!(top.title, "= 42");
+    }
+
+    #[test]
+    fn icon_grid_2d_navigation_and_calc_banner_transition() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut state = VimState {
+            mode: VimMode::ModuleNormal,
+            active_module_id: Some("apps".to_string()),
+            grid_columns: 6,
+            ..Default::default()
+        };
+        let items: Vec<ModuleItem> = (0..14)
+            .map(|i| ModuleItem::new(format!("app-{i}"), format!("App {i}")))
+            .collect();
+        state.set_items(items, ModuleViewMode::IconGrid);
+
+        // l moves right (0 -> 1), j moves down one row (1 -> 7), h moves left (7 -> 6)
+        state.handle_key(KeyInput::Char('l'), &reg, &[]);
+        assert_eq!(state.selected, 1);
+        state.handle_key(KeyInput::Char('j'), &reg, &[]);
+        assert_eq!(state.selected, 7);
+        state.handle_key(KeyInput::Char('h'), &reg, &[]);
+        assert_eq!(state.selected, 6);
+        state.handle_key(KeyInput::Char('k'), &reg, &[]);
+        assert_eq!(state.selected, 0);
+
+        // With calculator hero at pos 0 and matching apps starting at pos 1
+        let items_with_num: Vec<ModuleItem> = (0..10)
+            .map(|i| ModuleItem::new(format!("a-{i}"), format!("2App {i}")))
+            .collect();
+        state.set_items(items_with_num, ModuleViewMode::IconGrid);
+        state.mode = VimMode::Filter;
+        state.filter_query = "2+2".to_string();
+        state.recompute_filter();
+        // Force an app list alongside calc_item to test banner <-> grid transitions
+        state.filtered_indices = (0..10).collect();
+        state.selected = 0;
+
+        // Down from calc banner lands on first grid tile (pos 1)
+        state.handle_key(KeyInput::Down, &reg, &[]);
+        assert_eq!(state.selected, 1);
+        // Right moves to col 1 of first row (pos 2)
+        state.handle_key(KeyInput::Right, &reg, &[]);
+        assert_eq!(state.selected, 2);
+        // Down moves to col 1 of second row (pos 8)
+        state.handle_key(KeyInput::Down, &reg, &[]);
+        assert_eq!(state.selected, 8);
+        // Up returns to pos 2, and Up again returns to calc banner (pos 0)
+        state.handle_key(KeyInput::Up, &reg, &[]);
+        assert_eq!(state.selected, 2);
+        state.handle_key(KeyInput::Up, &reg, &[]);
+        assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn fuzzy_matcher_ranks_prefix_higher() {
+        let s1 = fuzzy_score("kit", "Kitty Terminal").unwrap();
+        let s2 = fuzzy_score("kit", "Toolkit Inspector").unwrap();
+        assert!(s1 > s2);
+        assert!(fuzzy_score("zzz", "Kitty").is_none());
+    }
+}

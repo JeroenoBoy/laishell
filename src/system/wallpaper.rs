@@ -1,0 +1,305 @@
+use crate::config::{expand_tilde, home_dir, AnimationMode, RuntimeState, WallpaperConfig};
+use crate::system::stats::is_on_ac_power;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
+const VIDEO_EXTS: &[&str] = &["mp4", "webm", "mkv", "mov", "gif"];
+
+#[derive(Debug, Clone)]
+pub struct WallpaperEntry {
+    /// Stable identifier (e.g. `LaiOS/Cat Waterfall` or relative path).
+    pub id: String,
+    pub name: String,
+    pub pack: String,
+    pub static_path: Option<PathBuf>,
+    pub video_path: Option<PathBuf>,
+}
+
+impl WallpaperEntry {
+    pub fn has_animation(&self) -> bool {
+        self.video_path.is_some()
+    }
+
+    pub fn preview_path(&self) -> Option<&PathBuf> {
+        self.static_path.as_ref()
+    }
+}
+
+/// Scans all configured wallpaper directories, supporting both:
+/// 1. Pack folders: `<root>/<pack>/<name>/wallpaper.{png,jpg,webp}` (+ optional `wallpaper.{mp4,webm}`)
+/// 2. Flat/nested media files: `<root>/**/*.(png|jpg|jpeg|webp|mp4|webm)`
+pub fn discover_wallpapers(cfg: &WallpaperConfig) -> Vec<WallpaperEntry> {
+    let mut entries: BTreeMap<String, WallpaperEntry> = BTreeMap::new();
+
+    for raw_dir in &cfg.directories {
+        let root = expand_tilde(raw_dir);
+        if !root.is_dir() {
+            continue;
+        }
+        scan_directory(&root, &root, &mut entries);
+    }
+
+    entries.into_values().collect()
+}
+
+fn scan_directory(root: &Path, dir: &Path, out: &mut BTreeMap<String, WallpaperEntry>) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+
+    // Detect if this directory itself is a wallpaper pack folder (`wallpaper.<ext>`).
+    let mut pack_static: Option<PathBuf> = None;
+    let mut pack_video: Option<PathBuf> = None;
+    let mut subdirs = Vec::new();
+    let mut loose_files = Vec::new();
+
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if path.is_file() {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+
+            if stem == "wallpaper" && IMAGE_EXTS.contains(&ext.as_str()) {
+                pack_static = Some(path);
+            } else if stem == "wallpaper" && VIDEO_EXTS.contains(&ext.as_str()) {
+                pack_video = Some(path);
+            } else if IMAGE_EXTS.contains(&ext.as_str()) || VIDEO_EXTS.contains(&ext.as_str()) {
+                loose_files.push(path);
+            }
+        }
+    }
+
+    if pack_static.is_some() || pack_video.is_some() {
+        let rel = dir.strip_prefix(root).unwrap_or(dir);
+        let id = rel.to_string_lossy().to_string();
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Wallpaper")
+            .to_string();
+        let pack = rel
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Default")
+            .to_string();
+
+        out.insert(
+            id.clone(),
+            WallpaperEntry {
+                id,
+                name,
+                pack,
+                static_path: pack_static,
+                video_path: pack_video,
+            },
+        );
+        return;
+    }
+
+    // Group loose files sharing the same stem (e.g. `city.png` + `city.mp4` become one entry!)
+    let mut by_stem: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>, String)> = BTreeMap::new();
+    for file in loose_files {
+        let stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wallpaper")
+            .to_string();
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let rel_parent = dir.strip_prefix(root).unwrap_or(Path::new(""));
+        let pack = rel_parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Wallpapers")
+            .to_string();
+        let id = if rel_parent.as_os_str().is_empty() {
+            stem.clone()
+        } else {
+            format!("{}/{stem}", rel_parent.to_string_lossy())
+        };
+
+        let slot = by_stem.entry(id).or_insert((None, None, pack));
+        if IMAGE_EXTS.contains(&ext.as_str()) {
+            slot.0 = Some(file);
+        } else if VIDEO_EXTS.contains(&ext.as_str()) {
+            slot.1 = Some(file);
+        }
+    }
+
+    for (id, (static_path, video_path, pack)) in by_stem {
+        let name = id.rsplit('/').next().unwrap_or(&id).to_string();
+        out.insert(
+            id.clone(),
+            WallpaperEntry {
+                id,
+                name,
+                pack,
+                static_path,
+                video_path,
+            },
+        );
+    }
+
+    for sub in subdirs {
+        scan_directory(root, &sub, out);
+    }
+}
+
+pub fn effective_animation_mode(cfg: &WallpaperConfig, state: &RuntimeState) -> AnimationMode {
+    state.animation_mode.unwrap_or(cfg.animation_mode)
+}
+
+pub fn should_use_animation(cfg: &WallpaperConfig, state: &RuntimeState) -> bool {
+    match effective_animation_mode(cfg, state) {
+        AnimationMode::Always => true,
+        AnimationMode::Never => false,
+        AnimationMode::Auto => is_on_ac_power(cfg.ac_power_supply.as_deref()),
+    }
+}
+
+/// Applies the given wallpaper entry using `mpvpaper` (animated) or `hyprpaper` (static).
+pub fn apply_wallpaper(
+    entry: &WallpaperEntry,
+    cfg: &WallpaperConfig,
+    state: &mut RuntimeState,
+) -> Result<String, String> {
+    let want_animated = should_use_animation(cfg, state);
+
+    let msg = if want_animated {
+        if let Some(video) = &entry.video_path {
+            start_mpvpaper(video, &cfg.mpvpaper_options)?;
+            format!("Animated wallpaper: {}", entry.name)
+        } else if let Some(img) = &entry.static_path {
+            start_hyprpaper(img, &cfg.hyprpaper_fit_mode)?;
+            format!("Static wallpaper: {}", entry.name)
+        } else {
+            return Err("Wallpaper entry has no valid image or video file".to_string());
+        }
+    } else if let Some(img) = &entry.static_path {
+        start_hyprpaper(img, &cfg.hyprpaper_fit_mode)?;
+        format!("Static wallpaper: {}", entry.name)
+    } else if let Some(video) = &entry.video_path {
+        start_mpvpaper(video, &cfg.mpvpaper_options)?;
+        format!("Animated wallpaper (video-only): {}", entry.name)
+    } else {
+        return Err("Wallpaper entry has no valid image or video file".to_string());
+    };
+
+    state.active_wallpaper = Some(entry.id.clone());
+    let _ = state.save();
+    Ok(msg)
+}
+
+pub fn apply_random(cfg: &WallpaperConfig, state: &mut RuntimeState) -> Result<String, String> {
+    let list = discover_wallpapers(cfg);
+    if list.is_empty() {
+        return Err("No wallpapers found in configured directories".to_string());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(0);
+    let mut idx = nanos % list.len();
+    if list.len() > 1 && state.active_wallpaper.as_deref() == Some(list[idx].id.as_str()) {
+        idx = (idx + 1) % list.len();
+    }
+    apply_wallpaper(&list[idx], cfg, state)
+}
+
+pub fn apply_by_query(
+    query: &str,
+    cfg: &WallpaperConfig,
+    state: &mut RuntimeState,
+) -> Result<String, String> {
+    let list = discover_wallpapers(cfg);
+    let q = query.to_lowercase();
+    let found = list
+        .iter()
+        .find(|w| w.id.to_lowercase() == q || w.name.to_lowercase() == q)
+        .or_else(|| {
+            list.iter()
+                .find(|w| w.id.to_lowercase().contains(&q) || w.name.to_lowercase().contains(&q))
+        })
+        .ok_or_else(|| format!("Wallpaper matching `{query}` not found"))?;
+    apply_wallpaper(found, cfg, state)
+}
+
+pub fn restore_last_wallpaper(cfg: &WallpaperConfig, state: &mut RuntimeState) {
+    if !cfg.restore_on_start {
+        return;
+    }
+    let Some(active_id) = state.active_wallpaper.clone() else {
+        return;
+    };
+    let list = discover_wallpapers(cfg);
+    if let Some(entry) = list.into_iter().find(|w| w.id == active_id) {
+        let _ = apply_wallpaper(&entry, cfg, state);
+    }
+}
+
+fn kill_wallpaper_daemons() {
+    let _ = Command::new("pkill").arg("-x").arg("mpvpaper").status();
+    let _ = Command::new("pkill").arg("-x").arg("hyprpaper").status();
+}
+
+fn start_hyprpaper(image: &Path, fit_mode: &str) -> Result<(), String> {
+    kill_wallpaper_daemons();
+
+    let hypr_dir = home_dir().join(".config/hypr");
+    let _ = fs::create_dir_all(&hypr_dir);
+    let conf_path = hypr_dir.join("hyprpaper.conf");
+
+    // Hyprpaper v0.8+ block syntax
+    let config_text = format!(
+        "wallpaper {{\n  monitor =\n  path = {}\n  fit_mode = {fit_mode}\n}}\nsplash = false\n",
+        image.display()
+    );
+    fs::write(&conf_path, config_text)
+        .map_err(|e| format!("Failed to write {}: {e}", conf_path.display()))?;
+
+    Command::new("hyprpaper")
+        .arg("--config")
+        .arg(&conf_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start hyprpaper: {e}"))?;
+
+    Ok(())
+}
+
+fn start_mpvpaper(video: &Path, options: &str) -> Result<(), String> {
+    kill_wallpaper_daemons();
+
+    Command::new("mpvpaper")
+        .arg("-fp")
+        .arg("-o")
+        .arg(options)
+        .arg("*")
+        .arg(video)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start mpvpaper: {e}"))?;
+
+    Ok(())
+}

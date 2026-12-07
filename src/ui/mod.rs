@@ -1,0 +1,310 @@
+pub mod overlay;
+
+use crate::bar::widgets::{bar_action_to_ipc, BarAction};
+use crate::bar::BarManager;
+use crate::config::{load_config, RuntimeState};
+use crate::ipc::{self, IpcRequest};
+use crate::modules::ModuleRegistry;
+use crate::system::{hyprland, stats, wallpaper};
+use crate::theme;
+use crate::ui::overlay::{CommandOverlay, OverlaySignal};
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+pub type ModuleRegisterHook = Box<dyn Fn(&mut ModuleRegistry) + 'static>;
+
+/// Starts the GTK4 + gtk4-layer-shell daemon with top/bottom bar, Vim command overlay,
+/// IPC socket, Hyprland live event listener, and wallpaper manager.
+pub fn run_daemon(
+    config_path: Option<PathBuf>,
+    custom_register: Option<ModuleRegisterHook>,
+) -> Result<(), String> {
+    let app = gtk4::Application::builder()
+        .application_id("dev.laios.vim-shell")
+        .build();
+
+    let custom_register = Rc::new(custom_register);
+
+    app.connect_activate(move |app| {
+        if !gtk4_layer_shell::is_supported() {
+            eprintln!(
+                "vim-shell: gtk4-layer-shell is not supported on this Wayland compositor (or display is not Wayland)."
+            );
+        }
+
+        let (config, resolved_cfg_path) = load_config(config_path.as_deref());
+        let mut state = RuntimeState::load();
+
+        // Restore last active wallpaper if enabled
+        wallpaper::restore_last_wallpaper(&config.wallpaper, &mut state);
+
+        // Build extensible module registry
+        let mut registry = ModuleRegistry::from_config(&config);
+        if let Some(hook) = custom_register.as_ref() {
+            hook(&mut registry);
+        }
+
+        // Load initial theme CSS
+        let css_provider = gtk4::CssProvider::new();
+        let active_theme_name = state
+            .active_theme
+            .as_deref()
+            .unwrap_or(&config.theme)
+            .to_string();
+        let initial_theme = theme::resolve_theme(&config, &active_theme_name);
+        css_provider.load_from_string(&theme::generate_css(&config, &initial_theme));
+
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &css_provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+
+        // Channels connecting background threads & UI components
+        let (ipc_tx, ipc_rx) = async_channel::unbounded::<IpcRequest>();
+        let (bar_action_tx, bar_action_rx) = async_channel::unbounded::<BarAction>();
+        let (overlay_sig_tx, overlay_sig_rx) = async_channel::unbounded::<OverlaySignal>();
+        let (hypr_tx, hypr_rx) = async_channel::unbounded::<hyprland::HyprEvent>();
+
+        if let Err(err) = ipc::spawn_server(ipc_tx.clone()) {
+            eprintln!("vim-shell: {err}");
+        }
+        hyprland::spawn_event_listener(hypr_tx);
+
+        let bar_manager = Rc::new(RefCell::new(BarManager::new()));
+        bar_manager
+            .borrow_mut()
+            .rebuild(app, &config, &bar_action_tx);
+
+        let overlay = CommandOverlay::new(
+            app,
+            config.clone(),
+            state.clone(),
+            registry,
+            overlay_sig_tx,
+        );
+
+        let current_config = Rc::new(RefCell::new(config.clone()));
+
+        // Monitor AC power transitions so `animation_mode: auto` automatically switches between
+        // mpvpaper (plugged in) and hyprpaper (on battery).
+        {
+            let cfg_ref = Rc::clone(&current_config);
+            let last_ac = Rc::new(RefCell::new(stats::is_on_ac_power(
+                config.wallpaper.ac_power_supply.as_deref(),
+            )));
+            glib::timeout_add_seconds_local(5, move || {
+                let cfg = cfg_ref.borrow();
+                let now_ac = stats::is_on_ac_power(cfg.wallpaper.ac_power_supply.as_deref());
+                let mut prev = last_ac.borrow_mut();
+                if now_ac != *prev {
+                    *prev = now_ac;
+                    let mut st = RuntimeState::load();
+                    if wallpaper::effective_animation_mode(&cfg.wallpaper, &st)
+                        == crate::config::AnimationMode::Auto
+                    {
+                        wallpaper::restore_last_wallpaper(&cfg.wallpaper, &mut st);
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Forward bar widget clicks into IPC request channel
+        {
+            let ipc_tx = ipc_tx.clone();
+            glib::MainContext::default().spawn_local(async move {
+                while let Ok(action) = bar_action_rx.recv().await {
+                    if let Some(req) = bar_action_to_ipc(action) {
+                        let _ = ipc_tx.send(req).await;
+                    }
+                }
+            });
+        }
+
+        // Handle Hyprland live events (workspaces, active window, monitor hotplug)
+        {
+            let bar_mgr = Rc::clone(&bar_manager);
+            let cfg_ref = Rc::clone(&current_config);
+            let app_ref = app.clone();
+            let rebuild_pending = Rc::new(std::cell::Cell::new(false));
+            let bar_tx = bar_action_tx.clone();
+            glib::MainContext::default().spawn_local(async move {
+                while let Ok(ev) = hypr_rx.recv().await {
+                    match ev {
+                        hyprland::HyprEvent::WorkspacesChanged => {
+                            bar_mgr.borrow().refresh_workspaces();
+                        }
+                        hyprland::HyprEvent::ActiveWindowChanged(title) => {
+                            bar_mgr.borrow().set_active_window(&title);
+                        }
+                        hyprland::HyprEvent::MonitorsChanged => {
+                            // Hyprland emits several events per change and GDK lags behind;
+                            // coalesce them and rebuild once the monitor list has settled.
+                            if !rebuild_pending.replace(true) {
+                                let bar_mgr = Rc::clone(&bar_mgr);
+                                let cfg_ref = Rc::clone(&cfg_ref);
+                                let app_ref = app_ref.clone();
+                                let bar_tx = bar_tx.clone();
+                                let pending = Rc::clone(&rebuild_pending);
+                                glib::timeout_add_local_once(
+                                    std::time::Duration::from_millis(700),
+                                    move || {
+                                        pending.set(false);
+                                        let cfg = cfg_ref.borrow().clone();
+                                        bar_mgr.borrow_mut().rebuild(&app_ref, &cfg, &bar_tx);
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Handle overlay signals (live theme switching, config reload, mode badge sync)
+        {
+            let css_prov = css_provider.clone();
+            let cfg_ref = Rc::clone(&current_config);
+            let bar_mgr = Rc::clone(&bar_manager);
+            let ov_ref = Rc::clone(&overlay);
+            let app_ref = app.clone();
+            let bar_tx = bar_action_tx.clone();
+            let cfg_path_reload = resolved_cfg_path.clone();
+            let custom_reg_ref = Rc::clone(&custom_register);
+
+            glib::MainContext::default().spawn_local(async move {
+                while let Ok(sig) = overlay_sig_rx.recv().await {
+                    match sig {
+                        OverlaySignal::ApplyTheme(name) => {
+                            let cfg = cfg_ref.borrow().clone();
+                            let resolved = theme::resolve_theme(&cfg, &name);
+                            css_prov.load_from_string(&theme::generate_css(&cfg, &resolved));
+                            theme::run_theme_hook(&cfg, &resolved);
+                        }
+                        OverlaySignal::ReloadConfig => {
+                            let (new_cfg, _) = load_config(Some(&cfg_path_reload));
+                            let new_state = RuntimeState::load();
+                            let mut new_reg = ModuleRegistry::from_config(&new_cfg);
+                            if let Some(hook) = custom_reg_ref.as_ref() {
+                                hook(&mut new_reg);
+                            }
+
+                            let theme_name = new_state
+                                .active_theme
+                                .as_deref()
+                                .unwrap_or(&new_cfg.theme)
+                                .to_string();
+                            let resolved = theme::resolve_theme(&new_cfg, &theme_name);
+                            css_prov.load_from_string(&theme::generate_css(&new_cfg, &resolved));
+
+                            bar_mgr.borrow_mut().rebuild(&app_ref, &new_cfg, &bar_tx);
+                            ov_ref
+                                .borrow_mut()
+                                .update_config(new_cfg.clone(), new_state, new_reg);
+                            *cfg_ref.borrow_mut() = new_cfg;
+                        }
+                        OverlaySignal::VisibilityChanged(open) => {
+                            bar_mgr
+                                .borrow()
+                                .set_mode_label(if open { " CMD" } else { " VIM" });
+                        }
+                    }
+                }
+            });
+        }
+
+        // Handle incoming IPC requests (`vim-shell toggle`, `vim-shell open wifi`, etc.)
+        {
+            let ov_ref = Rc::clone(&overlay);
+            let cfg_ref = Rc::clone(&current_config);
+            let bar_mgr = Rc::clone(&bar_manager);
+            let css_prov = css_provider.clone();
+            let app_ref = app.clone();
+            let bar_tx = bar_action_tx.clone();
+            let cfg_path_reload = resolved_cfg_path.clone();
+            let custom_reg_ref = Rc::clone(&custom_register);
+
+            glib::MainContext::default().spawn_local(async move {
+                while let Ok(req) = ipc_rx.recv().await {
+                    match req {
+                        IpcRequest::Toggle => {
+                            ov_ref.borrow_mut().toggle(&ov_ref);
+                        }
+                        IpcRequest::ToggleLeader => {
+                            ov_ref.borrow_mut().toggle_leader(&ov_ref);
+                        }
+                        IpcRequest::Open { module } => {
+                            ov_ref.borrow_mut().open_module(&module, false, &ov_ref);
+                        }
+                        IpcRequest::Close => {
+                            ov_ref.borrow_mut().close();
+                        }
+                        IpcRequest::Exec { command } => {
+                            ov_ref.borrow_mut().execute_ex_raw(&command, &ov_ref);
+                        }
+                        IpcRequest::Reload => {
+                            let (new_cfg, _) = load_config(Some(&cfg_path_reload));
+                            let new_state = RuntimeState::load();
+                            let mut new_reg = ModuleRegistry::from_config(&new_cfg);
+                            if let Some(hook) = custom_reg_ref.as_ref() {
+                                hook(&mut new_reg);
+                            }
+                            let theme_name = new_state
+                                .active_theme
+                                .as_deref()
+                                .unwrap_or(&new_cfg.theme)
+                                .to_string();
+                            let resolved = theme::resolve_theme(&new_cfg, &theme_name);
+                            css_prov.load_from_string(&theme::generate_css(&new_cfg, &resolved));
+                            bar_mgr.borrow_mut().rebuild(&app_ref, &new_cfg, &bar_tx);
+                            ov_ref
+                                .borrow_mut()
+                                .update_config(new_cfg.clone(), new_state, new_reg);
+                            *cfg_ref.borrow_mut() = new_cfg;
+                        }
+                        IpcRequest::WallpaperSet { query } => {
+                            let cfg = cfg_ref.borrow().clone();
+                            let mut st = RuntimeState::load();
+                            let _ = wallpaper::apply_by_query(&query, &cfg.wallpaper, &mut st);
+                        }
+                        IpcRequest::WallpaperRandom => {
+                            let cfg = cfg_ref.borrow().clone();
+                            let mut st = RuntimeState::load();
+                            let _ = wallpaper::apply_random(&cfg.wallpaper, &mut st);
+                        }
+                        IpcRequest::WallpaperToggleAnimated => {
+                            let cfg = cfg_ref.borrow().clone();
+                            let mut st = RuntimeState::load();
+                            let next =
+                                wallpaper::effective_animation_mode(&cfg.wallpaper, &st).next();
+                            st.animation_mode = Some(next);
+                            let _ = st.save();
+                            wallpaper::restore_last_wallpaper(&cfg.wallpaper, &mut st);
+                        }
+                        IpcRequest::Ping => {}
+                    }
+                }
+            });
+        }
+
+        // Keep process alive even if bar is disabled in config
+        let hold = app.hold();
+        glib::timeout_add_local(Duration::from_secs(3600), move || {
+            let _ = &hold;
+            glib::ControlFlow::Continue
+        });
+    });
+
+    // Pass empty argv to GTK so our `clap` flags don't confuse gtk4::Application
+    let empty_args: Vec<String> = Vec::new();
+    app.run_with_args(&empty_args);
+    Ok(())
+}
