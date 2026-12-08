@@ -306,7 +306,7 @@ impl ModuleRegistry {
         reg.register(Box::new(emoji::EmojiModule));
         reg.register(Box::new(files::FilesModule::new(config)));
         reg.register(Box::new(windows::WindowsModule));
-        reg.register(Box::new(layout::LayoutModule));
+        reg.register(Box::new(layout::LayoutModule::new()));
         reg.register(Box::new(lock::LockModule));
         reg.register(Box::new(power::PowerModule));
 

@@ -1,14 +1,65 @@
-//! `o` — Layout settings: where the bar sits and how it looks (position, islands or full width,
-//! height, spacing, margins, layer), which widgets it shows on which side and in what order, and
-//! the overlay's launcher grid, leader columns and content width.
+//! `o` — Layout settings, split into sub-menus:
+//! - **Bar**: on/off, position, islands or full width, reserve space, above/below windows
+//! - **Size & spacing**: height, widget spacing, edge and side gaps
+//! - **Widgets**: which widgets sit on the left, center or right, and in what order
+//! - **Overlay**: launcher grid/list and columns, leader columns, line numbers, content width
+//!
 //! Changes are saved in the runtime state file (they win over config.yaml) and apply at once.
 
 use crate::config::{BarConfig, BarLayer, BarPosition, LayoutState, VimConfig};
 use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
+use std::sync::Mutex;
 
-pub struct LayoutModule;
+/// Which page of the layout settings is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutView {
+    Menu,
+    Bar,
+    Size,
+    Widgets,
+    Overlay,
+}
+
+impl LayoutView {
+    const PAGES: [LayoutView; 4] = [
+        LayoutView::Bar,
+        LayoutView::Size,
+        LayoutView::Widgets,
+        LayoutView::Overlay,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            LayoutView::Menu => "menu",
+            LayoutView::Bar => "bar",
+            LayoutView::Size => "size",
+            LayoutView::Widgets => "widgets",
+            LayoutView::Overlay => "overlay",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            LayoutView::Menu => "Layout",
+            LayoutView::Bar => "Bar",
+            LayoutView::Size => "Size & spacing",
+            LayoutView::Widgets => "Widgets",
+            LayoutView::Overlay => "Overlay",
+        }
+    }
+}
+
+pub struct LayoutModule {
+    view: Mutex<LayoutView>,
+}
+
+impl Default for LayoutModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 const HEIGHTS: &[i32] = &[16, 18, 20, 22, 24, 26, 28, 32, 36, 40, 48];
 const SPACINGS: &[i32] = &[0, 2, 4, 6, 8, 10, 12, 16, 20, 24];
@@ -69,9 +120,9 @@ impl Zone {
 
     fn section(self) -> &'static str {
         match self {
-            Zone::Left => "Bar widgets · left",
-            Zone::Center => "Bar widgets · center",
-            Zone::Right => "Bar widgets · right",
+            Zone::Left => "Left side",
+            Zone::Center => "Center",
+            Zone::Right => "Right side",
         }
     }
 
@@ -282,12 +333,246 @@ fn overlay_width_label(v: i32) -> String {
     }
 }
 
+fn edge_margin(bar: &BarConfig) -> i32 {
+    match bar.position {
+        BarPosition::Top => bar.margin_top,
+        BarPosition::Bottom => bar.margin_bottom,
+    }
+}
+
 impl LayoutModule {
+    pub fn new() -> Self {
+        Self {
+            view: Mutex::new(LayoutView::Menu),
+        }
+    }
+
+    fn view(&self) -> LayoutView {
+        self.view.lock().map(|v| *v).unwrap_or(LayoutView::Menu)
+    }
+
+    fn set_view(&self, next: LayoutView) {
+        if let Ok(mut v) = self.view.lock() {
+            *v = next;
+        }
+    }
+
     fn current(ctx: &ModuleContext<'_>) -> (BarConfig, VimConfig) {
         (
             ctx.config.effective_bar(ctx.state),
             ctx.config.effective_vim(ctx.state),
         )
+    }
+
+    /// The top-level menu: one row per page, its badge summing up what is set there.
+    fn menu_items(
+        ctx: &ModuleContext<'_>,
+        bar: &BarConfig,
+        vim: &VimConfig,
+        items: &mut Vec<ModuleItem>,
+    ) {
+        for page in LayoutView::PAGES {
+            let (subtitle, icon, summary) = match page {
+                LayoutView::Bar => (
+                    "Show or hide, position, style, reserve space, above windows",
+                    "󰍹",
+                    if !bar.enabled {
+                        "Off".to_string()
+                    } else {
+                        format!(
+                            "{} · {}",
+                            match bar.position {
+                                BarPosition::Top => "Top",
+                                BarPosition::Bottom => "Bottom",
+                            },
+                            if bar.floating_islands {
+                                "Islands"
+                            } else {
+                                "Full width"
+                            }
+                        )
+                    },
+                ),
+                LayoutView::Size => (
+                    "Height, widget spacing, edge and side gaps",
+                    "󰡏",
+                    format!("{} px", bar.height),
+                ),
+                LayoutView::Widgets => (
+                    "What the bar shows on the left, center and right",
+                    "󰕰",
+                    format!(
+                        "{} · {} · {}",
+                        bar.left.len(),
+                        bar.center.len(),
+                        bar.right.len()
+                    ),
+                ),
+                LayoutView::Overlay => (
+                    "App launcher grid, menu columns, line numbers, content width",
+                    "󰀻",
+                    if vim.apps_grid { "Grid" } else { "List" }.to_string(),
+                ),
+                LayoutView::Menu => continue,
+            };
+            items.push(
+                ModuleItem::new(format!("page:{}", page.id()), page.title())
+                    .with_subtitle(subtitle)
+                    .with_icon(icon)
+                    .with_badge(summary, BadgeStyle::Accent)
+                    .with_meta("page", page.id()),
+            );
+        }
+
+        if !ctx.state.layout.is_empty() {
+            items.push(
+                ModuleItem::new("reset", "Reset to config.yaml")
+                    .with_subtitle("Forget every layout change made here")
+                    .with_icon("󰑓")
+                    .with_section("Reset"),
+            );
+        }
+    }
+
+    fn bar_items(bar: &BarConfig, items: &mut Vec<ModuleItem>) {
+        let sec = "Bar";
+        items.push(toggle_item(
+            "bar-enabled",
+            "Show bar",
+            "Turn the bar on or off on every monitor",
+            "󰍹",
+            bar.enabled,
+            sec,
+        ));
+        items.push(value_item(
+            "position",
+            "Position",
+            "Screen edge the bar sits on",
+            "󰞙",
+            match bar.position {
+                BarPosition::Top => "Top",
+                BarPosition::Bottom => "Bottom",
+            }
+            .to_string(),
+            sec,
+        ));
+        items.push(value_item(
+            "style",
+            "Style",
+            "Three floating islands, or one bar across the screen",
+            "󰕮",
+            if bar.floating_islands {
+                "Islands"
+            } else {
+                "Full width"
+            }
+            .to_string(),
+            sec,
+        ));
+        items.push(toggle_item(
+            "exclusive-zone",
+            "Reserve space",
+            "Keep windows from going under the bar",
+            "󰹑",
+            bar.exclusive_zone,
+            sec,
+        ));
+        items.push(toggle_item(
+            "layer",
+            "Above windows",
+            "Draw the bar over windows, fullscreen apps too",
+            "󰽘",
+            bar.layer == BarLayer::Top,
+            sec,
+        ));
+    }
+
+    fn size_items(bar: &BarConfig, items: &mut Vec<ModuleItem>) {
+        let sec = "Size & spacing";
+        items.push(
+            value_item(
+                "height",
+                "Height",
+                "Height of the bar",
+                "󰡏",
+                px(bar.height),
+                sec,
+            )
+            .with_progress(f64::from(bar.height - 16) / 32.0),
+        );
+        items.push(value_item(
+            "spacing",
+            "Widget spacing",
+            "Gap between widgets",
+            "󰡎",
+            px(bar.spacing),
+            sec,
+        ));
+        items.push(value_item(
+            "edge-margin",
+            "Edge gap",
+            "Space between the bar and the screen edge",
+            "󰞒",
+            px(edge_margin(bar)),
+            sec,
+        ));
+        let side_label = if bar.margin_left == bar.margin_right {
+            px(bar.margin_left)
+        } else {
+            format!("{} / {} px", bar.margin_left, bar.margin_right)
+        };
+        items.push(value_item(
+            "side-margin",
+            "Side gap",
+            "Space on the left and right of the bar",
+            "󰡍",
+            side_label,
+            sec,
+        ));
+    }
+
+    fn overlay_items(vim: &VimConfig, items: &mut Vec<ModuleItem>) {
+        let ov = "Overlay";
+        items.push(toggle_item(
+            "apps-grid",
+            "App launcher grid",
+            "Large icon grid, or a compact list",
+            "󰀻",
+            vim.apps_grid,
+            ov,
+        ));
+        items.push(value_item(
+            "app-columns",
+            "Launcher columns",
+            "Icons per row in the app grid",
+            "󰕰",
+            grid_columns_label(vim.app_grid_columns),
+            ov,
+        ));
+        items.push(value_item(
+            "leader-columns",
+            "Menu columns",
+            "Columns in the leader menu",
+            "󰘸",
+            vim.leader_columns.to_string(),
+            ov,
+        ));
+        items.push(toggle_item(
+            "relative-numbers",
+            "Relative line numbers",
+            "Number list rows by distance from the selection, for 5j / 3k",
+            "󰉻",
+            vim.relative_numbers,
+            ov,
+        ));
+        items.push(value_item(
+            "overlay-width",
+            "Content width",
+            "Width of the overlay's centre column (capped to the screen)",
+            "󰩨",
+            overlay_width_label(vim.overlay_width),
+            ov,
+        ));
     }
 
     fn widget_items(bar: &BarConfig, items: &mut Vec<ModuleItem>) {
@@ -457,161 +742,55 @@ impl CommandModule for LayoutModule {
         Some(640)
     }
 
+    fn on_open(&self) {
+        self.set_view(LayoutView::Menu);
+    }
+
+    fn go_back(&self) -> bool {
+        if self.view() == LayoutView::Menu {
+            return false;
+        }
+        self.set_view(LayoutView::Menu);
+        true
+    }
+
+    fn breadcrumb_suffix(&self) -> Option<String> {
+        match self.view() {
+            LayoutView::Menu => None,
+            v => Some(v.title().to_string()),
+        }
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("j/k", "move"),
-            ("Enter", "toggle / add"),
-            ("h/l", "adjust / side"),
-            ("J/K", "reorder"),
-            ("d", "remove"),
-            ("Esc", "back"),
-        ]
+        match self.view() {
+            LayoutView::Menu => vec![("j/k", "move"), ("Enter/l", "open"), ("Esc", "back")],
+            LayoutView::Widgets => vec![
+                ("j/k", "move"),
+                ("h/l", "change side"),
+                ("J/K", "reorder"),
+                ("Enter", "add / remove"),
+                ("d", "remove"),
+                ("Esc", "back"),
+            ],
+            _ => vec![
+                ("j/k", "move"),
+                ("Enter/Space", "toggle / next"),
+                ("h/l", "less / more"),
+                ("Esc", "back"),
+            ],
+        }
     }
 
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
         let (bar, vim) = Self::current(ctx);
         let mut items = Vec::new();
-        let sec = "Bar";
-
-        items.push(toggle_item(
-            "bar-enabled",
-            "Show bar",
-            "Turn the bar on or off on every monitor",
-            "󰍹",
-            bar.enabled,
-            sec,
-        ));
-        items.push(value_item(
-            "position",
-            "Position",
-            "Screen edge the bar sits on",
-            "󰞙",
-            match bar.position {
-                BarPosition::Top => "Top",
-                BarPosition::Bottom => "Bottom",
-            }
-            .to_string(),
-            sec,
-        ));
-        items.push(value_item(
-            "style",
-            "Style",
-            "Three floating islands, or one bar across the screen",
-            "󰕮",
-            if bar.floating_islands {
-                "Islands"
-            } else {
-                "Full width"
-            }
-            .to_string(),
-            sec,
-        ));
-        items.push(
-            value_item(
-                "height",
-                "Height",
-                "Height of the bar",
-                "󰡏",
-                px(bar.height),
-                sec,
-            )
-            .with_progress(f64::from(bar.height - 16) / 32.0),
-        );
-        items.push(value_item(
-            "spacing",
-            "Widget spacing",
-            "Gap between widgets",
-            "󰡎",
-            px(bar.spacing),
-            sec,
-        ));
-        let edge = match bar.position {
-            BarPosition::Top => bar.margin_top,
-            BarPosition::Bottom => bar.margin_bottom,
-        };
-        items.push(value_item(
-            "edge-margin",
-            "Edge gap",
-            "Space between the bar and the screen edge",
-            "󰞒",
-            px(edge),
-            sec,
-        ));
-        let side_label = if bar.margin_left == bar.margin_right {
-            px(bar.margin_left)
-        } else {
-            format!("{} / {} px", bar.margin_left, bar.margin_right)
-        };
-        items.push(value_item(
-            "side-margin",
-            "Side gap",
-            "Space on the left and right of the bar",
-            "󰡍",
-            side_label,
-            sec,
-        ));
-        items.push(toggle_item(
-            "exclusive-zone",
-            "Reserve space",
-            "Keep windows from going under the bar",
-            "󰹑",
-            bar.exclusive_zone,
-            sec,
-        ));
-        items.push(toggle_item(
-            "layer",
-            "Above windows",
-            "Draw the bar over windows, fullscreen apps too",
-            "󰽘",
-            bar.layer == BarLayer::Top,
-            sec,
-        ));
-
-        Self::widget_items(&bar, &mut items);
-
-        let ov = "Overlay";
-        items.push(toggle_item(
-            "apps-grid",
-            "App launcher grid",
-            "Large icon grid, or a compact list",
-            "󰀻",
-            vim.apps_grid,
-            ov,
-        ));
-        items.push(value_item(
-            "app-columns",
-            "Launcher columns",
-            "Icons per row in the app grid",
-            "󰕰",
-            grid_columns_label(vim.app_grid_columns),
-            ov,
-        ));
-        items.push(value_item(
-            "leader-columns",
-            "Menu columns",
-            "Columns in the leader menu",
-            "󰘸",
-            vim.leader_columns.to_string(),
-            ov,
-        ));
-        items.push(value_item(
-            "overlay-width",
-            "Content width",
-            "Width of the overlay's centre column (capped to the screen)",
-            "󰩨",
-            overlay_width_label(vim.overlay_width),
-            ov,
-        ));
-
-        if !ctx.state.layout.is_empty() {
-            items.push(
-                ModuleItem::new("reset", "Reset to config.yaml")
-                    .with_subtitle("Forget the layout changes made here")
-                    .with_icon("󰑓")
-                    .with_section(ov),
-            );
+        match self.view() {
+            LayoutView::Menu => Self::menu_items(ctx, &bar, &vim, &mut items),
+            LayoutView::Bar => Self::bar_items(&bar, &mut items),
+            LayoutView::Size => Self::size_items(&bar, &mut items),
+            LayoutView::Widgets => Self::widget_items(&bar, &mut items),
+            LayoutView::Overlay => Self::overlay_items(&vim, &mut items),
         }
-
         items
     }
 
@@ -634,6 +813,16 @@ impl CommandModule for LayoutModule {
             action,
             ItemAction::Select | ItemAction::Toggle | ItemAction::Increment | ItemAction::Decrement
         );
+
+        if let Some(page) = item.meta.get("page") {
+            if !matches!(action, ItemAction::Select | ItemAction::Increment) {
+                return ModuleOutcome::Stay(None);
+            }
+            if let Some(v) = LayoutView::PAGES.into_iter().find(|v| v.id() == page) {
+                self.set_view(v);
+            }
+            return ModuleOutcome::Refresh(None);
+        }
 
         let (bar, vim) = Self::current(ctx);
         let s: &mut LayoutState = &mut ctx.state.layout;
@@ -658,10 +847,7 @@ impl CommandModule for LayoutModule {
                         BarPosition::Bottom => BarPosition::Top,
                     };
                     // Keep the gap to the edge when the bar changes sides.
-                    s.edge_margin = Some(match bar.position {
-                        BarPosition::Top => bar.margin_top,
-                        BarPosition::Bottom => bar.margin_bottom,
-                    });
+                    s.edge_margin = Some(edge_margin(&bar));
                     s.position = Some(v);
                     format!(
                         "Bar → {}",
@@ -688,11 +874,7 @@ impl CommandModule for LayoutModule {
                     format!("Widget spacing → {v} px")
                 }
                 "edge-margin" => {
-                    let cur = match bar.position {
-                        BarPosition::Top => bar.margin_top,
-                        BarPosition::Bottom => bar.margin_bottom,
-                    };
-                    let v = step(EDGE_MARGINS, cur, forward, wrap);
+                    let v = step(EDGE_MARGINS, edge_margin(&bar), forward, wrap);
                     s.edge_margin = Some(v);
                     format!("Edge gap → {v} px")
                 }
@@ -734,6 +916,11 @@ impl CommandModule for LayoutModule {
                     let v = step(LEADER_COLUMNS, vim.leader_columns, forward, wrap);
                     s.leader_columns = Some(v);
                     format!("Menu columns → {v}")
+                }
+                "relative-numbers" => {
+                    let v = !vim.relative_numbers;
+                    s.relative_numbers = Some(v);
+                    format!("Relative line numbers {}", if v { "on" } else { "off" })
                 }
                 "overlay-width" => {
                     let v = step(OVERLAY_WIDTHS, vim.overlay_width.max(0), forward, wrap);
@@ -788,6 +975,20 @@ mod tests {
         assert_eq!(z.left, vec!["cpu", "battery"]);
         assert!(!z.reorder(Zone::Left, 1, true));
         assert!(!z.reorder(Zone::Left, 0, false));
+    }
+
+    #[test]
+    fn pages_open_and_step_back_to_the_menu() {
+        let m = LayoutModule::new();
+        assert_eq!(m.breadcrumb_suffix(), None);
+        assert!(!m.go_back());
+        m.set_view(LayoutView::Widgets);
+        assert_eq!(m.breadcrumb_suffix().as_deref(), Some("Widgets"));
+        assert!(m.go_back());
+        assert_eq!(m.view(), LayoutView::Menu);
+        m.set_view(LayoutView::Size);
+        m.on_open();
+        assert_eq!(m.view(), LayoutView::Menu);
     }
 
     #[test]

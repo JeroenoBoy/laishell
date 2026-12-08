@@ -88,6 +88,9 @@ pub struct CommandOverlay {
 
     /// One widget per selectable position (calc banner, tile, row, card, completion).
     item_widgets: RefCell<Vec<gtk4::Widget>>,
+    /// Line-number gutter label per list row (empty outside list views), indexed like
+    /// `item_widgets` and renumbered whenever the selection moves.
+    line_numbers: RefCell<Vec<gtk4::Label>>,
     body_key: RefCell<Option<BodyKey>>,
     body_dirty: Cell<bool>,
     rendered_sel: Cell<Option<usize>>,
@@ -272,6 +275,7 @@ impl CommandOverlay {
             last_hints: RefCell::new(Vec::new()),
             status_label,
             item_widgets: RefCell::new(Vec::new()),
+            line_numbers: RefCell::new(Vec::new()),
             body_key: RefCell::new(None),
             body_dirty: Cell::new(true),
             rendered_sel: Cell::new(None),
@@ -1232,6 +1236,7 @@ impl CommandOverlay {
             while let Some(child) = self.content_box.first_child() {
                 self.content_box.remove(&child);
             }
+            self.line_numbers.borrow_mut().clear();
             self.item_widgets.borrow_mut().clear();
 
             match key.kind {
@@ -1726,6 +1731,11 @@ impl CommandOverlay {
         if let Some(w) = sel.and_then(|new| widgets.get(new)) {
             w.add_css_class("selected");
         }
+        if let Some(sel) = sel {
+            for (pos, lbl) in self.line_numbers.borrow().iter().enumerate() {
+                set_line_number(lbl, pos, sel);
+            }
+        }
         self.rendered_sel.set(sel);
     }
 
@@ -2124,6 +2134,9 @@ impl CommandOverlay {
         // Group headings only make sense on the full list; filtered results stay flat.
         let sectioned = self.vim.filter_query.trim().is_empty();
         let mut last_section: Option<&str> = None;
+        // Finders open in FILTER mode, where digits and j/k go to the query, so counts are unusable.
+        let numbered = self.vim_config().relative_numbers && !self.vim.auto_filter;
+        let selected = self.vim.selected.min(self.vim.filtered_len().saturating_sub(1));
 
         for pos in 0..self.vim.filtered_len() {
             let Some(item) = self.vim.visible_item(pos) else {
@@ -2149,6 +2162,15 @@ impl CommandOverlay {
             }
 
             let row = build_list_row(item, is_selected, true);
+            if numbered {
+                let lbl = gtk4::Label::new(None);
+                lbl.add_css_class("line-number");
+                lbl.set_xalign(1.0);
+                lbl.set_valign(gtk4::Align::Center);
+                set_line_number(&lbl, pos, selected);
+                row.prepend(&lbl);
+                self.line_numbers.borrow_mut().push(lbl);
+            }
             let click = gtk4::GestureClick::new();
             let ov = Rc::clone(self_rc);
             click.connect_released(move |_, _, _, _| {
@@ -2624,6 +2646,17 @@ fn build_media_card(
     };
     update_media_progress(&widgets, player);
     widgets
+}
+
+/// Vim `number relativenumber`: the cursor row shows its 1-based position, others their distance.
+fn set_line_number(lbl: &gtk4::Label, pos: usize, sel: usize) {
+    let text = if pos == sel { pos + 1 } else { pos.abs_diff(sel) }.to_string();
+    lbl.set_text(&text);
+    if pos == sel {
+        lbl.add_css_class("current");
+    } else {
+        lbl.remove_css_class("current");
+    }
 }
 
 /// `tint_icon` colours the icon chip from the badge state (on/connected = green, off/muted = red).

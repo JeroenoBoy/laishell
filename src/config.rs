@@ -79,6 +79,9 @@ pub struct VimConfig {
     pub confirm_destructive: bool,
     /// Number of columns in the Leader (which-key) overview grid.
     pub leader_columns: u32,
+    /// Show Vim-style hybrid line numbers in list menus: the selected row shows its position
+    /// (for `12G`), the others their distance from it (for `5j` / `3k`).
+    pub relative_numbers: bool,
     /// Width of the centered content column inside the full-screen overlay (clamped to the screen).
     /// `0` (default) = automatic: at least 1120px, growing to 62% of wider monitors.
     pub overlay_width: i32,
@@ -96,6 +99,7 @@ impl Default for VimConfig {
             close_on_launch: true,
             confirm_destructive: true,
             leader_columns: 3,
+            relative_numbers: true,
             overlay_width: 0,
             file_roots: Vec::new(),
         }
@@ -885,6 +889,7 @@ pub struct LayoutState {
     pub apps_grid: Option<bool>,
     pub app_grid_columns: Option<u32>,
     pub leader_columns: Option<u32>,
+    pub relative_numbers: Option<bool>,
     pub overlay_width: Option<i32>,
 }
 
@@ -945,6 +950,7 @@ impl Config {
         vim.apps_grid = s.apps_grid.unwrap_or(vim.apps_grid);
         vim.app_grid_columns = s.app_grid_columns.unwrap_or(vim.app_grid_columns);
         vim.leader_columns = s.leader_columns.unwrap_or(vim.leader_columns);
+        vim.relative_numbers = s.relative_numbers.unwrap_or(vim.relative_numbers);
         vim.overlay_width = s.overlay_width.unwrap_or(vim.overlay_width);
         vim
     }

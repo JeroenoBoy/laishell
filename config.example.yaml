@@ -19,6 +19,7 @@ vim:
   close_on_launch: true
   confirm_destructive: true
   leader_columns: 3
+  relative_numbers: true # Vim-style hybrid line numbers in list menus (for 5j / 12G)
   # Width of the centered content column inside the full-screen overlay (0 = automatic)
   overlay_width: 0
 

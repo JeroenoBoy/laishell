@@ -877,6 +877,19 @@ window, .laishell-root {{
     box-shadow: inset 3px 0 0 0 {accent2};
 }}
 
+/* Vim-style relative line-number gutter on list rows */
+.line-number {{
+    min-width: 22px;
+    font-size: 12px;
+    font-feature-settings: "tnum";
+    color: alpha({fg_muted}, 0.55);
+}}
+
+.line-number.current {{
+    color: {fg};
+    font-weight: 700;
+}}
+
 /* Round icon chip on the left of each list row; tinted by the row's state */
 .item-icon {{
     font-size: 18px;
