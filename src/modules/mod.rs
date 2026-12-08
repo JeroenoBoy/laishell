@@ -6,6 +6,7 @@ pub mod display;
 pub mod emoji;
 pub mod emoji_data;
 pub mod files;
+pub mod layout;
 pub mod lock;
 pub mod power;
 pub mod theme;
@@ -146,6 +147,10 @@ pub enum ItemAction {
     Delete,
     /// `r`
     Refresh,
+    /// `K`: move the item one place up (reorderable lists).
+    MoveUp,
+    /// `J`: move the item one place down.
+    MoveDown,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +181,8 @@ pub enum ModuleOutcome {
     ReloadConfig,
     /// Lock / idle settings were saved to the state file: apply them, refresh, show the message.
     LockSettingsChanged(Option<String>),
+    /// Layout settings were saved to the state file: rebuild the bars, refit the overlay.
+    LayoutChanged(Option<String>),
 }
 
 pub struct ModuleContext<'a> {
@@ -299,6 +306,7 @@ impl ModuleRegistry {
         reg.register(Box::new(emoji::EmojiModule));
         reg.register(Box::new(files::FilesModule::new(config)));
         reg.register(Box::new(windows::WindowsModule));
+        reg.register(Box::new(layout::LayoutModule));
         reg.register(Box::new(lock::LockModule));
         reg.register(Box::new(power::PowerModule));
 

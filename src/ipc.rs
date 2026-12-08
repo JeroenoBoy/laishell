@@ -30,6 +30,11 @@ pub enum IpcRequest {
     WallpaperToggleAnimated,
     /// Lock the session with the built-in lockscreen.
     Lock,
+    /// Show the lockscreen without locking (on one monitor, or all).
+    LockPreview {
+        #[serde(default)]
+        monitor: Option<String>,
+    },
     Ping,
 }
 

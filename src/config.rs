@@ -422,6 +422,8 @@ pub struct RuntimeState {
     pub app_launches: HashMap<String, u32>,
     /// Lock & idle settings changed from the overlay (`l`); these win over config.yaml.
     pub lock_settings: LockSettingsState,
+    /// Bar and overlay layout changed from the overlay (`o`); these win over config.yaml.
+    pub layout: LayoutState,
 }
 
 impl RuntimeState {
@@ -601,6 +603,34 @@ impl LockLabel {
     }
 }
 
+/// Unlock with a fingerprint (through fprintd) instead of the password.
+///
+/// The reader runs on its own while the screen is locked: a matching finger unlocks straight
+/// away, exactly like a correct password, and nothing else has to be typed afterwards.
+/// Whichever comes first wins, so a finger and a password are never both needed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockFingerprintConfig {
+    /// Wait for a finger. Needs fprintd running and a finger enrolled for this user; without
+    /// either, only the password field shows up.
+    pub enabled: bool,
+    /// Shown under the field while the reader waits for a finger (the "or" in password-or-finger).
+    /// Empty = nothing.
+    pub ready_text: String,
+    /// Shown under the field when a finger doesn't match.
+    pub fail_text: String,
+}
+
+impl Default for LockFingerprintConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ready_text: "or touch the fingerprint reader".to_string(),
+            fail_text: "Fingerprint not recognised".to_string(),
+        }
+    }
+}
+
 /// The lockscreen password field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -614,14 +644,30 @@ pub struct LockInputConfig {
     pub y: i32,
     /// Shown while the field is empty.
     pub placeholder: String,
-    /// Shown under the field after a wrong password.
+    /// Shown in the field after a wrong password.
     pub fail_text: String,
-    /// Font of the dots and placeholder. Empty = the global `font_family`.
+    /// Font of the placeholder text. Empty = the global `font_family`.
     pub font_family: String,
     pub font_size: u32,
-    /// Border colour: theme colour name or hex.
+    /// Outline colour: one colour, or several separated by spaces for a gradient
+    /// (theme colour names or hex, e.g. `"accent accent2"` or `"#33ccff #00ff99"`).
     pub border_color: String,
+    /// Gradient direction in degrees.
+    pub border_angle: f64,
     pub border_width: u32,
+    /// Fill colour of the field.
+    pub inner_color: String,
+    /// Colour of the dots.
+    pub font_color: String,
+    pub placeholder_color: String,
+    /// Outline while the password is checked / after a failure / while Caps Lock is on.
+    pub check_color: String,
+    pub fail_color: String,
+    pub capslock_color: String,
+    /// Dot diameter as a fraction of the field height.
+    pub dots_size: f64,
+    /// Gap between dots as a fraction of the dot size.
+    pub dots_spacing: f64,
     /// Corner radius in pixels. `-1` = fully rounded.
     pub rounding: i32,
     /// Warn when Caps Lock is on.
@@ -640,9 +686,18 @@ impl Default for LockInputConfig {
             placeholder: "Papers Please!".to_string(),
             fail_text: "Wrong password".to_string(),
             font_family: String::new(),
-            font_size: 14,
-            border_color: "accent".to_string(),
+            font_size: 16,
+            border_color: "accent accent2".to_string(),
+            border_angle: 45.0,
             border_width: 2,
+            inner_color: "bg_alt".to_string(),
+            font_color: "fg".to_string(),
+            placeholder_color: "fg_muted".to_string(),
+            check_color: "warning".to_string(),
+            fail_color: "danger".to_string(),
+            capslock_color: "warning".to_string(),
+            dots_size: 0.22,
+            dots_spacing: 0.28,
             rounding: -1,
             show_caps_lock: true,
         }
@@ -660,6 +715,12 @@ pub struct LockConfig {
     pub background_image: String,
     /// Blur radius in pixels for image backgrounds. `0` = sharp.
     pub blur: u32,
+    /// Background brightness multiplier (`1.0` = unchanged; hyprlock's default is about `0.82`).
+    pub brightness: f64,
+    /// Background contrast (`1.0` = unchanged).
+    pub contrast: f64,
+    /// Background colour saturation (`1.0` = unchanged, higher = more vivid).
+    pub vibrancy: f64,
     /// Darken the background with the theme colour, `0.0` – `1.0`.
     pub dim: f64,
     /// `strftime` format for `{time}`.
@@ -673,6 +734,7 @@ pub struct LockConfig {
     /// Fade in over this many milliseconds. `0` = appear at once.
     pub fade_in_ms: u32,
     pub input: LockInputConfig,
+    pub fingerprint: LockFingerprintConfig,
     /// Text on the lockscreen, each with its own font and position.
     pub labels: Vec<LockLabel>,
 }
@@ -684,23 +746,27 @@ impl Default for LockConfig {
             pam_service: "login".to_string(),
             background: LockBackground::Screenshot,
             background_image: String::new(),
-            blur: 8,
-            dim: 0.2,
+            blur: 20,
+            brightness: 0.82,
+            contrast: 0.9,
+            vibrancy: 1.17,
+            dim: 0.0,
             time_format: "%H:%M".to_string(),
             date_format: "%A %d %B".to_string(),
             grace: 0,
             primary_monitor: String::new(),
             fade_in_ms: 200,
             input: LockInputConfig::default(),
+            fingerprint: LockFingerprintConfig::default(),
             labels: vec![
                 LockLabel {
                     valign: LockAlign::Start,
                     update: 1,
-                    ..LockLabel::centered("{time}", "", 25, -20)
+                    ..LockLabel::centered("{time}", "Sans", 25, -20)
                 },
                 LockLabel::centered(
                     "Hi, <span foreground=\"{accent}\">{user}</span> :)",
-                    "",
+                    "Sans",
                     50,
                     350,
                 ),
@@ -789,6 +855,7 @@ pub struct LockSettingsState {
     pub dim: Option<f64>,
     pub grace: Option<u32>,
     pub time_format: Option<String>,
+    pub fingerprint: Option<bool>,
 }
 
 impl LockSettingsState {
@@ -797,7 +864,91 @@ impl LockSettingsState {
     }
 }
 
+/// Bar and overlay layout changed from the overlay. `None` = use config.yaml.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutState {
+    pub bar_enabled: Option<bool>,
+    pub position: Option<BarPosition>,
+    pub floating_islands: Option<bool>,
+    pub layer: Option<BarLayer>,
+    pub height: Option<i32>,
+    pub spacing: Option<i32>,
+    /// Gap between the bar and the screen edge it sits on (`margin_top` for a top bar).
+    pub edge_margin: Option<i32>,
+    /// `margin_left` and `margin_right` together.
+    pub side_margin: Option<i32>,
+    pub exclusive_zone: Option<bool>,
+    pub left: Option<Vec<String>>,
+    pub center: Option<Vec<String>>,
+    pub right: Option<Vec<String>>,
+    pub apps_grid: Option<bool>,
+    pub app_grid_columns: Option<u32>,
+    pub leader_columns: Option<u32>,
+    pub overlay_width: Option<i32>,
+}
+
+impl LayoutState {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl Config {
+    /// Bar settings with the overlay's layout changes applied.
+    pub fn effective_bar(&self, state: &RuntimeState) -> BarConfig {
+        let s = &state.layout;
+        let mut bar = self.bar.clone();
+        bar.enabled = s.bar_enabled.unwrap_or(bar.enabled);
+        bar.position = s.position.unwrap_or(bar.position);
+        bar.floating_islands = s.floating_islands.unwrap_or(bar.floating_islands);
+        bar.layer = s.layer.unwrap_or(bar.layer);
+        bar.height = s.height.unwrap_or(bar.height);
+        bar.spacing = s.spacing.unwrap_or(bar.spacing);
+        bar.exclusive_zone = s.exclusive_zone.unwrap_or(bar.exclusive_zone);
+        if let Some(m) = s.side_margin {
+            bar.margin_left = m;
+            bar.margin_right = m;
+        }
+        if let Some(m) = s.edge_margin {
+            // The gap to the edge the bar sits on; the opposite margin goes to 0.
+            let (near, far) = match bar.position {
+                BarPosition::Top => (&mut bar.margin_top, &mut bar.margin_bottom),
+                BarPosition::Bottom => (&mut bar.margin_bottom, &mut bar.margin_top),
+            };
+            *near = m;
+            *far = 0;
+        }
+        for (zone, over) in [
+            (&mut bar.left, &s.left),
+            (&mut bar.center, &s.center),
+            (&mut bar.right, &s.right),
+        ] {
+            if let Some(list) = over {
+                zone.clone_from(list);
+            }
+        }
+        bar
+    }
+
+    /// The whole config with the overlay's bar layout applied (what the bars are built from).
+    pub fn with_effective_bar(&self, state: &RuntimeState) -> Config {
+        let mut cfg = self.clone();
+        cfg.bar = self.effective_bar(state);
+        cfg
+    }
+
+    /// Overlay settings with the overlay's layout changes applied.
+    pub fn effective_vim(&self, state: &RuntimeState) -> VimConfig {
+        let s = &state.layout;
+        let mut vim = self.vim.clone();
+        vim.apps_grid = s.apps_grid.unwrap_or(vim.apps_grid);
+        vim.app_grid_columns = s.app_grid_columns.unwrap_or(vim.app_grid_columns);
+        vim.leader_columns = s.leader_columns.unwrap_or(vim.leader_columns);
+        vim.overlay_width = s.overlay_width.unwrap_or(vim.overlay_width);
+        vim
+    }
+
     /// Idle settings with the overlay's changes applied.
     pub fn effective_idle(&self, state: &RuntimeState) -> IdleConfig {
         let s = &state.lock_settings;
@@ -820,6 +971,7 @@ impl Config {
         lock.blur = s.blur.unwrap_or(lock.blur);
         lock.dim = s.dim.unwrap_or(lock.dim);
         lock.grace = s.grace.unwrap_or(lock.grace);
+        lock.fingerprint.enabled = s.fingerprint.unwrap_or(lock.fingerprint.enabled);
         if let Some(fmt) = &s.time_format {
             lock.time_format = fmt.clone();
         }
@@ -830,6 +982,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_config_parses() {
+        // config.example.yaml documents every option, so it has to stay loadable.
+        let cfg: Config =
+            serde_yaml::from_str(include_str!("../config.example.yaml")).expect("parse example");
+        assert!(cfg.lock.fingerprint.enabled);
+        assert_eq!(cfg.lock.input.border_color, "accent accent2");
+    }
+
+    #[test]
+    fn example_config_matches_the_built_in_defaults() {
+        // Anything the example spells out must agree with Default, or a fresh config and the
+        // documented one drift apart.
+        let example: Config =
+            serde_yaml::from_str(include_str!("../config.example.yaml")).expect("parse example");
+        let default = Config::default();
+        assert_eq!(example.lock.blur, default.lock.blur);
+        assert_eq!(example.lock.brightness, default.lock.brightness);
+        assert_eq!(example.lock.contrast, default.lock.contrast);
+        assert_eq!(example.lock.vibrancy, default.lock.vibrancy);
+        assert_eq!(example.lock.input.font_size, default.lock.input.font_size);
+        assert_eq!(example.lock.input.dots_size, default.lock.input.dots_size);
+        assert_eq!(
+            example.lock.fingerprint.ready_text,
+            default.lock.fingerprint.ready_text
+        );
+    }
 
     #[test]
     fn lock_labels_parse_hyprlock_style() {
@@ -883,6 +1063,30 @@ lock:
         assert_eq!(parsed.bar.height, 20);
         assert!(parsed.bar.floating_islands);
         assert!(parsed.bar.center.contains(&"workspaces".to_string()));
+    }
+
+    #[test]
+    fn layout_state_overrides_bar_and_vim() {
+        let cfg = Config::default();
+        let mut state = RuntimeState::default();
+        assert_eq!(cfg.effective_bar(&state).height, cfg.bar.height);
+
+        state.layout.position = Some(BarPosition::Bottom);
+        state.layout.edge_margin = Some(6);
+        state.layout.side_margin = Some(12);
+        state.layout.center = Some(vec!["clock".to_string()]);
+        state.layout.leader_columns = Some(4);
+        let bar = cfg.effective_bar(&state);
+        assert_eq!(bar.position, BarPosition::Bottom);
+        assert_eq!((bar.margin_bottom, bar.margin_top), (6, 0));
+        assert_eq!((bar.margin_left, bar.margin_right), (12, 12));
+        assert_eq!(bar.center, vec!["clock"]);
+        assert_eq!(bar.left, cfg.bar.left);
+        assert_eq!(cfg.effective_vim(&state).leader_columns, 4);
+
+        // State files from before the layout page still load.
+        let old: RuntimeState = serde_yaml::from_str("active_theme: laios\n").unwrap();
+        assert!(old.layout.is_empty());
     }
 
     #[test]

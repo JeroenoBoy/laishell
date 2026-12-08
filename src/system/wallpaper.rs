@@ -1,9 +1,11 @@
 use crate::config::{expand_tilde, home_dir, AnimationMode, RuntimeState, WallpaperConfig};
+use crate::system::spawn_detached;
 use crate::system::stats::is_on_ac_power;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const VIDEO_EXTS: &[&str] = &["mp4", "webm", "mkv", "mov", "gif"];
@@ -270,21 +272,6 @@ fn kill_wallpaper_daemons() {
     std::thread::sleep(std::time::Duration::from_millis(150));
 }
 
-/// Spawns a detached daemon and reaps it in the background so it never lingers as a zombie.
-fn spawn_reaped(mut cmd: Command) -> Result<(), String> {
-    let program = cmd.get_program().to_string_lossy().to_string();
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to start {program}: {e}"))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
 fn start_hyprpaper(image: &Path, fit_mode: &str) -> Result<(), String> {
     kill_wallpaper_daemons();
 
@@ -300,15 +287,20 @@ fn start_hyprpaper(image: &Path, fit_mode: &str) -> Result<(), String> {
     fs::write(&conf_path, config_text)
         .map_err(|e| format!("Failed to write {}: {e}", conf_path.display()))?;
 
-    let mut cmd = Command::new("hyprpaper");
-    cmd.arg("--config").arg(&conf_path);
-    spawn_reaped(cmd)
+    spawn_detached("hyprpaper", [OsStr::new("--config"), conf_path.as_os_str()])
 }
 
 fn start_mpvpaper(video: &Path, options: &str) -> Result<(), String> {
     kill_wallpaper_daemons();
 
-    let mut cmd = Command::new("mpvpaper");
-    cmd.arg("-fp").arg("-o").arg(options).arg("*").arg(video);
-    spawn_reaped(cmd)
+    spawn_detached(
+        "mpvpaper",
+        [
+            OsStr::new("-fp"),
+            OsStr::new("-o"),
+            OsStr::new(options),
+            OsStr::new("*"),
+            video.as_os_str(),
+        ],
+    )
 }

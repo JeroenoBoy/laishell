@@ -20,6 +20,7 @@ struct Inner {
     config: RefCell<Config>,
     settings: RefCell<IdleConfig>,
     watcher: Option<IdleWatcher>,
+    last_timeouts: RefCell<Option<IdleTimeouts>>,
     system_bus: RefCell<Option<gio::DBusConnection>>,
     /// logind "delay" sleep inhibitor: held while awake so we can lock before sleeping.
     sleep_inhibitor: RefCell<Option<gio::UnixFDList>>,
@@ -54,6 +55,7 @@ impl IdleController {
                 settings: RefCell::new(config.effective_idle(&state)),
                 config: RefCell::new(config.clone()),
                 watcher,
+                last_timeouts: RefCell::new(None),
                 system_bus: RefCell::new(None),
                 sleep_inhibitor: RefCell::new(None),
                 screen_off: std::cell::Cell::new(false),
@@ -61,6 +63,20 @@ impl IdleController {
             }),
         };
         ctl.push_timeouts();
+
+        // If the session unlocks without keyboard/mouse input (e.g. fingerprint) while the
+        // screen is off, make sure the displays wake back up.
+        {
+            let weak = Rc::downgrade(&ctl.inner);
+            ctl.inner.lock.connect_finished(move || {
+                if let Some(inner) = weak.upgrade() {
+                    let ctl = IdleController { inner };
+                    if ctl.inner.screen_off.get() {
+                        ctl.wake_screen();
+                    }
+                }
+            });
+        }
 
         {
             let ctl = ctl.clone();
@@ -94,19 +110,35 @@ impl IdleController {
         let Some(watcher) = &self.inner.watcher else {
             return;
         };
-        let s = self.inner.settings.borrow();
-        let mut stages = Vec::new();
-        if !s.keep_awake {
-            if s.auto_lock {
-                stages.push((IdleStage::Lock, s.lock_after));
+        let next = {
+            let s = self.inner.settings.borrow();
+            let mut stages = Vec::new();
+            if !s.keep_awake {
+                if s.auto_lock {
+                    stages.push((IdleStage::Lock, s.lock_after));
+                }
+                stages.push((IdleStage::ScreenOff, s.screen_off_after));
+                stages.push((IdleStage::Suspend, s.suspend_after));
             }
-            stages.push((IdleStage::ScreenOff, s.screen_off_after));
-            stages.push((IdleStage::Suspend, s.suspend_after));
+            IdleTimeouts {
+                stages,
+                respect_inhibitors: s.respect_inhibitors,
+            }
+        };
+        let had_prev = {
+            let mut prev = self.inner.last_timeouts.borrow_mut();
+            if prev.as_ref() == Some(&next) {
+                return;
+            }
+            prev.replace(next.clone()).is_some()
+        };
+        // Replacing the ext-idle-notify-v1 notifications resets their idled state, so a
+        // previously idled ScreenOff notification will never emit Resumed. Wake the screen
+        // so it cannot be left stranded off.
+        if had_prev && self.inner.screen_off.get() {
+            self.wake_screen();
         }
-        watcher.set(IdleTimeouts {
-            stages,
-            respect_inhibitors: s.respect_inhibitors,
-        });
+        watcher.set(next);
     }
 
     fn lock_now(&self) {
@@ -114,25 +146,35 @@ impl IdleController {
         self.inner.lock.lock(&config);
     }
 
+    fn wake_screen(&self) {
+        match hyprland::set_dpms("on", None) {
+            Ok(()) => self.inner.screen_off.set(false),
+            Err(e) => eprintln!("laishell: screen on failed: {e}"),
+        }
+    }
+
     fn on_idle_event(&self, ev: IdleEvent) {
         match ev {
             IdleEvent::Idle(IdleStage::Lock) => self.lock_now(),
-            IdleEvent::Idle(IdleStage::ScreenOff) => {
-                self.inner.screen_off.set(true);
-                if let Err(e) = hyprland::set_dpms("off", None) {
-                    eprintln!("laishell: screen off failed: {e}");
-                }
-            }
+            IdleEvent::Idle(IdleStage::ScreenOff) => match hyprland::set_dpms("off", None) {
+                Ok(()) => self.inner.screen_off.set(true),
+                Err(e) => eprintln!("laishell: screen off failed: {e}"),
+            },
             IdleEvent::Resumed(IdleStage::ScreenOff) => {
-                if self.inner.screen_off.replace(false) {
-                    let _ = hyprland::set_dpms("on", None);
-                }
+                // `ext-idle-notify-v1` only emits `resumed` after `idled`, and DPMS `on` is
+                // idempotent — always wake rather than gating on a local flag that may have
+                // been cleared on resume from sleep.
+                self.wake_screen();
             }
             IdleEvent::Idle(IdleStage::Suspend) => {
                 let cmd = self.inner.config.borrow().power.suspend_cmd.clone();
                 let _ = crate::system::spawn_shell_detached(&cmd);
             }
-            IdleEvent::Resumed(_) => {}
+            IdleEvent::Resumed(_) => {
+                if self.inner.screen_off.get() {
+                    self.wake_screen();
+                }
+            }
         }
     }
 
@@ -171,7 +213,9 @@ impl IdleController {
                             },
                         );
                     } else {
-                        let _ = ctl.inner.screen_off.replace(false);
+                        // Hyprland keeps DPMS off across suspend if ScreenOff fired before
+                        // sleep; explicitly turn displays back on when waking up.
+                        ctl.wake_screen();
                         ctl.sync_sleep_inhibitor();
                     }
                 },
@@ -254,7 +298,10 @@ impl IdleController {
 
 /// logind object path of this user's graphical session.
 async fn session_path(bus: &gio::DBusConnection) -> Option<String> {
-    if let Some(id) = std::env::var("XDG_SESSION_ID").ok().filter(|s| !s.is_empty()) {
+    if let Some(id) = std::env::var("XDG_SESSION_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
         let reply = bus
             .call_future(
                 Some(LOGIN1),
@@ -268,10 +315,7 @@ async fn session_path(bus: &gio::DBusConnection) -> Option<String> {
             )
             .await
             .ok()?;
-        return reply
-            .child_value(0)
-            .str()
-            .map(str::to_string);
+        return reply.child_value(0).str().map(str::to_string);
     }
     let reply = bus
         .call_future(

@@ -104,6 +104,7 @@ in
         ExecStart = "${lib.getExe cfg.package} daemon";
         Restart = "on-failure";
         RestartSec = 2;
+        KillMode = "process";
       };
       Install = {
         WantedBy = [ "graphical-session.target" ];

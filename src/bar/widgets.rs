@@ -3,7 +3,7 @@ use crate::ipc::IpcRequest;
 use crate::system::{audio, bluetooth, display, hyprland, stats, wifi};
 use gtk4::glib;
 use gtk4::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -30,11 +30,68 @@ pub trait BarWidget {
     fn build(&self, ctx: &BarWidgetContext) -> gtk4::Widget;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspacePillState {
+    id: i32,
+    active: bool,
+    occupied: bool,
+}
+
+fn compute_workspace_pills(
+    workspaces: &[hyprland::HyprWorkspace],
+    active_id: Option<i32>,
+    fallback_active_id: Option<i32>,
+) -> Vec<WorkspacePillState> {
+    let mut ids: Vec<i32> = workspaces
+        .iter()
+        .filter(|w| w.id > 0)
+        .map(|w| w.id)
+        .collect();
+    let mut effective_active = active_id.filter(|&id| id > 0);
+    if let Some(active) = effective_active {
+        if !ids.contains(&active) {
+            ids.push(active);
+        }
+    } else if let Some(prev) = fallback_active_id.filter(|id| ids.contains(id)) {
+        effective_active = Some(prev);
+    }
+    if ids.is_empty() {
+        ids.push(1);
+        effective_active = Some(1);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+
+    ids.into_iter()
+        .map(|id| {
+            let active = Some(id) == effective_active;
+            let occupied = !active && workspaces.iter().any(|w| w.id == id && w.windows > 0);
+            WorkspacePillState {
+                id,
+                active,
+                occupied,
+            }
+        })
+        .collect()
+}
+
+fn set_css_class(widget: &impl IsA<gtk4::Widget>, class: &str, enabled: bool) {
+    if enabled {
+        if !widget.has_css_class(class) {
+            widget.add_css_class(class);
+        }
+    } else if widget.has_css_class(class) {
+        widget.remove_css_class(class);
+    }
+}
+
 #[derive(Default)]
 pub struct BuiltBarWidgets {
     pub workspaces_boxes: Vec<gtk4::Box>,
     pub active_window_labels: Vec<gtk4::Label>,
     pub mode_labels: Vec<gtk4::Label>,
+    last_workspaces: RefCell<Option<Vec<WorkspacePillState>>>,
+    ws_generation: Rc<Cell<u64>>,
 }
 
 impl BuiltBarWidgets {
@@ -43,20 +100,36 @@ impl BuiltBarWidgets {
     }
 
     pub fn refresh_workspaces(&self) {
-        let workspaces = hyprland::list_workspaces();
-        let active_id = hyprland::active_workspace_id();
-        for container in &self.workspaces_boxes {
-            // Show active & existing Hyprland workspaces (matching Quickshell Workspaces.qml)
-            let mut ids: Vec<i32> = workspaces.iter().map(|w| w.id).collect();
-            if !ids.contains(&active_id) && active_id > 0 {
-                ids.push(active_id);
+        if self.workspaces_boxes.is_empty() {
+            return;
+        }
+        let snapshot = hyprland::workspace_snapshot();
+        let (workspaces, active_id) = match snapshot {
+            Some(snap) => (snap.workspaces, snap.active_id),
+            None => {
+                // Keep existing pills on transient IPC hiccups; only fall back to `[1]` on init.
+                if self.last_workspaces.borrow().is_some() {
+                    return;
+                }
+                (Vec::new(), Some(1))
             }
-            if ids.is_empty() {
-                ids.push(1);
-            }
-            ids.sort_unstable();
-            ids.dedup();
+        };
 
+        let prev_active_id = self
+            .last_workspaces
+            .borrow()
+            .as_ref()
+            .and_then(|v| v.iter().find(|p| p.active).map(|p| p.id));
+        let pills = compute_workspace_pills(&workspaces, active_id, prev_active_id);
+
+        if self.last_workspaces.borrow().as_ref() == Some(&pills) {
+            return;
+        }
+        *self.last_workspaces.borrow_mut() = Some(pills.clone());
+        let gen = self.ws_generation.get().wrapping_add(1);
+        self.ws_generation.set(gen);
+
+        for container in &self.workspaces_boxes {
             // Update pills in place (never rebuild them) so the CSS transitions animate
             // the active pill growing/shrinking and the colour changes.
             let mut existing: Vec<(i32, gtk4::Button)> = Vec::new();
@@ -68,43 +141,109 @@ impl BuiltBarWidgets {
                     .strip_prefix("ws-")
                     .and_then(|n| n.parse::<i32>().ok());
                 match (id, w.downcast::<gtk4::Button>()) {
-                    (Some(id), Ok(btn)) if ids.contains(&id) => existing.push((id, btn)),
+                    (Some(id), Ok(btn)) if pills.iter().any(|p| p.id == id) => {
+                        existing.push((id, btn))
+                    }
                     (_, Ok(btn)) => container.remove(&btn),
                     (_, Err(w)) => container.remove(&w),
                 }
             }
 
+            // When a brand-new workspace becomes active while the previous active pill stays in
+            // the bar, giving the new pill `.active` (40px) immediately causes the bar island to
+            // jump +20px wider than its final width and then shrink back as the old pill collapses
+            // 40->20px. Instead, insert the new pill at 20px (exact final island width) and swap
+            // `.active` off the old pill and onto the new pill together on the next frame so both
+            // animate in lockstep with constant island width.
+            let old_active = existing
+                .iter()
+                .find(|(_, b)| b.has_css_class("active"))
+                .cloned();
+            let active_is_new = pills
+                .iter()
+                .find(|p| p.active)
+                .is_some_and(|p| !existing.iter().any(|(id, _)| *id == p.id));
+            let defer_active_swap = container.is_mapped() && active_is_new && old_active.is_some();
+
+            let mut new_active_btn: Option<gtk4::Button> = None;
+            let mut old_active_target_occupied = false;
             let mut prev: Option<gtk4::Button> = None;
-            for id in ids {
-                let occupied = workspaces.iter().any(|w| w.id == id && w.windows > 0);
-                let is_active = id == active_id;
-                let btn = match existing.iter().find(|(i, _)| *i == id) {
-                    Some((_, b)) => b.clone(),
+
+            for pill in &pills {
+                let btn = match existing.iter().find(|(i, _)| *i == pill.id) {
+                    Some((_, b)) => {
+                        let expected_prev = prev.as_ref().map(|p| p.upcast_ref::<gtk4::Widget>());
+                        if b.prev_sibling().as_ref() != expected_prev {
+                            container.reorder_child_after(b, prev.as_ref());
+                        }
+                        b.clone()
+                    }
                     None => {
-                        let btn = gtk4::Button::with_label(&id.to_string());
-                        btn.set_widget_name(&format!("ws-{id}"));
+                        let btn = gtk4::Button::with_label(&pill.id.to_string());
+                        btn.set_widget_name(&format!("ws-{}", pill.id));
+                        btn.set_has_frame(false);
+                        btn.set_focusable(false);
                         btn.add_css_class("ws-btn");
-                        btn.set_valign(gtk4::Align::Fill);
+                        btn.set_valign(gtk4::Align::Center);
+                        if let Some(lbl) =
+                            btn.child().and_then(|c| c.downcast::<gtk4::Label>().ok())
+                        {
+                            lbl.set_valign(gtk4::Align::Center);
+                            lbl.set_vexpand(false);
+                        }
+                        let ws_id = pill.id;
                         btn.connect_clicked(move |_| {
-                            let _ = hyprland::switch_workspace(id);
+                            let _ = hyprland::switch_workspace(ws_id);
                         });
-                        container.append(&btn);
+                        container.insert_child_after(&btn, prev.as_ref());
                         btn
                     }
                 };
-                if is_active {
-                    btn.remove_css_class("occupied");
-                    btn.add_css_class("active");
-                } else {
-                    btn.remove_css_class("active");
-                    if occupied {
-                        btn.add_css_class("occupied");
+
+                if defer_active_swap {
+                    if pill.active {
+                        set_css_class(&btn, "active", false);
+                        set_css_class(&btn, "occupied", false);
+                        new_active_btn = Some(btn.clone());
+                    } else if old_active.as_ref().is_some_and(|(id, _)| *id == pill.id) {
+                        old_active_target_occupied = pill.occupied;
                     } else {
-                        btn.remove_css_class("occupied");
+                        set_css_class(&btn, "active", false);
+                        set_css_class(&btn, "occupied", pill.occupied);
                     }
+                } else {
+                    set_css_class(&btn, "occupied", pill.occupied);
+                    set_css_class(&btn, "active", pill.active);
                 }
-                container.reorder_child_after(&btn, prev.as_ref());
                 prev = Some(btn);
+            }
+
+            if defer_active_swap {
+                if let (Some((_, old_btn)), Some(new_btn)) = (old_active, new_active_btn) {
+                    let old_weak = old_btn.downgrade();
+                    let new_weak = new_btn.downgrade();
+                    let ws_gen = Rc::clone(&self.ws_generation);
+                    let laid_out = Cell::new(false);
+                    container.add_tick_callback(move |_, _| {
+                        if ws_gen.get() != gen {
+                            return glib::ControlFlow::Break;
+                        }
+                        if !laid_out.replace(true) {
+                            // Let the current frame run LAYOUT so `new_btn` commits its initial
+                            // 20px CSS style before starting the 20->40px transition.
+                            return glib::ControlFlow::Continue;
+                        }
+                        if let Some(old_b) = old_weak.upgrade() {
+                            set_css_class(&old_b, "active", false);
+                            set_css_class(&old_b, "occupied", old_active_target_occupied);
+                        }
+                        if let Some(new_b) = new_weak.upgrade() {
+                            set_css_class(&new_b, "occupied", false);
+                            set_css_class(&new_b, "active", true);
+                        }
+                        glib::ControlFlow::Break
+                    });
+                }
             }
         }
     }
@@ -611,5 +750,92 @@ pub fn bar_action_to_ipc(action: BarAction) -> Option<IpcRequest> {
             let _ = crate::system::spawn_shell_detached(&cmd);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::hyprland::HyprWorkspace;
+
+    fn ws(id: i32, windows: u32) -> HyprWorkspace {
+        HyprWorkspace {
+            id,
+            name: id.to_string(),
+            windows,
+            monitor: "eDP-1".to_string(),
+        }
+    }
+
+    #[test]
+    fn computes_sorted_pills_with_new_active_workspace() {
+        let workspaces = vec![ws(10, 1), ws(1, 2), ws(4, 1)];
+        let pills = compute_workspace_pills(&workspaces, Some(3), Some(10));
+        assert_eq!(
+            pills,
+            vec![
+                WorkspacePillState {
+                    id: 1,
+                    active: false,
+                    occupied: true,
+                },
+                WorkspacePillState {
+                    id: 3,
+                    active: true,
+                    occupied: false,
+                },
+                WorkspacePillState {
+                    id: 4,
+                    active: false,
+                    occupied: true,
+                },
+                WorkspacePillState {
+                    id: 10,
+                    active: false,
+                    occupied: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_previous_active_when_active_id_is_none() {
+        let workspaces = vec![ws(1, 2), ws(10, 1)];
+        let pills = compute_workspace_pills(&workspaces, None, Some(10));
+        assert_eq!(
+            pills,
+            vec![
+                WorkspacePillState {
+                    id: 1,
+                    active: false,
+                    occupied: true,
+                },
+                WorkspacePillState {
+                    id: 10,
+                    active: true,
+                    occupied: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn opening_window_on_active_workspace_does_not_change_pill_state() {
+        let before = compute_workspace_pills(&[ws(1, 2), ws(3, 0)], Some(3), Some(1));
+        let after = compute_workspace_pills(&[ws(1, 2), ws(3, 1)], Some(3), Some(3));
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn falls_back_to_workspace_one_when_empty() {
+        let pills = compute_workspace_pills(&[], None, None);
+        assert_eq!(
+            pills,
+            vec![WorkspacePillState {
+                id: 1,
+                active: true,
+                occupied: false,
+            }]
+        );
     }
 }

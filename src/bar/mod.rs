@@ -1,7 +1,7 @@
 pub mod widgets;
 
 use crate::bar::widgets::{build_widget_by_name, BarAction, BarWidgetContext, BuiltBarWidgets};
-use crate::config::{BarLayer, BarPosition, Config};
+use crate::config::{BarLayer, BarPosition, Config, RuntimeState};
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -68,6 +68,8 @@ impl BarManager {
         config: &Config,
         action_tx: &async_channel::Sender<BarAction>,
     ) {
+        // Layout changes made in the overlay (`o`) win over config.yaml.
+        let config = &config.with_effective_bar(&RuntimeState::load());
         self.clear();
         if !config.bar.enabled {
             return;
@@ -91,6 +93,7 @@ impl BarManager {
         config: &Config,
         action_tx: &async_channel::Sender<BarAction>,
     ) {
+        let config = &config.with_effective_bar(&RuntimeState::load());
         let wanted: Vec<String> = if config.bar.enabled {
             Self::target_monitors(config)
                 .into_iter()

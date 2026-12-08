@@ -34,6 +34,8 @@ pub enum OverlaySignal {
     DisplayChanged,
     /// Lock / idle settings changed in the overlay.
     LockSettingsChanged,
+    /// Layout settings changed (`o`): rebuild the bars.
+    LayoutChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +135,7 @@ impl CommandOverlay {
         backdrop.set_hexpand(true);
         backdrop.set_vexpand(true);
 
-        let content_w = compute_content_width(&config);
+        let content_w = compute_content_width(config.effective_vim(&state).overlay_width);
         let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         panel.add_css_class("overlay-panel");
         panel.set_hexpand(true);
@@ -350,16 +352,21 @@ impl CommandOverlay {
         crate::vim::set_wallpaper_names(names);
     }
 
+    /// Overlay settings from config.yaml with the layout page's changes applied.
+    fn vim_config(&self) -> crate::config::VimConfig {
+        self.config.effective_vim(&self.state)
+    }
+
     /// Configured launcher columns, or as many as fit the current content width.
     fn app_grid_columns(&self) -> usize {
-        match self.config.vim.app_grid_columns {
+        match self.vim_config().app_grid_columns {
             0 => auto_app_columns(self.content_width.get()),
             n => n as usize,
         }
     }
 
     fn apply_content_width(&mut self) {
-        let w = compute_content_width(&self.config);
+        let w = compute_content_width(self.vim_config().overlay_width);
         self.content_width.set(w);
         // The monitor may have changed since the items were loaded: refit the launcher grid.
         let refit = self
@@ -370,7 +377,7 @@ impl CommandOverlay {
             .is_some_and(|m| {
                 m.view_mode() == ModuleViewMode::IconGrid
                     && m.grid_columns().is_none()
-                    && !(m.id() == "apps" && !self.config.vim.apps_grid)
+                    && !(m.id() == "apps" && !self.vim_config().apps_grid)
             });
         if refit {
             self.vim.grid_columns = self.app_grid_columns();
@@ -545,7 +552,7 @@ impl CommandOverlay {
             return;
         };
         let mut view_mode = module.view_mode();
-        if mod_id == "apps" && !self.config.vim.apps_grid {
+        if mod_id == "apps" && !self.vim_config().apps_grid {
             view_mode = ModuleViewMode::List;
         }
         self.vim.grid_columns = match view_mode {
@@ -835,7 +842,18 @@ impl CommandOverlay {
                 self.render(self_rc);
             }
             ModuleOutcome::LockSettingsChanged(msg) => {
-                let _ = self.signal_tx.send_blocking(OverlaySignal::LockSettingsChanged);
+                let _ = self
+                    .signal_tx
+                    .send_blocking(OverlaySignal::LockSettingsChanged);
+                self.reload_active_module_items();
+                if let Some(m) = msg {
+                    self.vim.set_status(m, false);
+                }
+                self.render(self_rc);
+            }
+            ModuleOutcome::LayoutChanged(msg) => {
+                let _ = self.signal_tx.send_blocking(OverlaySignal::LayoutChanged);
+                self.apply_content_width();
                 self.reload_active_module_items();
                 if let Some(m) = msg {
                     self.vim.set_status(m, false);
@@ -1832,7 +1850,7 @@ impl CommandOverlay {
         grid.set_margin_start(6);
         grid.set_margin_end(6);
 
-        let cols = self.config.vim.leader_columns.max(1) as i32;
+        let cols = self.vim_config().leader_columns.max(1) as i32;
 
         for (idx, module) in self.registry.all().iter().enumerate() {
             let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
@@ -2388,8 +2406,7 @@ const AUTO_CONTENT_FRACTION: f64 = 0.62;
 /// Target width of one launcher tile including its gap (1120px → 8 columns).
 const APP_TILE_SLOT: i32 = 140;
 
-fn compute_content_width(config: &Config) -> i32 {
-    let configured = config.vim.overlay_width;
+fn compute_content_width(configured: i32) -> i32 {
     let Some(mon_w) = overlay_monitor_width() else {
         return if configured > 0 {
             configured.max(480)

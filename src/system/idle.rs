@@ -91,6 +91,7 @@ fn run(
 
     let mut state = State { events };
     let mut active: Vec<ExtIdleNotificationV1> = Vec::new();
+    let mut current: Option<IdleTimeouts> = None;
 
     loop {
         // Apply the newest settings, if any arrived.
@@ -103,20 +104,23 @@ fn run(
             }
         }
         if let Some(timeouts) = latest {
-            for n in active.drain(..) {
-                n.destroy();
-            }
-            for (stage, secs) in timeouts.stages {
-                if secs == 0 {
-                    continue;
+            if current.as_ref() != Some(&timeouts) {
+                for n in active.drain(..) {
+                    n.destroy();
                 }
-                let ms = secs.saturating_mul(1000);
-                let n = if !timeouts.respect_inhibitors && notifier.version() >= 2 {
-                    notifier.get_input_idle_notification(ms, &seat, &qh, stage)
-                } else {
-                    notifier.get_idle_notification(ms, &seat, &qh, stage)
-                };
-                active.push(n);
+                for &(stage, secs) in &timeouts.stages {
+                    if secs == 0 {
+                        continue;
+                    }
+                    let ms = secs.saturating_mul(1000);
+                    let n = if !timeouts.respect_inhibitors && notifier.version() >= 2 {
+                        notifier.get_input_idle_notification(ms, &seat, &qh, stage)
+                    } else {
+                        notifier.get_idle_notification(ms, &seat, &qh, stage)
+                    };
+                    active.push(n);
+                }
+                current = Some(timeouts);
             }
         }
 

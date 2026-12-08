@@ -75,7 +75,11 @@ fn step<T: PartialOrd + Copy>(list: &[T], current: T, forward: bool, wrap: bool)
 fn cycle<T: PartialEq + Copy>(list: &[T], current: T, forward: bool) -> T {
     let i = list.iter().position(|v| *v == current).unwrap_or(0);
     let n = list.len();
-    list[if forward { (i + 1) % n } else { (i + n - 1) % n }]
+    list[if forward {
+        (i + 1) % n
+    } else {
+        (i + n - 1) % n
+    }]
 }
 
 fn value_item(
@@ -276,6 +280,14 @@ impl CommandModule for LockModule {
             )
             .with_progress(lock.dim),
         );
+        items.push(toggle_item(
+            "fingerprint",
+            "Fingerprint unlock",
+            "Scan a finger instead of typing the password — either one unlocks",
+            "󰈷",
+            lock.fingerprint.enabled,
+            look,
+        ));
         items.push(value_item(
             "grace",
             "Grace period",
@@ -397,6 +409,11 @@ impl CommandModule for LockModule {
                 let v = step(DIMS, pct, forward, wrap);
                 s.dim = Some(f64::from(v) / 100.0);
                 format!("Dim → {v}%")
+            }
+            "fingerprint" => {
+                let v = !lock.fingerprint.enabled;
+                s.fingerprint = Some(v);
+                format!("Fingerprint unlock {}", if v { "on" } else { "off" })
             }
             "grace" => {
                 let v = step(GRACES, lock.grace, forward, wrap);

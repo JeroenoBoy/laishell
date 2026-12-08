@@ -1,10 +1,11 @@
 use crate::system::run_cmd;
 use serde::Deserialize;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::time::Duration;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HyprWorkspace {
     // Special (scratchpad) workspaces have no `id` in newer Hyprland JSON; default to 0.
     #[serde(default)]
@@ -14,6 +15,13 @@ pub struct HyprWorkspace {
     pub windows: u32,
     #[serde(default)]
     pub monitor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSnapshot {
+    pub workspaces: Vec<HyprWorkspace>,
+    /// Active normal workspace id (`> 0`), or `None` if unavailable or a special workspace.
+    pub active_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,8 +76,49 @@ pub enum HyprEvent {
     ConfigReloaded,
 }
 
+fn hypr_socket_path(filename: &str) -> Option<PathBuf> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    if sig.is_empty() {
+        return None;
+    }
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let primary = PathBuf::from(&runtime)
+        .join("hypr")
+        .join(&sig)
+        .join(filename);
+    if primary.exists() {
+        return Some(primary);
+    }
+    let fallback = PathBuf::from("/tmp/hypr").join(&sig).join(filename);
+    if fallback.exists() {
+        return Some(fallback);
+    }
+    None
+}
+
+/// Sends a read-only query directly to Hyprland's `.socket.sock`, avoiding `hyprctl` forks.
+fn query_socket(cmd: &str) -> Option<String> {
+    let sock_path = hypr_socket_path(".socket.sock")?;
+    let mut stream = UnixStream::connect(&sock_path).ok()?;
+    let timeout = Some(Duration::from_millis(200));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    stream.write_all(cmd.as_bytes()).ok()?;
+    let mut out = String::new();
+    stream.read_to_string(&mut out).ok()?;
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn query_json(socket_cmd: &str, hyprctl_args: &[&str]) -> Option<String> {
+    query_socket(socket_cmd).or_else(|| run_cmd("hyprctl", hyprctl_args).ok())
+}
+
 pub fn list_workspaces() -> Vec<HyprWorkspace> {
-    let Ok(out) = run_cmd("hyprctl", &["workspaces", "-j"]) else {
+    let Some(out) = query_json("j/workspaces", &["workspaces", "-j"]) else {
         return Vec::new();
     };
     let mut list: Vec<HyprWorkspace> = serde_json::from_str(&out).unwrap_or_default();
@@ -79,16 +128,37 @@ pub fn list_workspaces() -> Vec<HyprWorkspace> {
 }
 
 pub fn active_workspace_id() -> i32 {
-    let Ok(out) = run_cmd("hyprctl", &["activeworkspace", "-j"]) else {
+    let Some(out) = query_json("j/activeworkspace", &["activeworkspace", "-j"]) else {
         return 1;
     };
     serde_json::from_str::<HyprWorkspace>(&out)
+        .ok()
         .map(|w| w.id)
+        .filter(|&id| id > 0)
         .unwrap_or(1)
 }
 
+/// Queries the current workspaces and active workspace directly over Hyprland's IPC socket.
+/// Returns `None` if Hyprland cannot be queried (e.g. outside Hyprland or transient IPC error).
+pub fn workspace_snapshot() -> Option<WorkspaceSnapshot> {
+    let ws_out = query_json("j/workspaces", &["workspaces", "-j"])?;
+    let mut workspaces: Vec<HyprWorkspace> = serde_json::from_str(&ws_out).ok()?;
+    workspaces.retain(|w| w.id > 0);
+    workspaces.sort_by_key(|w| w.id);
+
+    let active_id = query_json("j/activeworkspace", &["activeworkspace", "-j"])
+        .and_then(|out| serde_json::from_str::<HyprWorkspace>(&out).ok())
+        .map(|w| w.id)
+        .filter(|&id| id > 0);
+
+    Some(WorkspaceSnapshot {
+        workspaces,
+        active_id,
+    })
+}
+
 pub fn active_window_title() -> String {
-    let Ok(out) = run_cmd("hyprctl", &["activewindow", "-j"]) else {
+    let Some(out) = query_json("j/activewindow", &["activewindow", "-j"]) else {
         return String::new();
     };
     let Ok(win) = serde_json::from_str::<HyprActiveWindow>(&out) else {
@@ -327,23 +397,7 @@ pub fn set_dpms(state: &str, monitor: Option<&str>) -> Result<(), String> {
 }
 
 fn event_socket_path() -> Option<PathBuf> {
-    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
-    if sig.is_empty() {
-        return None;
-    }
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    let primary = PathBuf::from(&runtime)
-        .join("hypr")
-        .join(&sig)
-        .join(".socket2.sock");
-    if primary.exists() {
-        return Some(primary);
-    }
-    let fallback = PathBuf::from("/tmp/hypr").join(&sig).join(".socket2.sock");
-    if fallback.exists() {
-        return Some(fallback);
-    }
-    None
+    hypr_socket_path(".socket2.sock")
 }
 
 /// Spawns a background listener for Hyprland's `.socket2.sock` event stream.
@@ -366,7 +420,8 @@ pub fn spawn_event_listener(tx: async_channel::Sender<HyprEvent>) {
                 let msg = match event {
                     "workspace" | "workspacev2" | "createworkspace" | "createworkspacev2"
                     | "destroyworkspace" | "destroyworkspacev2" | "moveworkspace"
-                    | "focusedmon" | "openwindow" | "closewindow" | "movewindow" => {
+                    | "moveworkspacev2" | "focusedmon" | "focusedmonv2" | "openwindow"
+                    | "closewindow" | "movewindow" | "movewindowv2" => {
                         Some(HyprEvent::WorkspacesChanged)
                     }
                     "activewindow" => {

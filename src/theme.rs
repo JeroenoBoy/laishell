@@ -1,7 +1,7 @@
 use crate::config::{config_dir, Config, ThemePalette};
+use crate::system::spawn_shell_detached;
 use std::collections::BTreeMap;
 use std::fs;
-use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct NamedTheme {
@@ -511,7 +511,10 @@ window, .laishell-root {{
 
 .bar-workspaces .ws-btn {{
     background-color: {fg_muted};
+    background-image: none;
     border: none;
+    box-shadow: none;
+    outline: none;
     border-radius: 999px;
     color: {fg};
     padding: 1px 4px 0 4px;
@@ -520,7 +523,15 @@ window, .laishell-root {{
     min-width: 20px;
     font-size: 8px;
     font-weight: 700;
-    transition: all 220ms ease;
+    transition: min-width 180ms ease, background-color 180ms ease, color 180ms ease;
+}}
+
+.bar-workspaces .ws-btn:focus,
+.bar-workspaces .ws-btn:focus-visible,
+.bar-workspaces .ws-btn:active {{
+    background-image: none;
+    box-shadow: none;
+    outline: none;
 }}
 
 .bar-workspaces .ws-btn:hover {{
@@ -539,7 +550,7 @@ window, .laishell-root {{
     min-width: 40px;
     min-height: 11px;
     margin: 0 2px;
-    font-weight: 800;
+    font-weight: 700;
 }}
 
 .bar-active-window {{
@@ -1217,28 +1228,37 @@ fn font_css(description: &str) -> String {
         gtk4::pango::Style::Oblique => "oblique",
         _ => "normal",
     };
-    format!("font-family: {}; font-weight: {weight}; font-style: {style};", font_stack(&family))
+    format!(
+        "font-family: {}; font-weight: {weight}; font-style: {style};",
+        font_stack(&family)
+    )
 }
 
 /// Lockscreen rules the overlay can change at runtime (blur, dim). Also loaded on its own
 /// at every lock, on top of the theme CSS, with the overlay's settings applied.
 pub fn lock_override_css(lock: &crate::config::LockConfig, theme: &NamedTheme) -> String {
-    // Blurring samples past the edges and darkens them; zoom slightly to hide that.
-    let scale = if lock.blur > 0 {
-        1.0 + f64::from(lock.blur.min(64)) * 0.008
-    } else {
-        1.0
-    };
-    let filter = if lock.blur > 0 {
-        format!("blur({}px)", lock.blur)
-    } else {
-        "none".to_string()
-    };
+    // Blur and colour grading are rendered into the background texture (see `lock::`).
     format!(
-        ".lock-bg-image {{ filter: {filter}; transform: scale({scale}); }}\n\
-         .lock-dim {{ background: {}; }}\n",
+        ".lock-dim {{ background: {}; }}\n",
         hex_to_rgba(&theme.palette.bg, lock.dim.clamp(0.0, 1.0))
     )
+}
+
+/// `background` for the password ring: one colour, or a gradient of several
+/// (space-separated theme colour names or hex) at `angle` degrees.
+fn ring_background(colors: &str, angle: f64, theme: &NamedTheme) -> String {
+    let list: Vec<String> = colors
+        .split_whitespace()
+        .map(|c| crate::lock::resolve_color(c, theme))
+        .collect();
+    match list.as_slice() {
+        [] => format!("background-color: {};", theme.palette.accent),
+        [one] => format!("background-color: {one};"),
+        many => format!(
+            "background-image: linear-gradient({angle}deg, {});",
+            many.join(", ")
+        ),
+    }
 }
 
 /// Styles for the lockscreen (`lock-*`) and the polkit pop-up (`polkit-*`).
@@ -1281,33 +1301,72 @@ window.lock-window {{
 {lock_override}
 .lock-label {{
     color: {fg};
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
 }}
 
 {fade}
-.lock-input {{
-    {input_font_css}
-    font-size: {input_font_size}px;
-    color: {fg};
-    background: {bg_alt};
-    border: {border_width}px solid {border};
+.lock-input-ring {{
+    {ring_bg}
     border-radius: {rounding};
-    padding: 0 16px;
+    padding: {border_width}px;
+    box-shadow: 0 6px 26px rgba(0, 0, 0, 0.4);
+}}
+
+.lock-input-ring.lock-ring-check {{ background-image: none; background-color: {check}; }}
+.lock-input-ring.lock-ring-fail {{ background-image: none; background-color: {fail}; }}
+.lock-input-ring.lock-ring-caps {{ background-image: none; background-color: {caps}; }}
+
+.lock-input-shake {{
+    animation: lock-shake 400ms ease-in-out;
+}}
+
+.lock-input-field {{
+    background: {inner};
+    border-radius: {rounding};
+}}
+
+/* The real entry only takes the keyboard input; dots are drawn on top of it. */
+.lock-input-entry,
+.lock-input-entry:focus,
+.lock-input-entry:focus-within {{
+    background: none;
+    border: none;
     box-shadow: none;
     outline: none;
-    transition: border-color 150ms ease;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+    color: transparent;
+    caret-color: transparent;
 }}
 
-.lock-input text {{
-    color: {fg};
+.lock-input-entry text {{
+    color: transparent;
+    caret-color: transparent;
 }}
 
-.lock-input text placeholder {{
-    color: {fg_muted};
+.lock-input-entry text selection {{
+    background: transparent;
+    color: transparent;
 }}
 
-.lock-input-fail {{
-    border-color: {danger};
-    animation: lock-shake 400ms ease-in-out;
+.lock-input-entry image {{
+    opacity: 0;
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    -gtk-icon-size: 0;
+}}
+
+.lock-placeholder {{
+    {input_font_css}
+    font-size: {input_font_size}px;
+    color: {placeholder};
+}}
+
+.lock-placeholder-fail {{
+    color: {font_color};
+    font-style: italic;
 }}
 
 @keyframes lock-shake {{
@@ -1317,8 +1376,8 @@ window.lock-window {{
 }}
 
 .lock-status {{
+    {input_font_css}
     font-size: 13px;
-    font-weight: 600;
 }}
 
 .lock-status-info {{ color: {fg_muted}; }}
@@ -1450,7 +1509,13 @@ window.polkit-fail .polkit-card {{
         input_font_css = font_css(&input_font),
         input_font_size = input.font_size.max(6),
         border_width = input.border_width,
-        border = color(&input.border_color),
+        ring_bg = ring_background(&input.border_color, input.border_angle, theme),
+        inner = color(&input.inner_color),
+        font_color = color(&input.font_color),
+        placeholder = color(&input.placeholder_color),
+        check = color(&input.check_color),
+        fail = color(&input.fail_color),
+        caps = color(&input.capslock_color),
         rounding = rounding,
         backdrop = hex_to_rgba(&p.bg, 0.55),
         radius = p.radius,
@@ -1472,7 +1537,7 @@ pub fn run_theme_hook(config: &Config, theme: &NamedTheme) {
         .replace("{accent}", &p.accent)
         .replace("{accent2}", &p.accent2);
 
-    let _ = Command::new("sh").arg("-c").arg(cmd).spawn();
+    let _ = spawn_shell_detached(&cmd);
 }
 
 /// CSS `font-family` list for the configured font.

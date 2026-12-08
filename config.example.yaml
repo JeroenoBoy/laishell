@@ -82,16 +82,28 @@ power:
 
 # Built-in lockscreen: `laishell lock` (bind it in Hyprland / use as hypridle's lock_cmd).
 lock:
-  pam_service: login        # file in /etc/pam.d used to check the password
+  # `laishell lock` locks; `laishell lock --preview` shows the same screen without locking,
+  # so you can try everything below without logging out.
+  pam_service: login        # a file in /etc/pam.d; a missing one is reported on the lockscreen
   background: screenshot    # screenshot (needs grim) | wallpaper | color | image
   background_image: ""      # used with `background: image`
-  blur: 8                   # px, 0 = sharp
-  dim: 0.2                  # darken with the theme background, 0.0 – 1.0
+  blur: 20                  # px, 0 = sharp (applied on the GPU, like hyprlock's blur_size)
+  brightness: 0.82          # multiplier, 1.0 = unchanged
+  contrast: 0.9             # 1.0 = unchanged
+  vibrancy: 1.17            # saturation, 1.0 = unchanged
+  dim: 0.0                  # extra darkening with the theme background, 0.0 – 1.0
   time_format: "%H:%M"      # {time}
   date_format: "%A %d %B"   # {date}
   grace: 0                  # seconds after locking where any key/click unlocks
   primary_monitor: ""       # e.g. "eDP-1": password field only there (empty = every monitor)
   fade_in_ms: 200
+  # Fingerprint through fprintd, next to the password. Either one unlocks on its own — you
+  # never type the password and scan as well. Keep `pam_fprintd` out of pam_service, or the
+  # password check starts waiting for a finger too.
+  fingerprint:
+    enabled: true
+    ready_text: "or touch the fingerprint reader"   # under the field while waiting; "" = nothing
+    fail_text: "Fingerprint not recognised"
   input:
     width: 200
     height: 50
@@ -100,11 +112,21 @@ lock:
     x: 0
     y: -200                 # positive y moves up, like hyprlock's `position`
     placeholder: "Papers Please!"
-    fail_text: "Wrong password"
+    fail_text: "Wrong password"      # shown in the field after a wrong password
     font_family: ""         # empty = font_family above
-    font_size: 14
-    border_color: accent    # theme colour name or hex
-    border_width: 2
+    font_size: 16
+    # Outline colour: one theme colour/hex, or several separated by spaces for a gradient.
+    border_color: "accent accent2"   # hyprlock's `outer_color`
+    border_angle: 45        # gradient direction in degrees
+    border_width: 2         # `outline_thickness`
+    inner_color: bg_alt     # fill of the field           (`inner_color`)
+    font_color: fg          # the dots                     (`font_color`)
+    placeholder_color: fg_muted
+    check_color: warning    # outline while the password is checked
+    fail_color: danger      # outline after a wrong password
+    capslock_color: warning
+    dots_size: 0.22         # dot diameter as a fraction of the field height
+    dots_spacing: 0.28      # gap between dots, as a fraction of the dot size
     rounding: -1            # -1 = pill
     show_caps_lock: true
   # Each label has its own font. font_family is read by Pango, so weight and style can

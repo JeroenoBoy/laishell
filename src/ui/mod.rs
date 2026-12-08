@@ -30,8 +30,12 @@ pub fn run_daemon(
         .build();
 
     let custom_register = Rc::new(custom_register);
+    let activated = std::cell::Cell::new(false);
 
     app.connect_activate(move |app| {
+        if activated.replace(true) {
+            return;
+        }
         if !gtk4_layer_shell::is_supported() {
             eprintln!(
                 "laishell: gtk4-layer-shell is not supported on this Wayland compositor (or display is not Wayland)."
@@ -172,16 +176,33 @@ pub fn run_daemon(
             })
         };
 
+        // Coalesce Hyprland's multi-event workspace bursts (createworkspace + createworkspacev2 +
+        // workspace + workspacev2 + destroyworkspace) into a single refresh once settled.
+        let schedule_workspaces_refresh: Rc<dyn Fn()> = {
+            let bar_mgr = Rc::clone(&bar_manager);
+            let pending = Rc::new(std::cell::Cell::new(false));
+            Rc::new(move || {
+                if pending.replace(true) {
+                    return;
+                }
+                let bar_mgr = Rc::clone(&bar_mgr);
+                let pending = Rc::clone(&pending);
+                glib::timeout_add_local_once(Duration::from_millis(16), move || {
+                    pending.set(false);
+                    bar_mgr.borrow().refresh_workspaces();
+                });
+            })
+        };
+
         // Handle Hyprland live events (workspaces, active window, monitor hotplug)
         {
             let bar_mgr = Rc::clone(&bar_manager);
             let schedule_bar_rebuild = Rc::clone(&schedule_bar_rebuild);
+            let schedule_workspaces_refresh = Rc::clone(&schedule_workspaces_refresh);
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(ev) = hypr_rx.recv().await {
                     match ev {
-                        hyprland::HyprEvent::WorkspacesChanged => {
-                            bar_mgr.borrow().refresh_workspaces();
-                        }
+                        hyprland::HyprEvent::WorkspacesChanged => schedule_workspaces_refresh(),
                         hyprland::HyprEvent::ActiveWindowChanged(title) => {
                             bar_mgr.borrow().set_active_window(&title);
                         }
@@ -242,6 +263,10 @@ pub fn run_daemon(
                         OverlaySignal::DisplayChanged => schedule_bar_rebuild(false),
                         OverlaySignal::LockSettingsChanged => {
                             idle_ctl.reload(&cfg_ref.borrow());
+                        }
+                        OverlaySignal::LayoutChanged => {
+                            let cfg = cfg_ref.borrow().clone();
+                            bar_mgr.borrow_mut().rebuild(&app_ref, &cfg, &bar_tx);
                         }
                         OverlaySignal::VisibilityChanged(open) => {
                             bar_mgr
@@ -334,6 +359,10 @@ pub fn run_daemon(
                         IpcRequest::Lock => {
                             ov_ref.borrow_mut().close();
                             lock_screen.lock(&cfg_ref.borrow());
+                        }
+                        IpcRequest::LockPreview { monitor } => {
+                            ov_ref.borrow_mut().close();
+                            lock_screen.preview(&cfg_ref.borrow(), monitor.as_deref());
                         }
                         IpcRequest::Ping => {}
                     }

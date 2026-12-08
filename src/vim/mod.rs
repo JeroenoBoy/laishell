@@ -671,6 +671,8 @@ impl VimState {
             }
             KeyInput::Char('d') => VimEffect::TriggerAction(ItemAction::Delete),
             KeyInput::Char('r') => VimEffect::TriggerAction(ItemAction::Refresh),
+            KeyInput::Char('K') => VimEffect::TriggerAction(ItemAction::MoveUp),
+            KeyInput::Char('J') => VimEffect::TriggerAction(ItemAction::MoveDown),
             KeyInput::Char('/') => {
                 self.mode = VimMode::Filter;
                 VimEffect::Redraw
