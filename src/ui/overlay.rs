@@ -67,6 +67,9 @@ pub struct CommandOverlay {
     nav_stack: RefCell<Vec<String>>,
     /// Module last opened from the leader menu (highlighted when you come back).
     last_module: RefCell<Option<String>>,
+    /// True when the active module was opened directly (keybind / `laishell open`), so `Esc`
+    /// closes the overlay instead of falling back to the leader menu.
+    opened_directly: bool,
     calc_slot: gtk4::Box,
     tab_slot: gtk4::Box,
     search_pill: gtk4::Box,
@@ -82,6 +85,12 @@ pub struct CommandOverlay {
     /// Player ids in the order the cards were first shown; kept until the overlay closes.
     media_order: RefCell<Vec<String>>,
     media_polling: Cell<bool>,
+    /// A poll for modules with live content (Containers) is running.
+    live_polling: Cell<bool>,
+    /// Dimmed layer with the y/N confirmation card, shown in CONFIRM mode.
+    confirm_layer: gtk4::Box,
+    confirm_title: gtk4::Label,
+    confirm_detail: gtk4::Label,
     hints_box: gtk4::Box,
     last_hints: RefCell<Vec<(String, String)>>,
     status_label: gtk4::Label,
@@ -248,7 +257,71 @@ impl CommandOverlay {
         panel.append(&footer);
         backdrop.append(&panel);
 
-        window.set_child(Some(&backdrop));
+        // Confirmation modal: a dimmed layer over the whole panel with a centred y/N card
+        let confirm_layer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        confirm_layer.add_css_class("confirm-scrim");
+        confirm_layer.set_hexpand(true);
+        confirm_layer.set_vexpand(true);
+        confirm_layer.set_visible(false);
+
+        let confirm_card = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
+        confirm_card.add_css_class("confirm-card");
+        confirm_card.set_halign(gtk4::Align::Center);
+        confirm_card.set_valign(gtk4::Align::Center);
+        confirm_card.set_vexpand(true);
+        confirm_card.set_size_request(460, -1);
+
+        let confirm_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+        let confirm_icon = gtk4::Label::new(Some("󰀦"));
+        confirm_icon.add_css_class("confirm-icon");
+        confirm_icon.set_valign(gtk4::Align::Start);
+        let confirm_text = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        confirm_text.set_valign(gtk4::Align::Center);
+        confirm_text.set_hexpand(true);
+        let confirm_title = gtk4::Label::new(None);
+        confirm_title.add_css_class("confirm-title");
+        confirm_title.set_xalign(0.0);
+        confirm_title.set_wrap(true);
+        confirm_title.set_max_width_chars(44);
+        let confirm_detail = gtk4::Label::new(None);
+        confirm_detail.add_css_class("confirm-detail");
+        confirm_detail.set_xalign(0.0);
+        confirm_detail.set_wrap(true);
+        confirm_detail.set_max_width_chars(52);
+        confirm_text.append(&confirm_title);
+        confirm_text.append(&confirm_detail);
+        confirm_head.append(&confirm_icon);
+        confirm_head.append(&confirm_text);
+
+        let confirm_choices = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        confirm_choices.set_halign(gtk4::Align::End);
+        let choice = |key: &str, label: &str, classes: &[&str]| {
+            let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            b.add_css_class("confirm-choice");
+            for c in classes {
+                b.add_css_class(c);
+            }
+            let cap = gtk4::Label::new(Some(key));
+            cap.add_css_class("keycap");
+            cap.set_valign(gtk4::Align::Center);
+            let text = gtk4::Label::new(Some(label));
+            b.append(&cap);
+            b.append(&text);
+            b
+        };
+        let confirm_no = choice("N", "No", &["default"]);
+        let confirm_yes = choice("y", "Yes", &["yes"]);
+        confirm_choices.append(&confirm_no);
+        confirm_choices.append(&confirm_yes);
+
+        confirm_card.append(&confirm_head);
+        confirm_card.append(&confirm_choices);
+        confirm_layer.append(&confirm_card);
+
+        let root = gtk4::Overlay::new();
+        root.set_child(Some(&backdrop));
+        root.add_overlay(&confirm_layer);
+        window.set_child(Some(&root));
 
         let overlay = Rc::new(RefCell::new(Self {
             window: window.clone(),
@@ -257,6 +330,7 @@ impl CommandOverlay {
             breadcrumb,
             nav_stack: RefCell::new(Vec::new()),
             last_module: RefCell::new(None),
+            opened_directly: false,
             calc_slot,
             tab_slot,
             search_pill: search_pill.clone(),
@@ -271,6 +345,10 @@ impl CommandOverlay {
             media_focus: Cell::new(None),
             media_order: RefCell::new(Vec::new()),
             media_polling: Cell::new(false),
+            live_polling: Cell::new(false),
+            confirm_layer,
+            confirm_title,
+            confirm_detail,
             hints_box,
             last_hints: RefCell::new(Vec::new()),
             status_label,
@@ -290,6 +368,21 @@ impl CommandOverlay {
             registry,
             signal_tx,
         }));
+
+        // Clicking Yes / No in the confirmation modal answers like the y / n keys
+        for (widget, key) in [(&confirm_yes, 'y'), (&confirm_no, 'n')] {
+            let click = gtk4::GestureClick::new();
+            let ov = Rc::clone(&overlay);
+            click.connect_released(move |_, _, _, _| {
+                let Ok(mut this) = ov.try_borrow_mut() else {
+                    return;
+                };
+                if matches!(this.vim.mode, VimMode::Confirm { .. }) {
+                    this.on_key(KeyInput::Char(key), &ov);
+                }
+            });
+            widget.add_controller(click);
+        }
 
         // Clicking the GNOME search pill focuses filter mode (or opens apps from leader)
         let pill_click = gtk4::GestureClick::new();
@@ -438,6 +531,7 @@ impl CommandOverlay {
     }
 
     pub fn open_leader(&mut self, self_rc: &Rc<RefCell<Self>>) {
+        self.opened_directly = false;
         self.nav_stack.borrow_mut().clear();
         self.state = RuntimeState::load();
         self.vim.reset_to_leader();
@@ -450,6 +544,7 @@ impl CommandOverlay {
             self.open_leader(self_rc);
             return;
         }
+        self.opened_directly = false;
         self.state = RuntimeState::load();
         let Some(module_id) = self.registry.by_id(id).map(|m| {
             m.on_open();
@@ -488,6 +583,13 @@ impl CommandOverlay {
         self.reload_active_module_items();
         self.show();
         self.render(self_rc);
+    }
+
+    /// Opens a module from outside the overlay (keybind, bar click, `laishell open`).
+    /// `Esc` from such a module closes the overlay rather than showing the leader menu.
+    pub fn open_module_direct(&mut self, id: &str, self_rc: &Rc<RefCell<Self>>) {
+        self.open_module(id, false, self_rc);
+        self.opened_directly = self.vim.active_module_id.is_some();
     }
 
     /// Opens a module with its search bar prefilled (used by `:find <query>`).
@@ -619,6 +721,7 @@ impl CommandOverlay {
             return;
         }
         let theme_names = self.theme_names();
+        let is_escape = matches!(key, KeyInput::Escape | KeyInput::Ctrl('['));
 
         let effect = self.vim.handle_key(key, &self.registry, &theme_names);
         match effect {
@@ -642,8 +745,12 @@ impl CommandOverlay {
                         self.vim.select_by_id(&id);
                     }
                     self.render(self_rc);
+                } else if is_escape && self.opened_directly {
+                    // Opened via keybind: `Esc` dismisses instead of revealing the leader menu
+                    self.close();
                 } else {
                     // `Esc` goes to the leader menu (Esc there closes the overlay)
+                    self.opened_directly = false;
                     self.vim.reset_to_leader();
                     self.render(self_rc);
                 }
@@ -682,6 +789,7 @@ impl CommandOverlay {
             }
             VimEffect::ConfirmAction { action_id } => {
                 if let Some(mod_id) = self.vim.active_module_id.clone() {
+                    let depth_before = self.view_depth(&mod_id);
                     if let Some(module) = self.registry.by_id(&mod_id) {
                         let mut ctx = ModuleContext {
                             config: &self.config,
@@ -689,6 +797,14 @@ impl CommandOverlay {
                         };
                         let outcome = module.confirm(&action_id, &mut ctx);
                         self.handle_outcome(outcome, self_rc);
+                        // A confirmed action may leave a menu whose subject is gone
+                        if self.view_depth(&mod_id) < depth_before {
+                            let back_to = self.nav_stack.borrow_mut().pop();
+                            if let Some(id) = back_to {
+                                self.vim.select_by_id(&id);
+                                self.render(self_rc);
+                            }
+                        }
                         if mod_id == "display" {
                             self.notify_display_changed();
                         }
@@ -774,8 +890,65 @@ impl CommandOverlay {
             if let Some(item) = selected_item {
                 self.nav_stack.borrow_mut().push(item.id);
             }
+            // A new menu starts at its top (or at the newest line for a followed log), unfiltered.
+            if !self.vim.filter_query.is_empty() {
+                self.vim.filter_query.clear();
+                self.vim.recompute_filter();
+            }
+            if self.vim.mode == VimMode::Filter {
+                self.vim.mode = VimMode::ModuleNormal;
+            }
+            let follows = self
+                .registry
+                .by_id(mod_id)
+                .is_some_and(|m| m.follows_tail());
+            self.vim.selected = if follows {
+                self.vim.filtered_len().saturating_sub(1)
+            } else {
+                0
+            };
+            self.render(self_rc);
         } else if depth_after < depth_before {
             self.nav_stack.borrow_mut().pop();
+        }
+    }
+
+    /// Runs an Ex command a module handles itself (`:docker stop web`). The module is shown
+    /// (kept as is when already open) so its confirmations, progress and results are visible.
+    fn run_module_command(&mut self, module: &str, args: &str, self_rc: &Rc<RefCell<Self>>) {
+        let Some(mod_id) = self.registry.by_id(module).map(|m| m.id().to_string()) else {
+            self.vim
+                .set_status(format!("Unknown module `{module}`"), true);
+            return;
+        };
+        if !self.visible || self.vim.active_module_id.as_deref() != Some(mod_id.as_str()) {
+            self.open_module(&mod_id, false, self_rc);
+        }
+        if self.vim.mode == VimMode::Filter {
+            self.vim.mode = VimMode::ModuleNormal;
+        }
+        let depth_before = self.view_depth(&mod_id);
+        let Some(module) = self.registry.by_id(&mod_id) else {
+            return;
+        };
+        let mut ctx = ModuleContext {
+            config: &self.config,
+            state: &mut self.state,
+        };
+        let outcome = module.run_command(args, &mut ctx);
+        self.handle_outcome(outcome, self_rc);
+        // A command that opened a nested view (followed logs) starts where that view starts
+        if self.visible && self.view_depth(&mod_id) > depth_before {
+            let follows = self
+                .registry
+                .by_id(&mod_id)
+                .is_some_and(|m| m.follows_tail());
+            self.vim.selected = if follows {
+                self.vim.filtered_len().saturating_sub(1)
+            } else {
+                0
+            };
+            self.render(self_rc);
         }
     }
 
@@ -919,6 +1092,9 @@ impl CommandOverlay {
             ExCommand::RunApp(query) => self.open_module_query("apps", &query, self_rc),
             ExCommand::OpenLeader => self.open_leader(self_rc),
             ExCommand::OpenModule(id) => self.open_module(&id, false, self_rc),
+            ExCommand::ModuleCommand { module, args } => {
+                self.run_module_command(&module, &args, self_rc)
+            }
             ExCommand::SetTheme(name) => {
                 let resolved = theme::resolve_theme(&self.config, &name);
                 self.handle_outcome(ModuleOutcome::ApplyTheme(resolved.name), self_rc);
@@ -1062,6 +1238,18 @@ impl CommandOverlay {
         }
         self.mode_badge.add_css_class(self.vim.mode.css_class());
 
+        // Confirmation modal: the question on top, anything after it as the explanation
+        match &self.vim.mode {
+            VimMode::Confirm { prompt, .. } => {
+                let (title, detail) = split_confirm_prompt(prompt);
+                self.confirm_title.set_text(title);
+                self.confirm_detail.set_text(detail);
+                self.confirm_detail.set_visible(!detail.is_empty());
+                self.confirm_layer.set_visible(true);
+            }
+            _ => self.confirm_layer.set_visible(false),
+        }
+
         // 2. Update breadcrumb + GNOME-style centered search / command pill
         let active_mod = self
             .vim
@@ -1118,10 +1306,11 @@ impl CommandOverlay {
                 };
                 self.search_text.set_text(&format!("{prompt} {shown}▏"));
             }
-            VimMode::Confirm { prompt, .. } => {
-                self.search_pill.add_css_class("focused");
+            VimMode::Confirm { .. } => {
                 self.search_icon.set_text("󰀦");
-                self.search_text.set_text(prompt);
+                self.search_text.add_css_class("placeholder");
+                self.search_text
+                    .set_text("Waiting for your answer · y yes, N no");
             }
             VimMode::Leader => {
                 self.search_icon.set_text("󰍉");
@@ -1301,6 +1490,9 @@ impl CommandOverlay {
         if apps_active {
             self.start_media_polling(self_rc);
         }
+        if active_mod.is_some_and(|m| m.live_generation().is_some()) {
+            self.start_live_polling(self_rc);
+        }
 
         // 5. Statusline hints & transient status/error
         let mut hints: Vec<(&str, &str)> = match &self.vim.mode {
@@ -1333,7 +1525,7 @@ impl CommandOverlay {
             VimMode::PromptInput { .. } => {
                 vec![("Enter", "submit"), ("Ctrl-u", "clear"), ("Esc", "cancel")]
             }
-            VimMode::Confirm { .. } => vec![("y / Enter", "confirm"), ("n / Esc", "cancel")],
+            VimMode::Confirm { .. } => vec![("y", "yes"), ("N / Enter / Esc", "no")],
             VimMode::ModuleNormal => active_mod.map(|m| m.hints()).unwrap_or_default(),
         };
         if self.media_focus.get().is_some() {
@@ -1544,6 +1736,72 @@ impl CommandOverlay {
             self.tab_slot.append(&title);
         }
         self.tab_slot.set_visible(true);
+    }
+
+    /// Polls a module with live content (finished background jobs, followed logs) while it is
+    /// shown: reloads its items when its generation changes and shows job results. Stops — and
+    /// tells the module via `on_hidden` — once the overlay closes or another module opens.
+    fn start_live_polling(&self, self_rc: &Rc<RefCell<Self>>) {
+        let Some(mod_id) = self.vim.active_module_id.clone() else {
+            return;
+        };
+        if self.live_polling.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self_rc);
+        let mut last_gen = self
+            .registry
+            .by_id(&mod_id)
+            .and_then(|m| m.live_generation());
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let Some(rc) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let Ok(mut ov) = rc.try_borrow_mut() else {
+                return glib::ControlFlow::Continue;
+            };
+            let still_shown =
+                ov.visible && ov.vim.active_module_id.as_deref() == Some(mod_id.as_str());
+            if !still_shown {
+                ov.live_polling.set(false);
+                if let Some(m) = ov.registry.by_id(&mod_id) {
+                    m.on_hidden();
+                }
+                return glib::ControlFlow::Break;
+            }
+            // Wait while the user types a prompt or answers a confirmation.
+            if ov.busy.get()
+                || matches!(
+                    ov.vim.mode,
+                    VimMode::PromptInput { .. }
+                        | VimMode::Confirm { .. }
+                        | VimMode::ExCommand { .. }
+                )
+            {
+                return glib::ControlFlow::Continue;
+            }
+            let Some(module) = ov.registry.by_id(&mod_id) else {
+                return glib::ControlFlow::Continue;
+            };
+            let gen = module.live_generation();
+            let notice = module.take_notice();
+            let follows = module.follows_tail();
+            if gen == last_gen && notice.is_none() {
+                return glib::ControlFlow::Continue;
+            }
+            last_gen = gen;
+            let total = ov.vim.filtered_len();
+            let at_end = total == 0 || ov.vim.selected + 1 >= total;
+            ov.reload_active_module_items();
+            if follows && at_end {
+                ov.vim.selected = ov.vim.filtered_len().saturating_sub(1);
+            }
+            if let Some((msg, is_err)) = notice {
+                ov.vim.set_status(msg, is_err);
+            }
+            ov.render(&rc);
+            glib::ControlFlow::Continue
+        });
     }
 
     /// Starts polling MPRIS players while the launcher is visible.
@@ -2136,7 +2394,10 @@ impl CommandOverlay {
         let mut last_section: Option<&str> = None;
         // Finders open in FILTER mode, where digits and j/k go to the query, so counts are unusable.
         let numbered = self.vim_config().relative_numbers && !self.vim.auto_filter;
-        let selected = self.vim.selected.min(self.vim.filtered_len().saturating_sub(1));
+        let selected = self
+            .vim
+            .selected
+            .min(self.vim.filtered_len().saturating_sub(1));
 
         for pos in 0..self.vim.filtered_len() {
             let Some(item) = self.vim.visible_item(pos) else {
@@ -2321,6 +2582,14 @@ impl CommandOverlay {
         }
 
         self.content_box.append(&grid);
+    }
+}
+
+/// `"Remove web? It is running"` → (`"Remove web?"`, `"It is running"`).
+fn split_confirm_prompt(prompt: &str) -> (&str, &str) {
+    match prompt.find("? ") {
+        Some(i) => (prompt[..=i].trim(), prompt[i + 2..].trim()),
+        None => (prompt.trim(), ""),
     }
 }
 
@@ -2650,7 +2919,12 @@ fn build_media_card(
 
 /// Vim `number relativenumber`: the cursor row shows its 1-based position, others their distance.
 fn set_line_number(lbl: &gtk4::Label, pos: usize, sel: usize) {
-    let text = if pos == sel { pos + 1 } else { pos.abs_diff(sel) }.to_string();
+    let text = if pos == sel {
+        pos + 1
+    } else {
+        pos.abs_diff(sel)
+    }
+    .to_string();
     lbl.set_text(&text);
     if pos == sel {
         lbl.add_css_class("current");
@@ -2702,7 +2976,15 @@ fn build_list_row(item: &ModuleItem, selected: bool, tint_icon: bool) -> gtk4::B
     let title_lbl = gtk4::Label::new(Some(&item.title));
     title_lbl.add_css_class("item-title");
     title_lbl.set_xalign(0.0);
-    title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    if item.meta.get("style").is_some_and(|s| s == "log") {
+        // Log lines: compact monospace rows that wrap instead of cutting the message off
+        row.add_css_class("log-row");
+        title_lbl.set_wrap(true);
+        title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        title_lbl.set_selectable(false);
+    } else {
+        title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    }
     center.append(&title_lbl);
 
     if !item.subtitle.is_empty() {

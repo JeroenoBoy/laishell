@@ -2,6 +2,7 @@ pub mod apps;
 pub mod audio;
 pub mod bluetooth;
 pub mod display;
+pub mod docker;
 pub mod hyprland;
 pub mod idle;
 pub mod media;

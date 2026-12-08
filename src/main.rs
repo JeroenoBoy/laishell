@@ -30,7 +30,7 @@ enum Commands {
     Toggle,
     /// Toggle the Leader (which-key) menu directly, instead of the default launcher view.
     Leader,
-    /// Open a specific module directly (apps, wifi, bluetooth, audio, display, wallpaper, theme, power, or custom id).
+    /// Open a specific module directly (apps, wifi, bluetooth, audio, display, wallpaper, theme, power, containers, or custom id).
     Open { module: String },
     /// Open the app launcher with the search bar focused, optionally pre-filled
     /// (e.g. `laishell apps firefox`). Bind it to a key for an instant launcher.

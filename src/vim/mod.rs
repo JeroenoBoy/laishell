@@ -135,6 +135,11 @@ pub enum ExCommand {
     /// `:fw <query>` opens the window finder with the query prefilled.
     FindWindow(String),
     Power(String),
+    /// A command a module handles itself (`:docker stop web` → `containers`, `"docker stop web"`).
+    ModuleCommand {
+        module: String,
+        args: String,
+    },
     Unknown(String),
 }
 
@@ -538,12 +543,14 @@ impl VimState {
                 }
                 _ => VimEffect::None,
             },
+            // y/N: only an explicit `y` confirms; Enter takes the default answer, No.
             VimMode::Confirm { action_id, .. } => match key {
-                KeyInput::Enter | KeyInput::Char('y') | KeyInput::Char('Y') => {
+                KeyInput::Char('y') | KeyInput::Char('Y') => {
                     self.mode = VimMode::ModuleNormal;
                     VimEffect::ConfirmAction { action_id }
                 }
-                KeyInput::Escape
+                KeyInput::Enter
+                | KeyInput::Escape
                 | KeyInput::Ctrl('[')
                 | KeyInput::Char('n')
                 | KeyInput::Char('N')
@@ -1176,6 +1183,10 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
         },
         "calc" | "eval" if !arg.is_empty() => ExCommand::Calc(arg.to_string()),
         "find" | "files" | "locate" if !arg.is_empty() => ExCommand::Find(arg.to_string()),
+        v if docker_tool(v).is_some() && !arg.is_empty() => ExCommand::ModuleCommand {
+            module: "containers".to_string(),
+            args: format!("{} {arg}", docker_tool(v).unwrap_or("docker")),
+        },
         "fw" | "windows" | "window" | "win" if !arg.is_empty() => {
             ExCommand::FindWindow(arg.to_string())
         }
@@ -1231,6 +1242,9 @@ pub fn ex_command_completions(
         }
         if matches!(verb_raw, "calc" | "eval") {
             return vec![calc_completion(arg_prefix.trim())];
+        }
+        if let Some(tool) = docker_tool(verb_raw) {
+            return docker_completions(verb_raw, tool, arg_prefix);
         }
         return complete_arguments(verb_raw, arg_prefix, theme_names);
     }
@@ -1354,6 +1368,18 @@ pub fn ex_command_completions(
             ":wall <random | toggle | name>",
             "Set wallpaper, randomize, or toggle animation mode",
             "󰸉",
+        ),
+        (
+            "docker ",
+            ":docker <start|stop|restart|logs|rm|…> <container>  (:c)",
+            "Quick container actions, with container names completed",
+            "󰆧",
+        ),
+        (
+            "compose ",
+            ":compose <up|down|stop|restart|logs|…> <project>",
+            "Quick docker compose project actions",
+            "󰡨",
         ),
     ];
 
@@ -1542,6 +1568,139 @@ fn calc_completion(expr: &str) -> CommandCompletion {
             category: "Calc".to_string(),
         },
     }
+}
+
+/// `docker`/`dk`/`c` → `docker`, `compose`/`dc` → `compose`. (`:c` alone opens the Containers
+/// module: commands only take this path when an argument follows.)
+fn docker_tool(verb: &str) -> Option<&'static str> {
+    match verb {
+        "docker" | "dk" | "c" => Some("docker"),
+        "compose" | "dc" => Some("compose"),
+        _ => None,
+    }
+}
+
+/// Completions for `:docker <action> <container>` and `:compose <action> <project>`: first the
+/// actions, then the names that fit the action (stopped containers first for `start`, …).
+fn docker_completions(typed: &str, tool: &str, arg_prefix: &str) -> Vec<CommandCompletion> {
+    use crate::modules::docker::{COMPOSE_ACTIONS, DOCKER_ACTIONS, DOCKER_OTHER};
+    use crate::system::docker::{name_snapshot, PruneKind};
+
+    let (icon, category) = if tool == "docker" {
+        ("󰆧", "Docker")
+    } else {
+        ("󰡨", "Compose")
+    };
+    let comp = |insert: String, label: String, description: String| CommandCompletion {
+        insert_text: insert,
+        label,
+        description,
+        icon: icon.to_string(),
+        category: category.to_string(),
+    };
+
+    let Some((action, name_prefix)) = arg_prefix.split_once(char::is_whitespace) else {
+        let actions: Vec<&(&str, &str)> = if tool == "docker" {
+            DOCKER_ACTIONS.iter().chain(DOCKER_OTHER).collect()
+        } else {
+            COMPOSE_ACTIONS.iter().collect()
+        };
+        let target = if tool == "docker" {
+            "<container>"
+        } else {
+            "<project>"
+        };
+        return actions
+            .into_iter()
+            .filter(|(v, _)| v.starts_with(arg_prefix))
+            .map(|(v, d)| {
+                let arg = match *v {
+                    "run" => "<options> <image>",
+                    "pull" => "<image>",
+                    "prune" => "[what]",
+                    _ => target,
+                };
+                comp(
+                    format!("{typed} {v} "),
+                    format!(":{tool} {v} {arg}"),
+                    d.to_string(),
+                )
+            })
+            .collect();
+    };
+    let action = action.to_lowercase();
+    let q = name_prefix.trim().to_lowercase();
+    let matches = |name: &str| q.is_empty() || name.to_lowercase().contains(&q);
+
+    if tool == "docker" && action == "prune" {
+        return PruneKind::ALL
+            .into_iter()
+            .filter(|k| matches(k.id()))
+            .map(|k| {
+                comp(
+                    format!("{typed} prune {}", k.id()),
+                    format!(":docker prune {}", k.id()),
+                    k.description().to_string(),
+                )
+            })
+            .collect();
+    }
+
+    let snap = name_snapshot();
+    let mut out: Vec<(u8, CommandCompletion)> = Vec::new();
+    if tool == "compose" {
+        if !COMPOSE_ACTIONS.iter().any(|(v, _)| *v == action) {
+            return Vec::new();
+        }
+        for (name, running, total) in &snap.projects {
+            if !matches(name) {
+                continue;
+            }
+            // Projects the action makes sense for come first
+            let wants_running = !matches!(action.as_str(), "up" | "start");
+            let rank = u8::from((*running > 0) != wants_running);
+            out.push((
+                rank,
+                comp(
+                    format!("{typed} {action} {name}"),
+                    format!(":compose {action} {name}"),
+                    format!("{running}/{total} running"),
+                ),
+            ));
+        }
+    } else {
+        if !DOCKER_ACTIONS.iter().any(|(v, _)| *v == action) {
+            return Vec::new();
+        }
+        for (name, state, project) in &snap.containers {
+            if !matches(name) {
+                continue;
+            }
+            let running = matches!(state.as_str(), "running" | "restarting" | "paused");
+            let wants_running = match action.as_str() {
+                "start" => Some(false),
+                "unpause" => Some(true),
+                "stop" | "restart" | "pause" | "kill" | "shell" => Some(true),
+                _ => None,
+            };
+            let rank = wants_running.map_or(0, |w| u8::from(running != w));
+            let mut desc = state.clone();
+            if let Some(p) = project {
+                desc.push_str(&format!(" · {p}"));
+            }
+            out.push((
+                rank,
+                comp(
+                    format!("{typed} {action} {name}"),
+                    format!(":docker {action} {name}"),
+                    desc,
+                ),
+            ));
+        }
+    }
+    // Stable sort keeps Docker's order (running first, then by name) within each rank
+    out.sort_by_key(|(r, _)| *r);
+    out.into_iter().map(|(_, c)| c).collect()
 }
 
 fn complete_arguments(
@@ -2182,5 +2341,78 @@ mod tests {
         let s2 = fuzzy_score("kit", "Toolkit Inspector").unwrap();
         assert!(s1 > s2);
         assert!(fuzzy_score("zzz", "Kitty").is_none());
+    }
+
+    #[test]
+    fn docker_and_compose_commands_go_to_the_containers_module() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(
+            parse_ex_command(":docker stop web", &reg),
+            ExCommand::ModuleCommand {
+                module: "containers".into(),
+                args: "docker stop web".into()
+            }
+        );
+        assert_eq!(
+            parse_ex_command("dc up shop", &reg),
+            ExCommand::ModuleCommand {
+                module: "containers".into(),
+                args: "compose up shop".into()
+            }
+        );
+        // `:c` is the short form (the module's key)…
+        assert_eq!(
+            parse_ex_command("c restart web", &reg),
+            ExCommand::ModuleCommand {
+                module: "containers".into(),
+                args: "docker restart web".into()
+            }
+        );
+        // …and on its own still just opens the module
+        assert_eq!(
+            parse_ex_command("c", &reg),
+            ExCommand::OpenModule("containers".into())
+        );
+        // Tab keeps the short form the user typed
+        assert!(docker_completions("c", "docker", "re")
+            .iter()
+            .any(|c| c.insert_text == "c restart "));
+        // Without arguments they just open the module
+        assert_eq!(
+            parse_ex_command("docker", &reg),
+            ExCommand::OpenModule("containers".into())
+        );
+        // Action completion works without asking Docker
+        let comps = docker_completions("compose", "compose", "do");
+        assert!(comps.iter().any(|c| c.insert_text == "compose down "));
+        assert!(comps
+            .iter()
+            .all(|c| c.insert_text.starts_with("compose do")));
+    }
+
+    #[test]
+    fn confirm_is_y_slash_capital_n() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut vim = VimState::default();
+        let ask = |vim: &mut VimState| {
+            vim.mode = VimMode::Confirm {
+                prompt: "Remove web?".into(),
+                action_id: "rm:web".into(),
+            };
+        };
+        ask(&mut vim);
+        // Enter takes the default answer: No
+        assert_eq!(
+            vim.handle_key(KeyInput::Enter, &reg, &[]),
+            VimEffect::Redraw
+        );
+        assert_eq!(vim.mode, VimMode::ModuleNormal);
+        ask(&mut vim);
+        assert_eq!(
+            vim.handle_key(KeyInput::Char('y'), &reg, &[]),
+            VimEffect::ConfirmAction {
+                action_id: "rm:web".into()
+            }
+        );
     }
 }

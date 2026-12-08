@@ -3,6 +3,7 @@ pub mod audio;
 pub mod bluetooth;
 pub mod custom;
 pub mod display;
+pub mod docker;
 pub mod emoji;
 pub mod emoji_data;
 pub mod files;
@@ -280,6 +281,33 @@ pub trait CommandModule: Send + Sync {
     fn confirm(&self, _action_id: &str, _ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
         ModuleOutcome::Stay(None)
     }
+
+    /// Runs an Ex command addressed to this module (e.g. `:docker stop web` → `"docker stop web"`).
+    /// The overlay opens the module first, so outcomes like `Confirm` work as usual.
+    fn run_command(&self, args: &str, _ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        ModuleOutcome::Error(format!("Unknown command: {args}"))
+    }
+
+    /// Modules with live content (background jobs, followed logs) return a counter that changes
+    /// whenever their items should be reloaded. The overlay polls it while the module is shown.
+    fn live_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// A message from finished background work, shown in the statusline (`true` = error).
+    fn take_notice(&self) -> Option<(String, bool)> {
+        None
+    }
+
+    /// When `true`, live reloads keep the selection on the last item if it was there (`tail -f`),
+    /// and entering a nested view starts at the end.
+    fn follows_tail(&self) -> bool {
+        false
+    }
+
+    /// Called when a live module stops being shown (overlay closed or another module opened),
+    /// so it can stop background work such as a followed log.
+    fn on_hidden(&self) {}
 }
 
 pub struct ModuleRegistry {
@@ -306,6 +334,7 @@ impl ModuleRegistry {
         reg.register(Box::new(emoji::EmojiModule));
         reg.register(Box::new(files::FilesModule::new(config)));
         reg.register(Box::new(windows::WindowsModule));
+        reg.register(Box::new(docker::DockerModule::new()));
         reg.register(Box::new(layout::LayoutModule::new()));
         reg.register(Box::new(lock::LockModule));
         reg.register(Box::new(power::PowerModule));

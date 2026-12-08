@@ -877,6 +877,20 @@ window, .laishell-root {{
     box-shadow: inset 3px 0 0 0 {accent2};
 }}
 
+/* Followed container logs: dense rows, one log line each */
+.item-row.log-row {{
+    padding: 2px 10px;
+    margin: 0 4px;
+    min-height: 0;
+    border-radius: 4px;
+}}
+
+.item-row.log-row .item-title {{
+    font-family: monospace;
+    font-size: 12px;
+    font-weight: 400;
+}}
+
 /* Vim-style relative line-number gutter on list rows */
 .line-number {{
     min-width: 22px;
@@ -1189,6 +1203,61 @@ window, .laishell-root {{
 .empty-hint {{
     font-size: 12px;
     color: {fg_muted};
+}}
+
+/* Confirmation modal (y/N) over the dimmed overlay */
+.confirm-scrim {{
+    background-color: alpha({bg}, 0.62);
+}}
+
+.confirm-card {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    padding: 22px 24px 18px 24px;
+    box-shadow: 0 18px 48px alpha(black, 0.45);
+}}
+
+.confirm-icon {{
+    font-size: 20px;
+    min-width: 42px;
+    min-height: 42px;
+    border-radius: 999px;
+    background-color: alpha({danger}, 0.16);
+    color: {danger};
+}}
+
+.confirm-title {{
+    font-size: 16px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.confirm-detail {{
+    font-size: 13px;
+    color: {fg_muted};
+}}
+
+.confirm-choice {{
+    padding: 6px 14px;
+    border-radius: {r_sm}px;
+    border: 1px solid {surface};
+    color: {fg_muted};
+}}
+
+.confirm-choice:hover {{
+    background-color: alpha({fg}, 0.05);
+}}
+
+/* The default answer (No) is the one Enter picks */
+.confirm-choice.default {{
+    border-color: {fg_border};
+    background-color: {surface};
+    color: {fg};
+}}
+
+.confirm-choice.yes {{
+    color: {danger};
 }}
 "#,
         bg = p.bg,

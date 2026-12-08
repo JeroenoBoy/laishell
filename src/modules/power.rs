@@ -96,11 +96,7 @@ impl CommandModule for PowerModule {
 
         if power_action.is_destructive() && ctx.config.vim.confirm_destructive {
             return ModuleOutcome::Confirm {
-                prompt: format!(
-                    "{}? {} (y / Enter to confirm, Esc to cancel)",
-                    power_action.label(),
-                    explain(power_action)
-                ),
+                prompt: format!("{}? {}", power_action.label(), explain(power_action)),
                 action_id: power_action.id().to_string(),
             };
         }

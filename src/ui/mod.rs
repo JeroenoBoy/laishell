@@ -302,7 +302,7 @@ pub fn run_daemon(
                             ov_ref.borrow_mut().toggle_leader(&ov_ref);
                         }
                         IpcRequest::Open { module } => {
-                            ov_ref.borrow_mut().open_module(&module, false, &ov_ref);
+                            ov_ref.borrow_mut().open_module_direct(&module, &ov_ref);
                         }
                         IpcRequest::Close => {
                             ov_ref.borrow_mut().close();
