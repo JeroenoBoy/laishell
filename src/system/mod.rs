@@ -3,6 +3,7 @@ pub mod audio;
 pub mod bluetooth;
 pub mod display;
 pub mod hyprland;
+pub mod idle;
 pub mod media;
 pub mod pam;
 pub mod power;

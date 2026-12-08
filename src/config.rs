@@ -33,6 +33,8 @@ pub struct Config {
     pub lock: LockConfig,
     /// Built-in polkit authentication agent (password pop-up for `pkexec`, `systemctl`, …).
     pub polkit: PolkitConfig,
+    /// Auto lock, screen-off and suspend after inactivity (replaces hypridle).
+    pub idle: IdleConfig,
     /// User-defined or overridden theme palettes.
     pub themes: HashMap<String, ThemePalette>,
     /// User-defined extensible command-mode modules.
@@ -53,6 +55,7 @@ impl Default for Config {
             power: PowerConfig::default(),
             lock: LockConfig::default(),
             polkit: PolkitConfig::default(),
+            idle: IdleConfig::default(),
             themes: HashMap::new(),
             custom_modules: Vec::new(),
         }
@@ -417,6 +420,8 @@ pub struct RuntimeState {
     pub active_wallpaper: Option<String>,
     pub animation_mode: Option<AnimationMode>,
     pub app_launches: HashMap<String, u32>,
+    /// Lock & idle settings changed from the overlay (`l`); these win over config.yaml.
+    pub lock_settings: LockSettingsState,
 }
 
 impl RuntimeState {
@@ -729,6 +734,96 @@ impl Default for PolkitConfig {
             enabled: true,
             show_details: true,
         }
+    }
+}
+
+/// What happens when you stop using the computer. Times are in seconds; `0` = never.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdleConfig {
+    /// Let laishell watch for inactivity. Turn off if hypridle (or similar) does this instead.
+    pub enabled: bool,
+    /// Lock the screen after `lock_after` seconds without input.
+    pub auto_lock: bool,
+    pub lock_after: u32,
+    /// Turn the screens off after this long (they come back on at the next input).
+    pub screen_off_after: u32,
+    /// Suspend after this long.
+    pub suspend_after: u32,
+    /// Lock before the computer goes to sleep (suspend, hibernate, lid close).
+    pub lock_before_sleep: bool,
+    /// Don't count time while an app asks to stay awake (video playing, presentation…).
+    pub respect_inhibitors: bool,
+    /// Pause every timer above until turned off again ("caffeine").
+    pub keep_awake: bool,
+}
+
+impl Default for IdleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_lock: true,
+            lock_after: 120,
+            screen_off_after: 400,
+            suspend_after: 600,
+            lock_before_sleep: true,
+            respect_inhibitors: true,
+            keep_awake: false,
+        }
+    }
+}
+
+/// Lock and idle settings changed from the overlay. `None` = use config.yaml.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockSettingsState {
+    pub auto_lock: Option<bool>,
+    pub lock_after: Option<u32>,
+    pub screen_off_after: Option<u32>,
+    pub suspend_after: Option<u32>,
+    pub lock_before_sleep: Option<bool>,
+    pub respect_inhibitors: Option<bool>,
+    pub keep_awake: Option<bool>,
+    pub background: Option<LockBackground>,
+    pub blur: Option<u32>,
+    pub dim: Option<f64>,
+    pub grace: Option<u32>,
+    pub time_format: Option<String>,
+}
+
+impl LockSettingsState {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Config {
+    /// Idle settings with the overlay's changes applied.
+    pub fn effective_idle(&self, state: &RuntimeState) -> IdleConfig {
+        let s = &state.lock_settings;
+        let mut idle = self.idle.clone();
+        idle.auto_lock = s.auto_lock.unwrap_or(idle.auto_lock);
+        idle.lock_after = s.lock_after.unwrap_or(idle.lock_after);
+        idle.screen_off_after = s.screen_off_after.unwrap_or(idle.screen_off_after);
+        idle.suspend_after = s.suspend_after.unwrap_or(idle.suspend_after);
+        idle.lock_before_sleep = s.lock_before_sleep.unwrap_or(idle.lock_before_sleep);
+        idle.respect_inhibitors = s.respect_inhibitors.unwrap_or(idle.respect_inhibitors);
+        idle.keep_awake = s.keep_awake.unwrap_or(idle.keep_awake);
+        idle
+    }
+
+    /// Lockscreen settings with the overlay's changes applied.
+    pub fn effective_lock(&self, state: &RuntimeState) -> LockConfig {
+        let s = &state.lock_settings;
+        let mut lock = self.lock.clone();
+        lock.background = s.background.unwrap_or(lock.background);
+        lock.blur = s.blur.unwrap_or(lock.blur);
+        lock.dim = s.dim.unwrap_or(lock.dim);
+        lock.grace = s.grace.unwrap_or(lock.grace);
+        if let Some(fmt) = &s.time_format {
+            lock.time_format = fmt.clone();
+        }
+        lock
     }
 }
 

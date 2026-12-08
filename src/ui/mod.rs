@@ -97,6 +97,8 @@ pub fn run_daemon(
         // Built-in lockscreen (`laishell lock`) and polkit password pop-up.
         let lock_screen = crate::lock::LockScreen::new();
         let polkit_agent = crate::polkit::PolkitAgent::start(&config.polkit);
+        // Auto lock / screen off / suspend timers, lock before sleep, `loginctl lock-session`.
+        let idle_ctl = crate::lock::idle::IdleController::start(lock_screen.clone(), &config);
 
         // Monitor AC power transitions so `animation_mode: auto` automatically switches between
         // mpvpaper (plugged in) and hyprpaper (on battery).
@@ -201,6 +203,7 @@ pub fn run_daemon(
             let cfg_path_reload = resolved_cfg_path.clone();
             let custom_reg_ref = Rc::clone(&custom_register);
             let schedule_bar_rebuild = Rc::clone(&schedule_bar_rebuild);
+            let idle_ctl = idle_ctl.clone();
 
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(sig) = overlay_sig_rx.recv().await {
@@ -231,11 +234,15 @@ pub fn run_daemon(
                             ov_ref
                                 .borrow_mut()
                                 .update_config(new_cfg.clone(), new_state, new_reg);
+                            idle_ctl.reload(&new_cfg);
                             *cfg_ref.borrow_mut() = new_cfg;
                         }
                         // Mirroring, enabling or disabling an output may not emit a hotplug
                         // event, so the overlay reports its own display changes.
                         OverlaySignal::DisplayChanged => schedule_bar_rebuild(false),
+                        OverlaySignal::LockSettingsChanged => {
+                            idle_ctl.reload(&cfg_ref.borrow());
+                        }
                         OverlaySignal::VisibilityChanged(open) => {
                             bar_mgr
                                 .borrow()
@@ -258,6 +265,7 @@ pub fn run_daemon(
             let custom_reg_ref = Rc::clone(&custom_register);
             let lock_screen = lock_screen.clone();
             let polkit_agent = polkit_agent.clone();
+            let idle_ctl = idle_ctl.clone();
 
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(req) = ipc_rx.recv().await {
@@ -301,6 +309,7 @@ pub fn run_daemon(
                             if let Some(agent) = polkit_agent.as_ref() {
                                 agent.update_config(&new_cfg.polkit);
                             }
+                            idle_ctl.reload(&new_cfg);
                             *cfg_ref.borrow_mut() = new_cfg;
                         }
                         IpcRequest::WallpaperSet { query } => {

@@ -1220,6 +1220,27 @@ fn font_css(description: &str) -> String {
     format!("font-family: {}; font-weight: {weight}; font-style: {style};", font_stack(&family))
 }
 
+/// Lockscreen rules the overlay can change at runtime (blur, dim). Also loaded on its own
+/// at every lock, on top of the theme CSS, with the overlay's settings applied.
+pub fn lock_override_css(lock: &crate::config::LockConfig, theme: &NamedTheme) -> String {
+    // Blurring samples past the edges and darkens them; zoom slightly to hide that.
+    let scale = if lock.blur > 0 {
+        1.0 + f64::from(lock.blur.min(64)) * 0.008
+    } else {
+        1.0
+    };
+    let filter = if lock.blur > 0 {
+        format!("blur({}px)", lock.blur)
+    } else {
+        "none".to_string()
+    };
+    format!(
+        ".lock-bg-image {{ filter: {filter}; transform: scale({scale}); }}\n\
+         .lock-dim {{ background: {}; }}\n",
+        hex_to_rgba(&theme.palette.bg, lock.dim.clamp(0.0, 1.0))
+    )
+}
+
 /// Styles for the lockscreen (`lock-*`) and the polkit pop-up (`polkit-*`).
 fn lock_and_polkit_css(config: &Config, theme: &NamedTheme) -> String {
     let p = &theme.palette;
@@ -1257,15 +1278,7 @@ window.lock-window {{
     background: {bg};
 }}
 
-.lock-bg-image {{
-    filter: blur({blur}px);
-    transform: scale({bg_scale});
-}}
-
-.lock-dim {{
-    background: {dim};
-}}
-
+{lock_override}
 .lock-label {{
     color: {fg};
 }}
@@ -1433,10 +1446,7 @@ window.polkit-fail .polkit-card {{
         accent = p.accent,
         warning = p.warning,
         danger = p.danger,
-        blur = lock.blur,
-        // Blurring samples past the edges and darkens them; zoom slightly to hide that.
-        bg_scale = if lock.blur > 0 { 1.0 + f64::from(lock.blur.min(64)) * 0.008 } else { 1.0 },
-        dim = hex_to_rgba(&p.bg, lock.dim.clamp(0.0, 1.0)),
+        lock_override = lock_override_css(lock, theme),
         input_font_css = font_css(&input_font),
         input_font_size = input.font_size.max(6),
         border_width = input.border_width,

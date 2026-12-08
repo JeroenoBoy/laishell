@@ -140,6 +140,19 @@ polkit:
   enabled: true
   show_details: true        # show the action id and requesting program
 
+# Auto lock / screen off / suspend after inactivity (replaces hypridle; turn that off).
+# Everything here can also be changed live from the overlay: leader `l` (Lock & Idle).
+# Changes made there are saved in ~/.cache/laishell/state.yaml and win over this file.
+idle:
+  enabled: true             # false = leave idle handling to hypridle or similar
+  auto_lock: true
+  lock_after: 120           # seconds
+  screen_off_after: 400     # 0 = never
+  suspend_after: 600        # 0 = never
+  lock_before_sleep: true   # lock on suspend / hibernate / lid close
+  respect_inhibitors: true  # don't count idle time while a video plays
+  keep_awake: false         # pause all of the above
+
 # Define custom themes (in addition to built-in: laios, catppuccin-mocha,
 # tokyo-night, nord, rose-pine, gruvbox-dark, kanagawa):
 themes:

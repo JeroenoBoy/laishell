@@ -32,6 +32,8 @@ pub enum OverlaySignal {
     VisibilityChanged(bool),
     /// A monitor setting changed (mirror, enable/disable, layout…): the bars need refitting.
     DisplayChanged,
+    /// Lock / idle settings changed in the overlay.
+    LockSettingsChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -830,6 +832,14 @@ impl CommandOverlay {
                     .send_blocking(OverlaySignal::ApplyTheme(name.clone()));
                 self.reload_active_module_items();
                 self.vim.set_status(format!("Theme → {name}"), false);
+                self.render(self_rc);
+            }
+            ModuleOutcome::LockSettingsChanged(msg) => {
+                let _ = self.signal_tx.send_blocking(OverlaySignal::LockSettingsChanged);
+                self.reload_active_module_items();
+                if let Some(m) = msg {
+                    self.vim.set_status(m, false);
+                }
                 self.render(self_rc);
             }
             ModuleOutcome::ReloadConfig => {

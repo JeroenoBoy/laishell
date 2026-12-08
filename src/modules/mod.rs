@@ -6,6 +6,7 @@ pub mod display;
 pub mod emoji;
 pub mod emoji_data;
 pub mod files;
+pub mod lock;
 pub mod power;
 pub mod theme;
 pub mod wallpaper;
@@ -173,6 +174,8 @@ pub enum ModuleOutcome {
     },
     ApplyTheme(String),
     ReloadConfig,
+    /// Lock / idle settings were saved to the state file: apply them, refresh, show the message.
+    LockSettingsChanged(Option<String>),
 }
 
 pub struct ModuleContext<'a> {
@@ -296,6 +299,7 @@ impl ModuleRegistry {
         reg.register(Box::new(emoji::EmojiModule));
         reg.register(Box::new(files::FilesModule::new(config)));
         reg.register(Box::new(windows::WindowsModule));
+        reg.register(Box::new(lock::LockModule));
         reg.register(Box::new(power::PowerModule));
 
         for custom_cfg in &config.custom_modules {

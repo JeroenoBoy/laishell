@@ -5,6 +5,8 @@
 //! worker thread. Layout follows hyprlock: a background, any number of labels, each with its own
 //! font, and a password field, all placed by anchor + pixel offset from `lock:` in config.yaml.
 
+pub mod idle;
+
 use crate::config::{
     cache_dir, expand_tilde, Config, LockAlign, LockBackground, LockLabel, RuntimeState,
 };
@@ -42,6 +44,8 @@ struct Inner {
     session: RefCell<Option<Session>>,
     /// Bumped on every lock so stale PAM replies are ignored.
     generation: Cell<u64>,
+    /// Per-lock CSS for settings the overlay can change (blur, dim).
+    css: gtk4::CssProvider,
 }
 
 /// Owns the session lock. Cheap to clone.
@@ -63,6 +67,7 @@ impl LockScreen {
             lock: SessionLock::new(),
             session: RefCell::new(None),
             generation: Cell::new(0),
+            css: gtk4::CssProvider::new(),
         });
 
         {
@@ -122,6 +127,20 @@ impl LockScreen {
         let state = RuntimeState::load();
         let theme_name = state.active_theme.as_deref().unwrap_or(&config.theme);
         let theme = theme::resolve_theme(config, theme_name);
+        // Settings changed in the overlay (`l`) win over config.yaml.
+        let mut config = config.clone();
+        config.lock = config.effective_lock(&state);
+        let config = &config;
+        self.inner
+            .css
+            .load_from_string(&theme::lock_override_css(&config.lock, &theme));
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &self.inner.css,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            );
+        }
 
         let connectors = monitor_connectors();
         let (backgrounds, screenshots) = collect_backgrounds(config, &state, &connectors);
