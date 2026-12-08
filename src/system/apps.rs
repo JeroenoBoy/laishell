@@ -15,6 +15,8 @@ pub struct DesktopApp {
     pub terminal: bool,
     pub keywords: Vec<String>,
     pub categories: Vec<String>,
+    /// `StartupWMClass=`: the window class the app's windows report (used to match windows to apps).
+    pub wm_class: Option<String>,
 }
 
 impl DesktopApp {
@@ -113,6 +115,7 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
     let mut hidden = false;
     let mut keywords = Vec::new();
     let mut categories = Vec::new();
+    let mut wm_class = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -139,6 +142,7 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
             "Comment" if comment.is_empty() => comment = val.to_string(),
             "Exec" if exec.is_empty() => exec = val.to_string(),
             "Icon" if icon.is_none() => icon = Some(val.to_string()),
+            "StartupWMClass" if wm_class.is_none() => wm_class = Some(val.to_string()),
             "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
             "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
             "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
@@ -174,6 +178,7 @@ fn parse_desktop_file(path: &Path, id: String) -> Option<DesktopApp> {
         terminal,
         keywords,
         categories,
+        wm_class,
     })
 }
 

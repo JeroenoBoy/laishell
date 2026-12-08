@@ -105,14 +105,15 @@ impl CommandModule for AudioModule {
         match self.current_view() {
             AudioView::Overview => vec![
                 ("j/k", "move"),
-                ("Enter", "open list"),
+                ("Enter", "open / play-pause"),
+                ("h/l", "prev/next track"),
                 ("r", "refresh"),
                 ("Esc", "menu"),
             ],
             AudioView::Outputs | AudioView::Inputs => vec![
                 ("j/k", "move"),
-                ("Enter", "set default / switch port"),
-                ("h/l", "-/+ 5% vol"),
+                ("Enter", "use this device"),
+                ("h/l", "volume -/+"),
                 ("m/Space", "mute"),
                 ("Esc", "back"),
             ],
@@ -311,9 +312,14 @@ fn group_item(id: &str, title: &str, icon: &str, subtitle: String, badge: String
     ModuleItem::new(format!("group:{id}"), title)
         .with_subtitle(subtitle)
         .with_icon(icon)
-        .with_badge(format!("{badge} →"), BadgeStyle::Accent)
+        .with_badge(format!("{badge} ›"), BadgeStyle::Normal)
+        .with_section("Sound")
         .with_search(format!("{title} audio {id}"))
         .with_meta("audio_view", id)
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 fn default_summary(nodes: &[audio::AudioNode], kind: AudioKind) -> String {
@@ -322,12 +328,12 @@ fn default_summary(nodes: &[audio::AudioNode], kind: AudioKind) -> String {
         .find(|n| n.kind == kind && n.is_default)
         .map(|n| {
             if n.muted {
-                format!("{} · {}% muted", n.name, n.volume_pct)
+                format!("{} · muted", n.name)
             } else {
-                format!("{} · {}%", n.name, n.volume_pct)
+                format!("{} · {}% volume", n.name, n.volume_pct)
             }
         })
-        .unwrap_or_else(|| "No default device".to_string())
+        .unwrap_or_else(|| "No device selected".to_string())
 }
 
 fn build_overview_items() -> Vec<ModuleItem> {
@@ -342,8 +348,9 @@ fn build_overview_items() -> Vec<ModuleItem> {
         };
         let playing = player.is_playing();
         let mut item = ModuleItem::new(format!("player:{}", player.id), label)
+            .with_section("Now playing")
             .with_subtitle(format!(
-                "{} · {} · Enter: play/pause · h: previous · l: next",
+                "{} · {}",
                 player.id,
                 if player.length_us > 0 {
                     format!(
@@ -378,27 +385,27 @@ fn build_overview_items() -> Vec<ModuleItem> {
     let sources = nodes.iter().filter(|n| n.kind == AudioKind::Source).count();
     items.push(group_item(
         "outputs",
-        "Output devices",
-        "󰋋",
+        "Output",
+        "󰕾",
         default_summary(&nodes, AudioKind::Sink),
-        format!("{sinks} devices"),
+        plural(sinks, "device", "devices"),
     ));
     items.push(group_item(
         "inputs",
-        "Input devices",
+        "Input (microphone)",
         "󰍬",
         default_summary(&nodes, AudioKind::Source),
-        format!("{sources} devices"),
+        plural(sources, "device", "devices"),
     ));
 
     let profile_cards = cards.iter().filter(|c| c.profiles.len() > 1).count();
     if profile_cards > 0 {
         items.push(group_item(
             "cards",
-            "Hardware profiles",
+            "Sound card modes",
             "󰓃",
-            "HDMI, Duplex, Pro Audio, Bluetooth A2DP/HFP…".to_string(),
-            format!("{profile_cards} cards"),
+            "Switch between HDMI, stereo, headset and other modes".to_string(),
+            plural(profile_cards, "card", "cards"),
         ));
     }
 
@@ -409,9 +416,16 @@ fn build_overview_items() -> Vec<ModuleItem> {
 fn build_device_list(kind: AudioKind) -> Vec<ModuleItem> {
     let mut items = vec![back_item("← Back to Audio & Devices")];
     let nodes = audio::list_audio_nodes();
-    for node in nodes.iter().filter(|n| n.kind == kind) {
+    let mut kind_nodes: Vec<&audio::AudioNode> = nodes.iter().filter(|n| n.kind == kind).collect();
+    // The device in use first, so the current choice is always at the top.
+    kind_nodes.sort_by_key(|n| !n.is_default);
+    for node in kind_nodes {
         items.push(build_node_item(node));
     }
+    let ports_section = match kind {
+        AudioKind::Sink => "Output ports",
+        AudioKind::Source => "Input ports",
+    };
 
     for card in audio::list_audio_cards() {
         for route in card.routes.iter().filter(|r| r.direction == kind) {
@@ -428,24 +442,21 @@ fn build_device_list(kind: AudioKind) -> Vec<ModuleItem> {
                 AudioKind::Source => "󰍬",
             };
             let (badge, style) = if route.active {
-                ("Active Port".to_string(), BadgeStyle::Active)
+                ("In use".to_string(), BadgeStyle::Active)
             } else if route.available == "no" {
                 ("Unplugged".to_string(), BadgeStyle::Normal)
             } else {
-                ("Switch Port".to_string(), BadgeStyle::Accent)
+                ("Switch".to_string(), BadgeStyle::Accent)
             };
             items.push(
                 ModuleItem::new(
                     format!("route:{}:{}", route.device_id, route.index),
-                    format!("{dir_label}: {}", route.description),
+                    route.description.clone(),
                 )
-                .with_subtitle(format!(
-                    "{} · Enter to switch {}",
-                    route.device_desc,
-                    dir_label.to_lowercase()
-                ))
+                .with_subtitle(route.device_desc.clone())
                 .with_icon(icon)
                 .with_badge(badge, style)
+                .with_section(ports_section)
                 .with_search(format!(
                     "port route {} {} {} {}",
                     dir_label, route.description, route.name, route.device_desc
@@ -473,17 +484,14 @@ fn build_cards_list() -> Vec<ModuleItem> {
         };
         let is_off = active_prof.eq_ignore_ascii_case("Off");
         items.push(
-            ModuleItem::new(
-                format!("card:{}", card.device_id),
-                format!("Card Profile: {}", card.description),
-            )
+            ModuleItem::new(format!("card:{}", card.device_id), card.description.clone())
             .with_subtitle(format!(
-                "{} profiles · Enter: choose profile · h/l: cycle",
+                "Mode: {active_prof} · {} available",
                 card.profiles.len()
             ))
             .with_icon("󰓃")
             .with_badge(
-                format!("{active_prof} →"),
+                "Change ›",
                 if is_off {
                     BadgeStyle::Normal
                 } else {
@@ -512,38 +520,25 @@ fn build_node_item(node: &audio::AudioNode) -> ModuleItem {
         (AudioKind::Source, false) => "󰍬",
     };
 
-    let badge = if node.muted {
-        format!("{}% MUTED", node.volume_pct)
+    let (badge, style) = if node.muted {
+        ("Muted".to_string(), BadgeStyle::Danger)
     } else if node.is_default {
-        format!("{}% · Default", node.volume_pct)
+        (format!("{}%", node.volume_pct), BadgeStyle::Active)
     } else {
-        format!("{}% · Set Default", node.volume_pct)
+        (format!("{}%", node.volume_pct), BadgeStyle::Normal)
     };
 
-    let style = if node.muted {
-        BadgeStyle::Danger
-    } else if node.is_default {
-        BadgeStyle::Active
-    } else {
-        BadgeStyle::Normal
+    let sub = match (node.is_default, node.muted) {
+        (true, true) => "In use · muted (press m to unmute)".to_string(),
+        (true, false) => "In use".to_string(),
+        (false, _) => "Press Enter to use this device".to_string(),
     };
 
-    let sub = if node.is_default {
-        format!("{kind_label} · Node #{} · h/l: volume · m: mute", node.id)
-    } else {
-        format!(
-            "{kind_label} · Node #{} · Enter: set as default · h/l: volume",
-            node.id
-        )
-    };
-
-    ModuleItem::new(format!("node:{}", node.id), format!("[{}] {}", match node.kind {
-        AudioKind::Sink => "Out",
-        AudioKind::Source => "In",
-    }, node.name))
+    ModuleItem::new(format!("node:{}", node.id), node.name.clone())
     .with_subtitle(sub)
     .with_icon(icon)
     .with_badge(badge, style)
+    .with_section("Devices")
     .with_progress((node.volume_pct as f64 / 100.0).min(1.0))
     .with_search(format!("{} {} {} output input sink source", node.name, kind_label, node.id))
     .with_meta("node_id", node.id.to_string())
@@ -560,15 +555,15 @@ fn build_card_profiles_items(dev_id: u32) -> Vec<ModuleItem> {
     for prof in &card.profiles {
         let active = card.active_profile_index == Some(prof.index);
         let (badge, style) = if active {
-            ("Active".to_string(), BadgeStyle::Active)
+            ("In use".to_string(), BadgeStyle::Active)
         } else if prof.available == "no" {
             ("Unavailable".to_string(), BadgeStyle::Normal)
         } else {
-            ("Apply".to_string(), BadgeStyle::Accent)
+            ("Use".to_string(), BadgeStyle::Accent)
         };
         items.push(
             ModuleItem::new(format!("prof:{}:{}", dev_id, prof.index), prof.description.clone())
-                .with_subtitle(format!("Profile #{} ({})", prof.index, prof.name))
+                .with_subtitle(prof.name.clone())
                 .with_icon("󰓃")
                 .with_badge(badge, style)
                 .with_search(format!("{} {}", prof.description, prof.name))

@@ -1,5 +1,5 @@
 {
-  description = "vim-shell: An extensible Vim-keybind desktop shell for Hyprland";
+  description = "LaiShell: An extensible Vim-keybind desktop shell for Hyprland";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -22,8 +22,8 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          vimShell = pkgs.rustPlatform.buildRustPackage {
-            pname = "vim-shell";
+          laishell = pkgs.rustPlatform.buildRustPackage {
+            pname = "laishell";
             version = "0.1.0";
 
             src = pkgs.lib.cleanSource self;
@@ -51,13 +51,15 @@
               description = "Extensible Vim-keybind desktop shell and configurable top bar for Hyprland";
               license = licenses.mit;
               platforms = platforms.linux;
-              mainProgram = "vim-shell";
+              mainProgram = "laishell";
             };
           };
         in
         {
-          default = vimShell;
-          vim-shell = vimShell;
+          default = laishell;
+          inherit laishell;
+          # Old name, kept so existing flake references keep building.
+          vim-shell = laishell;
         }
       );
 
@@ -94,6 +96,8 @@
 
       homeManagerModules = {
         default = import ./nix/hm-module.nix { inherit self; };
+        laishell = import ./nix/hm-module.nix { inherit self; };
+        # Old name, kept for existing `imports`.
         vim-shell = import ./nix/hm-module.nix { inherit self; };
       };
     };

@@ -2,19 +2,19 @@ use clap::{Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use vim_shell::config::{load_config, Config, RuntimeState};
-use vim_shell::ipc::{self, IpcRequest};
-use vim_shell::system::wallpaper;
-use vim_shell::ui;
+use laishell::config::{load_config, Config, RuntimeState};
+use laishell::ipc::{self, IpcRequest};
+use laishell::system::wallpaper;
+use laishell::ui;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "vim-shell",
+    name = "laishell",
     version,
     about = "Extensible Vim-keybind desktop shell and configurable top bar for Hyprland"
 )]
 struct Cli {
-    /// Path to portable YAML config file (defaults to ~/.config/vim-shell/config.yaml).
+    /// Path to portable YAML config file (defaults to ~/.config/laishell/config.yaml).
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
 
@@ -32,6 +32,13 @@ enum Commands {
     Leader,
     /// Open a specific module directly (apps, wifi, bluetooth, audio, display, wallpaper, theme, power, or custom id).
     Open { module: String },
+    /// Open the app launcher with the search bar focused, optionally pre-filled
+    /// (e.g. `laishell apps firefox`). Bind it to a key for an instant launcher.
+    #[command(visible_alias = "launcher")]
+    Apps {
+        /// Search text to start with.
+        query: Vec<String>,
+    },
     /// Close the Vim Command Mode overlay.
     Close,
     /// Execute a Vim Ex-command (e.g. `:theme tokyo-night`, `:wall random`, `:vol 60`).
@@ -75,6 +82,18 @@ fn main() -> ExitCode {
         Commands::Toggle => dispatch_ipc(&IpcRequest::Toggle),
         Commands::Leader => dispatch_ipc(&IpcRequest::ToggleLeader),
         Commands::Open { module } => dispatch_ipc(&IpcRequest::Open { module }),
+        Commands::Apps { query } => {
+            let query = query.join(" ");
+            if query.trim().is_empty() {
+                dispatch_ipc(&IpcRequest::Open {
+                    module: "apps".to_string(),
+                })
+            } else {
+                dispatch_ipc(&IpcRequest::Exec {
+                    command: format!("run {query}"),
+                })
+            }
+        }
         Commands::Close => dispatch_ipc(&IpcRequest::Close),
         Commands::Exec { command } => dispatch_ipc(&IpcRequest::Exec { command }),
         Commands::Reload => dispatch_ipc(&IpcRequest::Reload),
@@ -87,7 +106,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("vim-shell: {err}");
+            eprintln!("laishell: {err}");
             ExitCode::FAILURE
         }
     }

@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Top-level portable YAML configuration (`~/.config/vim-shell/config.yaml`).
+/// Top-level portable YAML configuration (`~/.config/laishell/config.yaml`).
 ///
-/// Generated automatically by the Nix Home Manager module (`programs.vim-shell.settings`)
+/// Generated automatically by the Nix Home Manager module (`programs.laishell.settings`)
 /// or written directly by hand on any Linux distribution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,13 +56,13 @@ impl Default for Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VimConfig {
-    /// View opened when running `vim-shell toggle` (e.g. `"apps"`, `"leader"`, or any module id).
+    /// View opened when running `laishell toggle` (e.g. `"apps"`, `"leader"`, or any module id).
     pub default_view: String,
     /// Automatically enter FILTER mode when opening the App Launcher (`a` / `Space`).
     pub auto_filter_apps: bool,
     /// Render the App Launcher as a GNOME-style large icon grid (`true`) or compact list (`false`).
     pub apps_grid: bool,
-    /// Number of columns in the GNOME-style App Launcher icon grid.
+    /// Columns in the GNOME-style App Launcher icon grid. `0` (default) = fit to the screen width.
     pub app_grid_columns: u32,
     /// Close the overlay automatically after launching an app.
     pub close_on_launch: bool,
@@ -71,6 +71,7 @@ pub struct VimConfig {
     /// Number of columns in the Leader (which-key) overview grid.
     pub leader_columns: u32,
     /// Width of the centered content column inside the full-screen overlay (clamped to the screen).
+    /// `0` (default) = automatic: at least 1120px, growing to 62% of wider monitors.
     pub overlay_width: i32,
     /// Directories indexed by the file finder (`~` allowed). Empty means your home directory.
     pub file_roots: Vec<String>,
@@ -82,11 +83,11 @@ impl Default for VimConfig {
             default_view: "apps".to_string(),
             auto_filter_apps: true,
             apps_grid: true,
-            app_grid_columns: 8,
+            app_grid_columns: 0,
             close_on_launch: true,
             confirm_destructive: true,
             leader_columns: 3,
-            overlay_width: 1120,
+            overlay_width: 0,
             file_roots: Vec::new(),
         }
     }
@@ -228,7 +229,7 @@ pub struct WallpaperConfig {
     pub directories: Vec<String>,
     /// Static vs animated policy.
     pub animation_mode: AnimationMode,
-    /// Restore last active wallpaper when `vim-shell daemon` starts.
+    /// Restore last active wallpaper when `laishell daemon` starts.
     pub restore_on_start: bool,
     /// `hyprpaper` fit mode (`cover`, `contain`, `tile`, `fill`).
     pub hyprpaper_fit_mode: String,
@@ -386,7 +387,7 @@ pub struct CustomModuleItemConfig {
     pub exec: Option<String>,
 }
 
-/// Persisted runtime state (`~/.cache/vim-shell/state.yaml`) so interactive choices
+/// Persisted runtime state (`~/.cache/laishell/state.yaml`) so interactive choices
 /// (theme selection, wallpaper, animation mode) survive restarts without mutating Nix-managed YAML.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -420,22 +421,34 @@ impl RuntimeState {
     }
 }
 
-pub fn config_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("vim-shell");
-        }
+/// Directory name used before the project was renamed to LaiShell.
+const LEGACY_DIR_NAME: &str = "vim-shell";
+
+fn xdg_base(var: &str, fallback: &str) -> PathBuf {
+    match std::env::var(var) {
+        Ok(xdg) if !xdg.is_empty() => PathBuf::from(xdg),
+        _ => home_dir().join(fallback),
     }
-    home_dir().join(".config").join("vim-shell")
+}
+
+/// `<base>/laishell`, or the pre-rename `<base>/vim-shell` while only that one exists, so an
+/// existing setup keeps working without moving any files.
+fn app_dir(base: PathBuf) -> PathBuf {
+    let current = base.join("laishell");
+    let legacy = base.join(LEGACY_DIR_NAME);
+    if !current.exists() && legacy.is_dir() {
+        legacy
+    } else {
+        current
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    app_dir(xdg_base("XDG_CONFIG_HOME", ".config"))
 }
 
 pub fn cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("vim-shell");
-        }
-    }
-    home_dir().join(".cache").join("vim-shell")
+    app_dir(xdg_base("XDG_CACHE_HOME", ".cache"))
 }
 
 pub fn home_dir() -> PathBuf {
@@ -468,7 +481,7 @@ pub fn load_config(path: Option<&Path>) -> (Config, PathBuf) {
             Ok(cfg) => cfg,
             Err(err) => {
                 eprintln!(
-                    "vim-shell: failed to parse {}: {err}; falling back to defaults",
+                    "laishell: failed to parse {}: {err}; falling back to defaults",
                     config_path.display()
                 );
                 Config::default()
@@ -483,6 +496,24 @@ pub fn load_config(path: Option<&Path>) -> (Config, PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_dir_falls_back_to_pre_rename_directory() {
+        let base = std::env::temp_dir().join(format!("laishell-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Fresh install: the new name.
+        assert_eq!(app_dir(base.clone()), base.join("laishell"));
+        // Only the old directory exists: keep using it.
+        fs::create_dir_all(base.join(LEGACY_DIR_NAME)).unwrap();
+        assert_eq!(app_dir(base.clone()), base.join(LEGACY_DIR_NAME));
+        // Once the new one exists it wins.
+        fs::create_dir_all(base.join("laishell")).unwrap();
+        assert_eq!(app_dir(base.clone()), base.join("laishell"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn default_config_roundtrips_yaml() {

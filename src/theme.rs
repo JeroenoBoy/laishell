@@ -11,7 +11,7 @@ pub struct NamedTheme {
     pub is_custom: bool,
 }
 
-/// Returns all built-in themes merged with themes from `config.yaml` and `~/.config/vim-shell/themes/*.yaml`.
+/// Returns all built-in themes merged with themes from `config.yaml` and `~/.config/laishell/themes/*.yaml`.
 pub fn all_themes(config: &Config) -> Vec<NamedTheme> {
     let mut map: BTreeMap<String, NamedTheme> = BTreeMap::new();
 
@@ -19,7 +19,7 @@ pub fn all_themes(config: &Config) -> Vec<NamedTheme> {
         map.insert(t.name.clone(), t);
     }
 
-    // Load optional standalone theme files from ~/.config/vim-shell/themes/*.yaml
+    // Load optional standalone theme files from ~/.config/laishell/themes/*.yaml
     let themes_dir = config_dir().join("themes");
     if let Ok(entries) = fs::read_dir(themes_dir) {
         for entry in entries.flatten() {
@@ -340,7 +340,7 @@ fn hex_to_rgba(hex: &str, alpha: f64) -> String {
     hex.to_string()
 }
 
-/// Generates complete GTK4 CSS from the active theme + config typography + optional `~/.config/vim-shell/custom.css`.
+/// Generates complete GTK4 CSS from the active theme + config typography + optional `~/.config/laishell/custom.css`.
 pub fn generate_css(config: &Config, theme: &NamedTheme) -> String {
     let p = &theme.palette;
     let bar_bg = hex_to_rgba(&p.bg, p.bar_opacity);
@@ -348,23 +348,25 @@ pub fn generate_css(config: &Config, theme: &NamedTheme) -> String {
     let surface_soft = hex_to_rgba(&p.surface, 0.78);
     let surface_tile = hex_to_rgba(&p.surface, 0.52);
     let fg_soft = hex_to_rgba(&p.fg, 0.14);
-    let fg_tile_sel = hex_to_rgba(&p.fg, 0.16);
+    // Selection and icon chips: a light wash of the theme's own accent (never a computed hue).
+    let fg_tile_sel = hex_to_rgba(&p.accent, 0.34);
+    let sel_border = p.accent.clone();
+    let chip_bg = hex_to_rgba(&p.accent, 0.28);
     let fg_border = hex_to_rgba(&p.fg, 0.48);
-    let accent_soft = hex_to_rgba(&p.accent, 0.28);
     let r = p.radius;
     let r_sm = (r * 3 / 4).max(6);
     let r_tile = (r + 4).max(14);
-    let font = &config.font_family;
+    let font = font_stack(&config.font_family);
     let font_size = config.font_size;
     let overlay_font_size = (font_size + 2).max(13);
     let bar_font_size = font_size.saturating_sub(1).max(9);
 
     let mut css = format!(
         r#"
-window, .vim-shell-root {{
+window, .laishell-root {{
     background: transparent;
     color: {fg};
-    font-family: "{font}", monospace;
+    font-family: {font}, monospace;
     font-size: {font_size}px;
 }}
 
@@ -564,9 +566,11 @@ window, .vim-shell-root {{
 
 .mode-badge {{
     border-radius: 999px;
-    padding: 3px 11px;
+    padding: 4px 12px;
+    min-height: 0;
     font-size: 11px;
     font-weight: 800;
+    letter-spacing: 1px;
     color: {bg};
     background-color: {fg};
 }}
@@ -609,11 +613,6 @@ window, .vim-shell-root {{
 .crumb-sep {{
     color: {border};
     font-weight: 700;
-}}
-
-.leader-card.selected {{
-    border-color: {fg};
-    background-color: {accent_soft};
 }}
 
 .header-breadcrumb {{
@@ -684,7 +683,7 @@ window, .vim-shell-root {{
 
 .calc-hero.selected {{
     background-color: {fg_tile_sel};
-    border: 1px solid {fg_border};
+    border: 1px solid {sel_border};
 }}
 
 .calc-hero-icon {{
@@ -719,7 +718,7 @@ window, .vim-shell-root {{
 
 .app-tile.selected {{
     background-color: {fg_tile_sel};
-    border: 1px solid {fg_border};
+    border: 1px solid {sel_border};
 }}
 
 .app-tile-glyph {{
@@ -749,7 +748,7 @@ window, .vim-shell-root {{
 
 .emoji-tile.selected {{
     background-color: {fg_tile_sel};
-    border: 1px solid {fg_border};
+    border: 1px solid {sel_border};
 }}
 
 .emoji-glyph {{
@@ -770,15 +769,30 @@ window, .vim-shell-root {{
     background-color: {surface};
 }}
 
+/* Same subtle accent highlight as list rows and app tiles, so "selected" reads the same everywhere */
+.leader-card.selected {{
+    background-color: {fg_tile_sel};
+    border-color: {sel_border};
+}}
+
+/* Single-letter shortcut drawn as a physical keycap (matches the footer hints) */
 .leader-key {{
     background-color: {surface_soft};
     color: {fg};
     border: 1px solid {fg_border};
-    border-radius: {r_sm}px;
-    padding: 6px 12px;
+    border-bottom-width: 3px;
+    border-radius: 8px;
+    padding: 2px 0;
     font-size: 14px;
     font-weight: 800;
-    min-width: 28px;
+    min-width: 32px;
+    min-height: 28px;
+}}
+
+.leader-card.selected .leader-key {{
+    background-color: {fg};
+    color: {bg};
+    border-color: {fg};
 }}
 
 .leader-title {{
@@ -797,17 +811,44 @@ window, .vim-shell-root {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: {r_sm}px;
-    padding: 9px 14px;
-    margin: 2px 4px;
+    padding: 8px 12px;
+    margin: 1px 4px;
+    min-height: 40px;
+}}
+
+.item-row:hover {{
+    background-color: alpha({fg}, 0.04);
 }}
 
 .item-row.selected {{
-    background-color: {fg_soft};
-    border-color: {fg_border};
+    background-color: {fg_tile_sel};
+    border-color: {sel_border};
+    /* Accent bar on the left edge so the current row is obvious at a glance */
+    box-shadow: inset 3px 0 0 0 {accent2};
+}}
+
+/* Round icon chip on the left of each list row; tinted by the row's state */
+.item-icon {{
+    font-size: 18px;
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 999px;
+    background-color: {chip_bg};
+    color: {fg};
+}}
+
+.item-icon.active {{
+    background-color: alpha({success}, 0.22);
+    color: {success};
+}}
+
+.item-icon.danger {{
+    background-color: alpha({danger}, 0.22);
+    color: {danger};
 }}
 
 .item-title {{
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 700;
     color: {fg};
 }}
@@ -815,6 +856,15 @@ window, .vim-shell-root {{
 .item-subtitle {{
     color: {fg_muted};
     font-size: 12px;
+}}
+
+/* Group headings inside list views (e.g. "Connected", "Saved networks") */
+.list-section {{
+    padding: 16px 16px 4px 16px;
+}}
+
+.list-section.first {{
+    padding-top: 4px;
 }}
 
 .item-badge {{
@@ -841,9 +891,10 @@ window, .vim-shell-root {{
     color: {fg};
 }}
 
+/* Informational badges stay a soft tint so status badges (active / warning / danger) stand out */
 .item-badge.accent {{
-    background-color: {accent};
-    color: {fg};
+    background-color: alpha({accent2}, 0.16);
+    color: {accent2};
 }}
 
 .item-bar-track {{
@@ -869,7 +920,7 @@ window, .vim-shell-root {{
 
 .thumb-card.selected {{
     border: 2px solid {fg};
-    background-color: {accent_soft};
+    background-color: {fg_tile_sel};
 }}
 
 /* Category tabs (emoji board) */
@@ -890,8 +941,8 @@ window, .vim-shell-root {{
 }}
 
 .tab-chip.selected {{
-    background-color: {accent_soft};
-    border-color: {fg_border};
+    background-color: {fg_tile_sel};
+    border-color: {sel_border};
 }}
 
 .tab-title {{
@@ -932,8 +983,8 @@ window, .vim-shell-root {{
 }}
 
 .action-chip.selected {{
-    border-color: {fg};
-    background-color: {accent_soft};
+    border-color: {sel_border};
+    background-color: {fg_tile_sel};
 }}
 
 .action-chip-icon {{
@@ -942,8 +993,8 @@ window, .vim-shell-root {{
 }}
 
 .media-card.selected {{
-    border-color: {fg};
-    background-color: {accent_soft};
+    border-color: {sel_border};
+    background-color: {fg_tile_sel};
 }}
 
 .media-progress trough {{
@@ -1028,8 +1079,26 @@ window, .vim-shell-root {{
     color: {fg_muted};
 }}
 
+/* Footer key hints rendered as keycaps */
+.keycap {{
+    background-color: {surface};
+    color: {fg};
+    border: 1px solid {fg_border};
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    padding: 0 6px;
+    font-size: 10px;
+    font-weight: 800;
+    min-width: 12px;
+}}
+
 .status-message {{
     color: {accent2};
+    font-weight: 700;
+}}
+
+.status-busy {{
+    color: {fg};
     font-weight: 700;
 }}
 
@@ -1039,9 +1108,24 @@ window, .vim-shell-root {{
 }}
 
 .empty-state {{
+    padding: 48px 24px;
+}}
+
+.empty-icon {{
+    font-size: 34px;
     color: {fg_muted};
-    font-size: 14px;
-    padding: 48px;
+    opacity: 0.6;
+}}
+
+.empty-title {{
+    font-size: 15px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.empty-hint {{
+    font-size: 12px;
+    color: {fg_muted};
 }}
 "#,
         bg = p.bg,
@@ -1083,4 +1167,34 @@ pub fn run_theme_hook(config: &Config, theme: &NamedTheme) {
         .replace("{accent2}", &p.accent2);
 
     let _ = Command::new("sh").arg("-c").arg(cmd).spawn();
+}
+
+/// CSS `font-family` list for the configured font.
+///
+/// Plain "<X> Nerd Font" draws icons wider than their advance, so glyphs spill to the right and
+/// look off-centre (and crowd the text after them). The "Propo" variant gives each icon its real
+/// width, with identical letters, so it is preferred when installed; otherwise the configured
+/// font is used as before.
+fn font_stack(font: &str) -> String {
+    let font = font.trim().trim_matches('"');
+    if font.ends_with("Nerd Font") {
+        format!("\"{font} Propo\", \"{font}\"")
+    } else {
+        format!("\"{font}\"")
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::font_stack;
+
+    #[test]
+    fn prefers_propo_variant_for_nerd_fonts() {
+        assert_eq!(
+            font_stack("JetBrainsMono Nerd Font"),
+            "\"JetBrainsMono Nerd Font Propo\", \"JetBrainsMono Nerd Font\""
+        );
+        assert_eq!(font_stack("JetBrainsMono Nerd Font Mono"), "\"JetBrainsMono Nerd Font Mono\"");
+        assert_eq!(font_stack("Inter"), "\"Inter\"");
+    }
 }

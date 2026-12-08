@@ -34,6 +34,11 @@ impl CommandModule for WallpaperModule {
         ModuleViewMode::ThumbnailGrid
     }
 
+    /// Three wide cards per row: previews are big enough to actually judge a wallpaper.
+    fn grid_columns(&self) -> Option<usize> {
+        Some(3)
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("h/j/k/l", "navigate"),
@@ -75,7 +80,7 @@ impl CommandModule for WallpaperModule {
             let mut item = ModuleItem::new(format!("wp:{}", wp.id), wp.name.clone())
                 .with_subtitle(format!("{} · {kind}", wp.pack))
                 .with_icon(if wp.has_animation() { "󰿎" } else { "󰋩" })
-                .with_preview(wp.preview_path().cloned())
+                .with_preview(wp.preview_path().or(wp.video_path.as_ref()).cloned())
                 .with_search(format!("{} {} {} {kind}", wp.name, wp.pack, wp.id))
                 .with_meta("wp_id", wp.id.clone());
 

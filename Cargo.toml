@@ -1,5 +1,5 @@
 [package]
-name = "vim-shell"
+name = "laishell"
 version = "0.1.0"
 edition = "2021"
 description = "An extensible Vim-keybind desktop shell and configurable top bar for Hyprland"

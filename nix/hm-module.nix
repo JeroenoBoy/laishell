@@ -7,31 +7,34 @@
 }:
 
 let
-  cfg = config.programs.vim-shell;
+  cfg = config.programs.laishell;
   yamlFormat = pkgs.formats.yaml { };
 in
 {
-  options.programs.vim-shell = {
-    enable = lib.mkEnableOption "vim-shell, an extensible Vim-keybind desktop shell for Hyprland";
+  # `programs.vim-shell.*` (the old name) keeps working, with a rename warning.
+  imports = [ (lib.mkRenamedOptionModule [ "programs" "vim-shell" ] [ "programs" "laishell" ]) ];
+
+  options.programs.laishell = {
+    enable = lib.mkEnableOption "LaiShell, an extensible Vim-keybind desktop shell for Hyprland";
 
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "vim-shell.packages.\${pkgs.stdenv.hostPlatform.system}.default";
-      description = "The vim-shell package to install.";
+      defaultText = lib.literalExpression "laishell.packages.\${pkgs.stdenv.hostPlatform.system}.default";
+      description = "The LaiShell package to install.";
     };
 
     autostart = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Whether to start the vim-shell daemon automatically with Hyprland via a systemd user service.";
+      description = "Whether to start the laishell daemon automatically with Hyprland via a systemd user service.";
     };
 
     settings = lib.mkOption {
       type = yamlFormat.type;
       default = { };
       description = ''
-        Configuration written as portable YAML to `~/.config/vim-shell/config.yaml`.
+        Configuration written as portable YAML to `~/.config/laishell/config.yaml`.
         Because the binary reads standard YAML, the generated file can also be copied
         directly to any non-NixOS Linux system.
       '';
@@ -75,24 +78,24 @@ in
     extraCss = lib.mkOption {
       type = lib.types.lines;
       default = "";
-      description = "Additional GTK4 CSS appended to ~/.config/vim-shell/custom.css after the active theme.";
+      description = "Additional GTK4 CSS appended to ~/.config/laishell/custom.css after the active theme.";
     };
   };
 
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
 
-    xdg.configFile."vim-shell/config.yaml" = lib.mkIf (cfg.settings != { }) {
-      source = yamlFormat.generate "vim-shell-config.yaml" cfg.settings;
+    xdg.configFile."laishell/config.yaml" = lib.mkIf (cfg.settings != { }) {
+      source = yamlFormat.generate "laishell-config.yaml" cfg.settings;
     };
 
-    xdg.configFile."vim-shell/custom.css" = lib.mkIf (cfg.extraCss != "") {
+    xdg.configFile."laishell/custom.css" = lib.mkIf (cfg.extraCss != "") {
       text = cfg.extraCss;
     };
 
-    systemd.user.services.vim-shell = lib.mkIf cfg.autostart {
+    systemd.user.services.laishell = lib.mkIf cfg.autostart {
       Unit = {
-        Description = "vim-shell daemon (Hyprland top bar & Vim command overlay)";
+        Description = "laishell daemon (Hyprland top bar & Vim command overlay)";
         PartOf = [ "graphical-session.target" ];
         After = [ "graphical-session.target" ];
         ConditionEnvironment = "HYPRLAND_INSTANCE_SIGNATURE";

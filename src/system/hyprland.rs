@@ -62,6 +62,8 @@ pub enum HyprEvent {
     WorkspacesChanged,
     ActiveWindowChanged(String),
     MonitorsChanged,
+    /// Hyprland reloaded its config: monitor rules (mirroring, enable/disable) may have changed.
+    ConfigReloaded,
 }
 
 pub fn list_workspaces() -> Vec<HyprWorkspace> {
@@ -135,6 +137,71 @@ pub fn switch_workspace(id: i32) -> Result<(), String> {
     lua_then_legacy(&["eval", &lua], &["dispatch", "workspace", &id])
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct HyprClientWorkspace {
+    pub id: i32,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// One open window, as reported by `hyprctl clients -j`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HyprClient {
+    pub address: String,
+    #[serde(default = "default_true")]
+    pub mapped: bool,
+    pub workspace: HyprClientWorkspace,
+    #[serde(default)]
+    pub floating: bool,
+    #[serde(default)]
+    pub class: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub initial_class: String,
+    #[serde(default)]
+    pub pid: i64,
+    #[serde(default)]
+    pub xwayland: bool,
+    #[serde(default)]
+    pub fullscreen: u8,
+    /// 0 = the focused window, 1 = the one before it, and so on (-1 = never focused).
+    #[serde(default = "default_history")]
+    pub focus_history_id: i32,
+}
+
+fn default_history() -> i32 {
+    -1
+}
+
+/// Every mapped window, most recently focused first (never-focused windows last).
+pub fn list_clients() -> Vec<HyprClient> {
+    let Ok(out) = run_cmd("hyprctl", &["clients", "-j"]) else {
+        return Vec::new();
+    };
+    let mut list: Vec<HyprClient> = serde_json::from_str(&out).unwrap_or_default();
+    list.retain(|c| c.mapped && !c.address.is_empty());
+    list.sort_by_key(|c| {
+        if c.focus_history_id < 0 {
+            i32::MAX
+        } else {
+            c.focus_history_id
+        }
+    });
+    list
+}
+
+/// Focuses a window by its `0x…` address, switching to its workspace (and group tab) if needed.
+pub fn focus_window(address: &str) -> Result<(), String> {
+    let target = format!("address:{address}");
+    let lua = format!(
+        "hl.dispatch(hl.dsp.focus({{ window = {} }}))",
+        lua_str(&target)
+    );
+    lua_then_legacy(&["eval", &lua], &["dispatch", "focuswindow", &target])
+}
+
 pub fn list_monitors() -> Vec<HyprMonitor> {
     let Ok(out) = run_cmd("hyprctl", &["monitors", "all", "-j"]) else {
         return Vec::new();
@@ -142,6 +209,39 @@ pub fn list_monitors() -> Vec<HyprMonitor> {
     let mut monitors: Vec<HyprMonitor> = serde_json::from_str(&out).unwrap_or_default();
     monitors.sort_by_key(|m| m.id);
     monitors
+}
+
+impl HyprMonitor {
+    /// Whether this output shows another monitor's picture (`mirrorOf` is that monitor's id).
+    pub fn is_mirror(&self) -> bool {
+        let m = self.mirror_of.trim();
+        !m.is_empty() && m != "none" && m != "-1"
+    }
+}
+
+impl HyprMonitor {
+    /// Name of the monitor this one mirrors. Hyprland reports the source's id (older versions:
+    /// its name), so both are matched against `monitors`.
+    pub fn mirror_source_name(&self, monitors: &[HyprMonitor]) -> Option<String> {
+        if !self.is_mirror() {
+            return None;
+        }
+        let key = self.mirror_of.trim();
+        monitors
+            .iter()
+            .find(|m| m.id.to_string() == key || m.name == key)
+            .map(|m| m.name.clone())
+            .or_else(|| Some(key.to_string()))
+    }
+}
+
+/// Connector names of outputs that currently mirror another monitor. Empty outside Hyprland.
+pub fn mirroring_outputs() -> Vec<String> {
+    list_monitors()
+        .into_iter()
+        .filter(HyprMonitor::is_mirror)
+        .map(|m| m.name)
+        .collect()
 }
 
 /// Converts a legacy monitor rule (`name,mode,pos,scale[,transform,N][,mirror,X]` or `name,disable`)
@@ -241,7 +341,7 @@ pub fn spawn_event_listener(tx: async_channel::Sender<HyprEvent>) {
     };
 
     let _ = std::thread::Builder::new()
-        .name("vim-shell-hypr-events".to_string())
+        .name("laishell-hypr-events".to_string())
         .spawn(move || {
             let Ok(stream) = UnixStream::connect(&sock_path) else {
                 return;
@@ -271,6 +371,7 @@ pub fn spawn_event_listener(tx: async_channel::Sender<HyprEvent>) {
                             .to_string();
                         Some(HyprEvent::ActiveWindowChanged(title))
                     }
+                    "configreloaded" => Some(HyprEvent::ConfigReloaded),
                     "monitoradded" | "monitorremoved" | "monitoraddedv2" => {
                         Some(HyprEvent::MonitorsChanged)
                     }
@@ -283,4 +384,48 @@ pub fn spawn_event_listener(tx: async_channel::Sender<HyprEvent>) {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor(name: &str, mirror_of: &str) -> HyprMonitor {
+        serde_json::from_value(serde_json::json!({
+            "id": 0, "name": name, "width": 1920, "height": 1080, "refreshRate": 60.0,
+            "x": 0, "y": 0, "scale": 1.0, "mirrorOf": mirror_of,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn mirror_detection_matches_hyprctl_output() {
+        // `hyprctl monitors -j` reports the source monitor's id, or "none".
+        assert!(monitor("DP-3", "0").is_mirror());
+        assert!(!monitor("eDP-1", "none").is_mirror());
+        assert!(!monitor("eDP-1", "").is_mirror());
+        assert!(!monitor("eDP-1", "-1").is_mirror());
+    }
+}
+
+#[cfg(test)]
+mod mirror_source_tests {
+    use super::*;
+
+    #[test]
+    fn mirror_source_resolves_id_to_name() {
+        let mk = |id: i32, name: &str, mirror: &str| -> HyprMonitor {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": name, "width": 1920, "height": 1080, "refreshRate": 60.0,
+                "x": 0, "y": 0, "scale": 1.0, "mirrorOf": mirror,
+            }))
+            .unwrap()
+        };
+        let mons = vec![mk(0, "eDP-1", "none"), mk(1, "DP-3", "0")];
+        assert_eq!(mons[1].mirror_source_name(&mons).as_deref(), Some("eDP-1"));
+        assert_eq!(mons[0].mirror_source_name(&mons), None);
+        // Older Hyprland: the source's name instead of its id.
+        let old = vec![mk(0, "eDP-1", "none"), mk(1, "DP-3", "eDP-1")];
+        assert_eq!(old[1].mirror_source_name(&old).as_deref(), Some("eDP-1"));
+    }
 }

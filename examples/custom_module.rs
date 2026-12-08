@@ -1,11 +1,11 @@
-//! Example demonstrating how to extend `vim-shell` with a compiled Rust `CommandModule`.
+//! Example demonstrating how to extend LaiShell with a compiled Rust `CommandModule`.
 //!
 //! Run with:
 //! ```bash
 //! cargo run --example custom_module
 //! ```
 
-use vim_shell::{
+use laishell::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
 
@@ -67,10 +67,10 @@ impl CommandModule for PomodoroModule {
             _ => return ModuleOutcome::Stay(None),
         };
         let cmd = format!(
-            "sh -c 'sleep {seconds} && notify-send \"vim-shell\" \"{} finished!\"'",
+            "sh -c 'sleep {seconds} && notify-send \"LaiShell\" \"{} finished!\"'",
             item.title
         );
-        match vim_shell::system::spawn_shell_detached(&cmd) {
+        match laishell::system::spawn_shell_detached(&cmd) {
             Ok(()) => ModuleOutcome::Close(Some(format!("Started {}", item.title))),
             Err(e) => ModuleOutcome::Error(e),
         }
@@ -78,12 +78,12 @@ impl CommandModule for PomodoroModule {
 }
 
 fn main() {
-    if let Err(err) = vim_shell::run_daemon(
+    if let Err(err) = laishell::run_daemon(
         None,
         Some(Box::new(|registry| {
             registry.register(Box::new(PomodoroModule));
         })),
     ) {
-        eprintln!("vim-shell custom example error: {err}");
+        eprintln!("laishell custom example error: {err}");
     }
 }

@@ -112,6 +112,7 @@ impl CommandModule for AppsModule {
                     terminal: item.meta.get("terminal").map(|s| s == "true").unwrap_or(false),
                     keywords: Vec::new(),
                     categories: Vec::new(),
+                    wm_class: None,
                 };
                 match launch_app(&app, &ctx.config.terminal) {
                     Ok(()) => {

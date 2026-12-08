@@ -10,10 +10,12 @@ pub mod power;
 pub mod theme;
 pub mod wallpaper;
 pub mod wifi;
+pub mod windows;
 
 use crate::config::{Config, RuntimeState};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeStyle {
@@ -117,6 +119,12 @@ impl ModuleItem {
         self
     }
 
+    /// Groups the item under a heading. List and compact-grid views draw a heading
+    /// whenever consecutive items change section (headings are hidden while filtering).
+    pub fn with_section(self, name: impl Into<String>) -> Self {
+        self.with_meta("section", name)
+    }
+
     pub fn with_meta(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
         self.meta.insert(key.into(), val.into());
         self
@@ -188,11 +196,28 @@ pub trait CommandModule: Send + Sync {
     fn view_mode(&self) -> ModuleViewMode {
         ModuleViewMode::List
     }
+    /// Overrides the column count of a grid view (e.g. a wallpaper grid with fewer, larger cards).
+    fn grid_columns(&self) -> Option<usize> {
+        None
+    }
+    /// Caps the content column width for modules that read better narrow (e.g. a short menu).
+    fn max_content_width(&self) -> Option<i32> {
+        None
+    }
     fn auto_filter(&self, _config: &Config) -> bool {
         false
     }
     /// Optional cap on how many filtered results are kept (for very large item sources).
     fn max_results(&self) -> Option<usize> {
+        None
+    }
+    /// Optional cap applied only while searching (e.g. a broad emoji query matching thousands).
+    fn max_search_results(&self) -> Option<usize> {
+        None
+    }
+    /// Large item sources can return a prebuilt, shared list instead of building one per open.
+    /// When this returns `Some`, [`items`](Self::items) is not called.
+    fn shared_items(&self, _ctx: &ModuleContext<'_>) -> Option<Arc<Vec<ModuleItem>>> {
         None
     }
     /// Called when the module is freshly opened (resets any nested subview state).
@@ -221,6 +246,17 @@ pub trait CommandModule: Send + Sync {
         action: ItemAction,
         ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome;
+
+    /// For actions that block for a while (connecting to a network…): a short message shown in
+    /// the statusline *before* the action runs, so the overlay doesn't look frozen.
+    fn busy_message(&self, _item: Option<&ModuleItem>, _action: ItemAction) -> Option<String> {
+        None
+    }
+
+    /// Like [`busy_message`](Self::busy_message), for submitting a prompt (e.g. a Wi-Fi password).
+    fn busy_prompt_message(&self, _context_id: &str) -> Option<String> {
+        None
+    }
 
     fn submit_prompt(
         &self,
@@ -259,6 +295,7 @@ impl ModuleRegistry {
         reg.register(Box::new(theme::ThemeModule));
         reg.register(Box::new(emoji::EmojiModule));
         reg.register(Box::new(files::FilesModule::new(config)));
+        reg.register(Box::new(windows::WindowsModule));
         reg.register(Box::new(power::PowerModule));
 
         for custom_cfg in &config.custom_modules {

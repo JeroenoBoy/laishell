@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 /// Most files kept in the index (newest first).
 const INDEX_LIMIT: usize = 60_000;
 /// Most results shown/kept for one query, to keep the overlay snappy.
-const RESULT_LIMIT: usize = 300;
+const RESULT_LIMIT: usize = 120;
 const REINDEX_AFTER: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
@@ -20,7 +20,8 @@ struct Entry {
 
 #[derive(Default)]
 struct FileIndex {
-    entries: Vec<Entry>,
+    /// List items, built on the indexing thread so opening the finder costs nothing.
+    items: Arc<Vec<ModuleItem>>,
     updated: Option<Instant>,
     scanning: bool,
 }
@@ -74,9 +75,9 @@ impl FilesModule {
         let index = Arc::clone(&self.index);
         let roots = self.roots.clone();
         std::thread::spawn(move || {
-            let entries = scan(&roots);
+            let items = Arc::new(build_items(&scan(&roots)));
             if let Ok(mut idx) = index.lock() {
-                idx.entries = entries;
+                idx.items = items;
                 idx.updated = Some(Instant::now());
                 idx.scanning = false;
             }
@@ -118,6 +119,41 @@ fn scan(roots: &[String]) -> Vec<Entry> {
     rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     rows.truncate(INDEX_LIMIT);
     rows.into_iter().map(|(_, e)| e).collect()
+}
+
+fn build_items(entries: &[Entry]) -> Vec<ModuleItem> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    entries
+        .iter()
+        .map(|e| {
+            let (dir, name) = e.path.rsplit_once('/').unwrap_or(("", &e.path));
+            let shown_dir = if !home.is_empty() && dir.starts_with(&home) {
+                format!("~{}", &dir[home.len()..])
+            } else {
+                dir.to_string()
+            };
+            // Shorter paths (fewer/shorter components) rank higher among equal matches
+            let depth = e.path.matches('/').count() as i32;
+            let bias = -(e.path.len() as i32 / 3 + depth * 6).min(120);
+            let mut item = ModuleItem::new(
+                e.path.clone(),
+                if e.is_dir {
+                    format!("{name}/")
+                } else {
+                    name.to_string()
+                },
+            )
+            .with_subtitle(shown_dir)
+            .with_icon(glyph_for(e))
+            .with_search(format!("{name} {}", e.path))
+            .with_meta("rank", bias.to_string())
+            .with_meta("path", e.path.clone());
+            if e.is_dir {
+                item = item.with_badge("Folder", BadgeStyle::Normal);
+            }
+            item
+        })
+        .collect()
 }
 
 fn shell_quote(s: &str) -> String {
@@ -205,7 +241,7 @@ impl CommandModule for FilesModule {
         ]
     }
 
-    fn items(&self, _ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
+    fn shared_items(&self, _ctx: &ModuleContext<'_>) -> Option<Arc<Vec<ModuleItem>>> {
         // Wait briefly for the very first index to finish.
         for _ in 0..40 {
             let ready = self
@@ -218,48 +254,19 @@ impl CommandModule for FilesModule {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let Ok(idx) = self.index.lock() else {
-            return Vec::new();
-        };
-        let home = std::env::var("HOME").unwrap_or_default();
-        let items: Vec<ModuleItem> = idx
-            .entries
-            .iter()
-            .map(|e| {
-                let (dir, name) = e.path.rsplit_once('/').unwrap_or(("", &e.path));
-                let shown_dir = if !home.is_empty() && dir.starts_with(&home) {
-                    format!("~{}", &dir[home.len()..])
-                } else {
-                    dir.to_string()
-                };
-                // Shorter paths (fewer/shorter components) rank higher among equal matches
-                let depth = e.path.matches('/').count() as i32;
-                let bias = -(e.path.len() as i32 / 3 + depth * 6).min(120);
-                let mut item = ModuleItem::new(
-                    e.path.clone(),
-                    if e.is_dir {
-                        format!("{name}/")
-                    } else {
-                        name.to_string()
-                    },
-                )
-                .with_subtitle(shown_dir)
-                .with_icon(glyph_for(e))
-                .with_search(format!("{name} {}", e.path))
-                .with_meta("rank", bias.to_string())
-                .with_meta("path", e.path.clone());
-                if e.is_dir {
-                    item = item.with_badge("Folder", BadgeStyle::Accent);
-                }
-                item
-            })
-            .collect();
-        if items.is_empty() && idx.scanning {
-            return vec![ModuleItem::new("__indexing", "Indexing files…")
-                .with_subtitle("Press r in a moment to refresh")
-                .with_icon("󰑓")];
+        let idx = self.index.lock().ok()?;
+        if idx.items.is_empty() && idx.scanning {
+            return Some(Arc::new(vec![ModuleItem::new("__indexing", "Indexing files…")
+                .with_subtitle("This takes a few seconds the first time · press r to refresh")
+                .with_icon("󰑓")]));
         }
-        items
+        Some(Arc::clone(&idx.items))
+    }
+
+    fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
+        self.shared_items(ctx)
+            .map(|items| items.as_ref().clone())
+            .unwrap_or_default()
     }
 
     fn activate(

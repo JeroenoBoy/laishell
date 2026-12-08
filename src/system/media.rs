@@ -54,7 +54,7 @@ fn art_cache_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("vim-shell").join("media-art")
+    base.join("laishell").join("media-art")
 }
 
 /// Resolves an MPRIS `artUrl` (`file://…` or `http(s)://…`) to a local file, downloading if needed.

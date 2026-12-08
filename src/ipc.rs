@@ -45,18 +45,18 @@ impl IpcResponse {
 pub fn socket_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
         if !runtime_dir.is_empty() {
-            return PathBuf::from(runtime_dir).join("vim-shell.sock");
+            return PathBuf::from(runtime_dir).join("laishell.sock");
         }
     }
     let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-    PathBuf::from(format!("/tmp/vim-shell-{user}.sock"))
+    PathBuf::from(format!("/tmp/laishell-{user}.sock"))
 }
 
 pub fn send_request(req: &IpcRequest) -> Result<IpcResponse, String> {
     let path = socket_path();
     let mut stream = UnixStream::connect(&path).map_err(|e| {
         format!(
-            "Could not connect to vim-shell daemon at {}: {e}\nStart it with: vim-shell daemon",
+            "Could not connect to laishell daemon at {}: {e}\nStart it with: laishell daemon",
             path.display()
         )
     })?;
@@ -91,7 +91,7 @@ pub fn spawn_server(tx: async_channel::Sender<IpcRequest>) -> Result<(), String>
         // Check if another daemon is actually listening before removing stale socket
         if UnixStream::connect(&path).is_ok() {
             return Err(format!(
-                "vim-shell daemon is already running (socket active at {})",
+                "laishell daemon is already running (socket active at {})",
                 path.display()
             ));
         }
@@ -102,7 +102,7 @@ pub fn spawn_server(tx: async_channel::Sender<IpcRequest>) -> Result<(), String>
         .map_err(|e| format!("Failed to bind IPC socket {}: {e}", path.display()))?;
 
     std::thread::Builder::new()
-        .name("vim-shell-ipc".to_string())
+        .name("laishell-ipc".to_string())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
                 let tx = tx.clone();

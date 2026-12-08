@@ -15,8 +15,6 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -31,6 +29,8 @@ pub enum OverlaySignal {
     ApplyTheme(String),
     ReloadConfig,
     VisibilityChanged(bool),
+    /// A monitor setting changed (mirror, enable/disable, layout…): the bars need refitting.
+    DisplayChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +77,8 @@ pub struct CommandOverlay {
     /// Player ids in the order the cards were first shown; kept until the overlay closes.
     media_order: RefCell<Vec<String>>,
     media_polling: Cell<bool>,
-    hints_label: gtk4::Label,
+    hints_box: gtk4::Box,
+    last_hints: RefCell<Vec<(String, String)>>,
     status_label: gtk4::Label,
 
     /// One widget per selectable position (calc banner, tile, row, card, completion).
@@ -85,7 +86,13 @@ pub struct CommandOverlay {
     body_key: RefCell<Option<BodyKey>>,
     body_dirty: Cell<bool>,
     rendered_sel: Cell<Option<usize>>,
+    /// A slow module action is queued (its "Connecting…" message is on screen).
+    busy: Cell<bool>,
+    /// The statusline shows a progress message rather than a result.
+    status_busy: Cell<bool>,
     scroll_tick_active: Cell<bool>,
+    /// Width of the centred content column (from the overlay's monitor), set on every show.
+    content_width: Cell<i32>,
 
     vim: VimState,
     visible: bool,
@@ -109,7 +116,7 @@ impl CommandOverlay {
 
         // Full-screen overlay: covers every edge and ignores other surfaces' exclusive zones (the bar).
         window.init_layer_shell();
-        window.set_namespace(Some("vim-shell-overlay"));
+        window.set_namespace(Some("laishell-overlay"));
         window.set_layer(Layer::Overlay);
         window.set_keyboard_mode(KeyboardMode::Exclusive);
         window.set_exclusive_zone(-1);
@@ -138,12 +145,16 @@ impl CommandOverlay {
 
         let mode_badge = gtk4::Label::new(Some("LEADER"));
         mode_badge.add_css_class("mode-badge");
+        // Keep the badge a compact pill instead of stretching to the search pill's height.
+        mode_badge.set_valign(gtk4::Align::Center);
 
         let breadcrumb = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         breadcrumb.add_css_class("header-breadcrumb");
+        breadcrumb.set_valign(gtk4::Align::Center);
 
         let count_label = gtk4::Label::new(None);
         count_label.add_css_class("header-count");
+        count_label.set_valign(gtk4::Align::Center);
 
         topbar_start.append(&mode_badge);
         topbar_start.append(&breadcrumb);
@@ -210,18 +221,18 @@ impl CommandOverlay {
         let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
         footer.add_css_class("overlay-statusline");
 
-        let hints_label = gtk4::Label::new(None);
-        hints_label.add_css_class("status-hints");
-        hints_label.set_hexpand(true);
-        hints_label.set_xalign(0.0);
-        hints_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let hints_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+        hints_box.add_css_class("status-hints-box");
+        hints_box.set_hexpand(true);
+        hints_box.set_halign(gtk4::Align::Start);
+        hints_box.set_overflow(gtk4::Overflow::Hidden);
 
         let status_label = gtk4::Label::new(None);
         status_label.add_css_class("status-message");
         status_label.set_xalign(1.0);
         status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-        footer.append(&hints_label);
+        footer.append(&hints_box);
         footer.append(&status_label);
 
         panel.append(&topbar);
@@ -252,13 +263,17 @@ impl CommandOverlay {
             media_focus: Cell::new(None),
             media_order: RefCell::new(Vec::new()),
             media_polling: Cell::new(false),
-            hints_label,
+            hints_box,
+            last_hints: RefCell::new(Vec::new()),
             status_label,
             item_widgets: RefCell::new(Vec::new()),
             body_key: RefCell::new(None),
             body_dirty: Cell::new(true),
             rendered_sel: Cell::new(None),
+            busy: Cell::new(false),
+            status_busy: Cell::new(false),
             scroll_tick_active: Cell::new(false),
+            content_width: Cell::new(content_w),
             vim: VimState::default(),
             visible: false,
             config,
@@ -332,9 +347,40 @@ impl CommandOverlay {
         crate::vim::set_wallpaper_names(names);
     }
 
-    fn apply_content_width(&self) {
+    /// Configured launcher columns, or as many as fit the current content width.
+    fn app_grid_columns(&self) -> usize {
+        match self.config.vim.app_grid_columns {
+            0 => auto_app_columns(self.content_width.get()),
+            n => n as usize,
+        }
+    }
+
+    fn apply_content_width(&mut self) {
         let w = compute_content_width(&self.config);
-        self.body.set_size_request(w, -1);
+        self.content_width.set(w);
+        // The monitor may have changed since the items were loaded: refit the launcher grid.
+        let refit = self
+            .vim
+            .active_module_id
+            .as_deref()
+            .and_then(|id| self.registry.by_id(id))
+            .is_some_and(|m| {
+                m.view_mode() == ModuleViewMode::IconGrid
+                    && m.grid_columns().is_none()
+                    && !(m.id() == "apps" && !self.config.vim.apps_grid)
+            });
+        if refit {
+            self.vim.grid_columns = self.app_grid_columns();
+        }
+        // Short menus (power) ask for a narrower column; the top bar keeps the full width.
+        let module_cap = self
+            .vim
+            .active_module_id
+            .as_deref()
+            .and_then(|id| self.registry.by_id(id))
+            .and_then(|m| m.max_content_width());
+        self.body
+            .set_size_request(module_cap.map_or(w, |cap| w.min(cap.max(320))), -1);
         let pill_w = (w - 160).clamp(380, 620);
         self.search_pill.set_size_request(pill_w, -1);
         self.calc_slot.set_size_request(pill_w, -1);
@@ -493,18 +539,25 @@ impl CommandOverlay {
             view_mode = ModuleViewMode::List;
         }
         self.vim.grid_columns = match view_mode {
-            ModuleViewMode::IconGrid => self.config.vim.app_grid_columns.max(1) as usize,
+            ModuleViewMode::List => 1,
+            _ if module.grid_columns().is_some() => module.grid_columns().unwrap_or(1).max(1),
+            ModuleViewMode::IconGrid => self.app_grid_columns(),
             ModuleViewMode::CompactGrid => COMPACT_GRID_COLUMNS,
             ModuleViewMode::ThumbnailGrid => THUMBNAIL_GRID_COLUMNS,
-            ModuleViewMode::List => 1,
         };
         self.vim.max_results = module.max_results();
+        self.vim.max_search_results = module.max_search_results();
         let ctx = ModuleContext {
             config: &self.config,
             state: &mut self.state,
         };
-        let items = module.items(&ctx);
-        self.vim.set_items(items, view_mode);
+        match module.shared_items(&ctx) {
+            Some(shared) => self.vim.set_shared_items(shared, view_mode),
+            None => {
+                let items = module.items(&ctx);
+                self.vim.set_items(items, view_mode);
+            }
+        }
         self.body_dirty.set(true);
     }
 
@@ -581,15 +634,29 @@ impl CommandOverlay {
                 self.trigger_module_action(action, self_rc);
             }
             VimEffect::SubmitPrompt { context_id, input } => {
-                if let Some(mod_id) = self.vim.active_module_id.clone() {
-                    if let Some(module) = self.registry.by_id(&mod_id) {
+                let Some(mod_id) = self.vim.active_module_id.clone() else {
+                    return;
+                };
+                let busy = if input.is_empty() {
+                    None
+                } else {
+                    self.registry
+                        .by_id(&mod_id)
+                        .and_then(|m| m.busy_prompt_message(&context_id))
+                };
+                let job = move |this: &mut Self, rc: &Rc<RefCell<Self>>| {
+                    if let Some(module) = this.registry.by_id(&mod_id) {
                         let mut ctx = ModuleContext {
-                            config: &self.config,
-                            state: &mut self.state,
+                            config: &this.config,
+                            state: &mut this.state,
                         };
                         let outcome = module.submit_prompt(&context_id, &input, &mut ctx);
-                        self.handle_outcome(outcome, self_rc);
+                        this.handle_outcome(outcome, rc);
                     }
+                };
+                match busy {
+                    Some(msg) => self.run_after_busy(msg, self_rc, job),
+                    None => job(self, self_rc),
                 }
             }
             VimEffect::ConfirmAction { action_id } => {
@@ -601,6 +668,9 @@ impl CommandOverlay {
                         };
                         let outcome = module.confirm(&action_id, &mut ctx);
                         self.handle_outcome(outcome, self_rc);
+                        if mod_id == "display" {
+                            self.notify_display_changed();
+                        }
                     }
                 }
             }
@@ -610,13 +680,61 @@ impl CommandOverlay {
         }
     }
 
+    /// Shows `msg` in the statusline, lets GTK paint it, then runs `job` (which may block, e.g.
+    /// `nmcli` connecting). Further actions are ignored until the job has started.
+    fn run_after_busy(
+        &mut self,
+        msg: String,
+        self_rc: &Rc<RefCell<Self>>,
+        job: impl FnOnce(&mut Self, &Rc<RefCell<Self>>) + 'static,
+    ) {
+        self.busy.set(true);
+        self.status_busy.set(true);
+        self.vim.set_status(msg, false);
+        self.render(self_rc);
+        let ov = Rc::clone(self_rc);
+        // A short delay (rather than idle) so the frame with the message is actually presented.
+        glib::timeout_add_local_once(Duration::from_millis(40), move || {
+            let mut this = ov.borrow_mut();
+            this.busy.set(false);
+            this.status_busy.set(false);
+            this.vim.clear_status();
+            job(&mut this, &ov);
+            if this.visible {
+                this.render(&ov);
+            }
+        });
+    }
+
     fn trigger_module_action(&mut self, action: ItemAction, self_rc: &Rc<RefCell<Self>>) {
+        if self.busy.get() {
+            return;
+        }
         let Some(mod_id) = self.vim.active_module_id.clone() else {
             return;
         };
-        let depth_before = self.view_depth(&mod_id);
         let selected_item = self.vim.selected_item().cloned();
-        let outcome = if let Some(module) = self.registry.by_id(&mod_id) {
+        let busy = self
+            .registry
+            .by_id(&mod_id)
+            .and_then(|m| m.busy_message(selected_item.as_ref(), action));
+        match busy {
+            Some(msg) => self.run_after_busy(msg, self_rc, move |this, rc| {
+                this.run_module_action(&mod_id, action, selected_item, rc);
+            }),
+            None => self.run_module_action(&mod_id, action, selected_item, self_rc),
+        }
+    }
+
+    fn run_module_action(
+        &mut self,
+        mod_id: &str,
+        action: ItemAction,
+        selected_item: Option<ModuleItem>,
+        self_rc: &Rc<RefCell<Self>>,
+    ) {
+        let depth_before = self.view_depth(mod_id);
+        let outcome = if let Some(module) = self.registry.by_id(mod_id) {
             let mut ctx = ModuleContext {
                 config: &self.config,
                 state: &mut self.state,
@@ -626,8 +744,11 @@ impl CommandOverlay {
             return;
         };
         self.handle_outcome(outcome, self_rc);
+        if mod_id == "display" {
+            self.notify_display_changed();
+        }
         // Entering a nested view: remember which item we came from for the way back
-        let depth_after = self.view_depth(&mod_id);
+        let depth_after = self.view_depth(mod_id);
         if depth_after > depth_before {
             if let Some(item) = selected_item {
                 self.nav_stack.borrow_mut().push(item.id);
@@ -711,6 +832,13 @@ impl CommandOverlay {
         }
     }
 
+    /// Asks the daemon to refit the bars after a monitor change (mirroring an output does not
+    /// always emit a Hyprland hotplug event). Cheap when nothing changed: the bar manager only
+    /// rebuilds if the set of monitors that should have a bar differs.
+    fn notify_display_changed(&self) {
+        let _ = self.signal_tx.send_blocking(OverlaySignal::DisplayChanged);
+    }
+
     fn finish_ex_result(
         &mut self,
         res: Result<String, String>,
@@ -718,7 +846,12 @@ impl CommandOverlay {
         self_rc: &Rc<RefCell<Self>>,
     ) {
         match res {
-            Ok(msg) => self.vim.set_status(msg, false),
+            Ok(msg) => {
+                self.vim.set_status(msg, false);
+                if refresh_module == Some("display") {
+                    self.notify_display_changed();
+                }
+            }
             Err(e) => self.vim.set_status(e, true),
         }
         if self.visible {
@@ -742,6 +875,8 @@ impl CommandOverlay {
                 }
             }
             ExCommand::Find(query) => self.open_module_query("files", &query, self_rc),
+            ExCommand::FindWindow(query) => self.open_module_query("windows", &query, self_rc),
+            ExCommand::RunApp(query) => self.open_module_query("apps", &query, self_rc),
             ExCommand::OpenLeader => self.open_leader(self_rc),
             ExCommand::OpenModule(id) => self.open_module(&id, false, self_rc),
             ExCommand::SetTheme(name) => {
@@ -829,6 +964,10 @@ impl CommandOverlay {
             }
             ExCommand::SetVrr(arg) => {
                 let res = display::set_vrr_arg(&arg);
+                self.finish_ex_result(res, Some("display"), self_rc);
+            }
+            ExCommand::StopMirroring => {
+                let res = display::stop_all_mirroring();
                 self.finish_ex_result(res, Some("display"), self_rc);
             }
             ExCommand::SetDpms { state, monitor } => {
@@ -1059,8 +1198,33 @@ impl CommandOverlay {
                 BodyKind::Ex => self.render_ex_completions(&ex_completions, self_rc),
                 BodyKind::Leader => self.render_leader_grid(self_rc),
                 BodyKind::Empty => {
-                    let empty = gtk4::Label::new(Some("No matching items"));
+                    let query = self.vim.filter_query.trim();
+                    let (title, hint) = if query.is_empty() {
+                        ("Nothing here yet", "Press r to refresh, or Esc to go back".to_string())
+                    } else if self.vim.active_module_id.as_deref() == Some("apps") {
+                        (
+                            "No apps found",
+                            format!("Nothing matches “{query}” · try a shorter name, or : for commands"),
+                        )
+                    } else {
+                        (
+                            "No results",
+                            format!("Nothing matches “{query}” · Backspace to edit, Esc to clear"),
+                        )
+                    };
+                    let empty = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
                     empty.add_css_class("empty-state");
+                    let icon = gtk4::Label::new(Some("󰍉"));
+                    icon.add_css_class("empty-icon");
+                    let title_lbl = gtk4::Label::new(Some(title));
+                    title_lbl.add_css_class("empty-title");
+                    let hint_lbl = gtk4::Label::new(Some(&hint));
+                    hint_lbl.add_css_class("empty-hint");
+                    hint_lbl.set_wrap(true);
+                    hint_lbl.set_justify(gtk4::Justification::Center);
+                    empty.append(&icon);
+                    empty.append(&title_lbl);
+                    empty.append(&hint_lbl);
                     self.content_box.append(&empty);
                 }
                 BodyKind::Items => match self.vim.view_mode {
@@ -1089,53 +1253,65 @@ impl CommandOverlay {
         }
 
         // 5. Statusline hints & transient status/error
-        let hints_text = match &self.vim.mode {
-            VimMode::Leader => {
-                "press key to open · Space / search apps · : command · q/Esc close".to_string()
+        let mut hints: Vec<(&str, &str)> = match &self.vim.mode {
+            VimMode::Leader => vec![
+                ("a–z", "open"),
+                ("Space", "search apps"),
+                (":", "command"),
+                ("Esc", "close"),
+            ],
+            VimMode::Filter if self.vim.view_mode.is_grid() => vec![
+                ("type", "search"),
+                ("↑↓←→", "move"),
+                ("Enter", "open"),
+                (":", "command"),
+                ("Esc", "back"),
+            ],
+            VimMode::Filter => vec![
+                ("type", "filter"),
+                ("↑↓", "move"),
+                ("Enter", "select"),
+                (":", "command"),
+                ("Esc", "back"),
+            ],
+            VimMode::ExCommand { .. } => vec![
+                ("Enter", "run"),
+                ("Tab", "complete"),
+                ("↑↓", "pick"),
+                ("Esc", "cancel"),
+            ],
+            VimMode::PromptInput { .. } => {
+                vec![("Enter", "submit"), ("Ctrl-u", "clear"), ("Esc", "cancel")]
             }
-            VimMode::Filter => {
-                if self.vim.view_mode.is_grid() {
-                    "type to search / calc · ↑↓←→ / Tab move · : command · Enter open · Esc clear / back"
-                        .to_string()
-                } else {
-                    "type to filter / calc · : command · Enter select · Esc clear / back"
-                        .to_string()
-                }
-            }
-            VimMode::ExCommand { .. } => {
-                "Enter execute · Tab autocomplete · ↑/↓ / Ctrl-n/p pick · Esc cancel".to_string()
-            }
-            VimMode::PromptInput { .. } => "Enter submit · Ctrl-u clear · Esc cancel".to_string(),
-            VimMode::Confirm { .. } => "y / Enter confirm · n / Esc cancel".to_string(),
-            VimMode::ModuleNormal => {
-                if let Some(m) = active_mod {
-                    m.hints()
-                        .into_iter()
-                        .map(|(k, v)| format!("{k} {v}"))
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                } else {
-                    String::new()
-                }
-            }
+            VimMode::Confirm { .. } => vec![("y / Enter", "confirm"), ("n / Esc", "cancel")],
+            VimMode::ModuleNormal => active_mod.map(|m| m.hints()).unwrap_or_default(),
         };
-        let mut hints_text = hints_text;
         if self.media_focus.get().is_some() {
-            hints_text = "players: ←/→ choose · Enter/Space play-pause · , prev · . next · [ ] seek · Esc back".to_string();
+            hints = vec![
+                ("←→", "choose player"),
+                ("Enter", "play / pause"),
+                (", .", "prev / next"),
+                ("[ ]", "seek"),
+                ("Esc", "back"),
+            ];
         } else if apps_active && !self.media_players.borrow().is_empty() {
-            hints_text.push_str(" · Ctrl-t players");
+            hints.push(("Ctrl-t", "players"));
         }
-        self.hints_label.set_text(&hints_text);
+        self.render_hints(&hints);
 
         self.status_label.remove_css_class("status-message");
         self.status_label.remove_css_class("status-error");
+        self.status_label.remove_css_class("status-busy");
         if let Some(msg) = &self.vim.status_message {
-            self.status_label.set_text(msg);
-            if self.vim.status_is_error {
-                self.status_label.add_css_class("status-error");
+            let (text, class) = if self.status_busy.get() {
+                (format!("󰔟 {msg}"), "status-busy")
+            } else if self.vim.status_is_error {
+                (msg.clone(), "status-error")
             } else {
-                self.status_label.add_css_class("status-message");
-            }
+                (msg.clone(), "status-message")
+            };
+            self.status_label.set_text(&text);
+            self.status_label.add_css_class(class);
         } else if self.vim.view_mode == ModuleViewMode::CompactGrid
             && matches!(self.vim.mode, VimMode::ModuleNormal | VimMode::Filter)
         {
@@ -1152,7 +1328,34 @@ impl CommandOverlay {
         }
     }
 
-    /// Clickable breadcrumb trail: `vim-shell › Module › Sub-view › …`.
+    /// Clickable breadcrumb trail: `LaiShell › Module › Sub-view › …`.
+    /// Footer key hints as keycap chips (`[Enter] connect  [t] Wi-Fi on/off …`).
+    fn render_hints(&self, hints: &[(&str, &str)]) {
+        let owned: Vec<(String, String)> = hints
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        if *self.last_hints.borrow() == owned {
+            return;
+        }
+        while let Some(child) = self.hints_box.first_child() {
+            self.hints_box.remove(&child);
+        }
+        for (key, desc) in &owned {
+            let pair = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+            let cap = gtk4::Label::new(Some(key));
+            cap.add_css_class("keycap");
+            cap.set_valign(gtk4::Align::Center);
+            let text = gtk4::Label::new(Some(desc));
+            text.add_css_class("status-hints");
+            text.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            pair.append(&cap);
+            pair.append(&text);
+            self.hints_box.append(&pair);
+        }
+        *self.last_hints.borrow_mut() = owned;
+    }
+
     fn render_breadcrumb(&self, self_rc: &Rc<RefCell<Self>>) {
         while let Some(child) = self.breadcrumb.first_child() {
             self.breadcrumb.remove(&child);
@@ -1171,9 +1374,9 @@ impl CommandOverlay {
         }
         let mut crumbs: Vec<(String, Option<Crumb>)> = Vec::new();
         match module {
-            None => crumbs.push(("vim-shell".to_string(), None)),
+            None => crumbs.push(("LaiShell".to_string(), None)),
             Some(m) => {
-                crumbs.push(("vim-shell".to_string(), Some(Crumb::Root)));
+                crumbs.push(("LaiShell".to_string(), Some(Crumb::Root)));
                 let suffix = m.breadcrumb_suffix();
                 let parts: Vec<String> = suffix
                     .as_deref()
@@ -1481,8 +1684,8 @@ impl CommandOverlay {
         let top = bounds.y() as f64 - MARGIN;
         let bottom = (bounds.y() + bounds.height()) as f64 + MARGIN;
         if top < adj.value() {
-            // Snap to the very top when only padding would remain above the item.
-            adj.set_value(if top < 24.0 { 0.0 } else { top });
+            // Snap to the very top when only padding or a section heading would remain above.
+            adj.set_value(if top < 48.0 { 0.0 } else { top });
         } else if bottom > adj.value() + adj.page_size() {
             adj.set_value(bottom - adj.page_size());
         }
@@ -1548,7 +1751,7 @@ impl CommandOverlay {
                 .with_icon(comp.icon.clone())
                 .with_badge(comp.category.clone(), badge_style);
 
-            let row = build_list_row(&item, is_selected);
+            let row = build_list_row(&item, is_selected, false);
             let click = gtk4::GestureClick::new();
             let ov = Rc::clone(self_rc);
             let insert_text = comp.insert_text.clone();
@@ -1594,12 +1797,16 @@ impl CommandOverlay {
             let key_lbl = gtk4::Label::new(Some(&module.key().to_string()));
             key_lbl.add_css_class("leader-key");
             key_lbl.set_valign(gtk4::Align::Center);
+            key_lbl.set_halign(gtk4::Align::Center);
 
             let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
             text_col.set_hexpand(true);
             text_col.set_valign(gtk4::Align::Center);
-            let title_lbl =
-                gtk4::Label::new(Some(&format!("{}  {}", module.icon(), module.name())));
+            let icon_lbl = gtk4::Label::new(Some(module.icon()));
+            icon_lbl.add_css_class("item-icon");
+            icon_lbl.set_valign(gtk4::Align::Center);
+
+            let title_lbl = gtk4::Label::new(Some(module.name()));
             title_lbl.add_css_class("leader-title");
             title_lbl.set_xalign(0.0);
 
@@ -1612,6 +1819,7 @@ impl CommandOverlay {
             text_col.append(&desc_lbl);
 
             card.append(&key_lbl);
+            card.append(&icon_lbl);
             card.append(&text_col);
 
             let click = gtk4::GestureClick::new();
@@ -1841,13 +2049,34 @@ impl CommandOverlay {
     }
 
     fn render_list_view(&self, self_rc: &Rc<RefCell<Self>>) {
+        // Group headings only make sense on the full list; filtered results stay flat.
+        let sectioned = self.vim.filter_query.trim().is_empty();
+        let mut last_section: Option<&str> = None;
+
         for pos in 0..self.vim.filtered_len() {
             let Some(item) = self.vim.visible_item(pos) else {
                 continue;
             };
             let is_selected = pos == self.vim.selected;
 
-            let row = build_list_row(item, is_selected);
+            if sectioned {
+                let section = item.meta.get("section").map(String::as_str);
+                if let Some(title) = section {
+                    if last_section != Some(title) {
+                        let heading = gtk4::Label::new(Some(title));
+                        heading.add_css_class("section-title");
+                        heading.add_css_class("list-section");
+                        if last_section.is_none() && pos == 0 {
+                            heading.add_css_class("first");
+                        }
+                        heading.set_xalign(0.0);
+                        self.content_box.append(&heading);
+                    }
+                }
+                last_section = section;
+            }
+
+            let row = build_list_row(item, is_selected, true);
             let click = gtk4::GestureClick::new();
             let ov = Rc::clone(self_rc);
             click.connect_released(move |_, _, _, _| {
@@ -1926,9 +2155,14 @@ impl CommandOverlay {
         grid.set_margin_top(6);
         grid.set_margin_bottom(6);
 
-        // Decoding full-size wallpapers is slow, so cards appear immediately and
-        // their pictures are filled in a few at a time while the main loop is idle.
-        let mut pending: VecDeque<(glib::WeakRef<gtk4::Picture>, PathBuf)> = VecDeque::new();
+        // Previews fill their card at 16:9: card width = column share minus gaps, padding and
+        // border (with a little slack so the scrollbar never forces a horizontal overflow).
+        let thumb_cols = self.vim.grid_columns.max(1) as i32;
+        let card_w = (self.content_width.get() - 12 * (thumb_cols - 1)) / thumb_cols;
+        let pic_w = (card_w - 28).max(160);
+        let pic_h = pic_w * 9 / 16;
+
+        // Cards appear immediately; thumbnails come from a cache filled by worker threads.
 
         for pos in header..total {
             let Some(item) = self.vim.visible_item(pos) else {
@@ -1946,14 +2180,14 @@ impl CommandOverlay {
                 card.append(&build_palette_preview(palette));
             } else if let Some(preview_path) = &item.preview_image {
                 let pic = gtk4::Picture::new();
-                pic.set_size_request(240, 135);
+                pic.set_size_request(pic_w, pic_h);
                 pic.set_content_fit(gtk4::ContentFit::Cover);
                 pic.set_can_shrink(true);
-                pending.push_back((pic.downgrade(), preview_path.clone()));
+                super::thumbs::set_thumbnail(&pic, preview_path);
                 card.append(&pic);
             } else {
                 let placeholder = gtk4::Label::new(Some(&item.icon));
-                placeholder.set_size_request(240, 135);
+                placeholder.set_size_request(pic_w, pic_h);
                 card.append(&placeholder);
             }
 
@@ -1993,26 +2227,6 @@ impl CommandOverlay {
         }
 
         self.content_box.append(&grid);
-
-        if !pending.is_empty() {
-            let queue = RefCell::new(pending);
-            glib::idle_add_local(move || {
-                let mut q = queue.borrow_mut();
-                for _ in 0..3 {
-                    let Some((weak, path)) = q.pop_front() else {
-                        return glib::ControlFlow::Break;
-                    };
-                    if let Some(pic) = weak.upgrade() {
-                        pic.set_filename(Some(&path));
-                    }
-                }
-                if q.is_empty() {
-                    glib::ControlFlow::Break
-                } else {
-                    glib::ControlFlow::Continue
-                }
-            });
-        }
     }
 }
 
@@ -2073,7 +2287,7 @@ fn build_palette_preview(palette: &str) -> gtk4::DrawingArea {
         );
         cr.set_font_size(16.0);
         cr.move_to(18.0, 28.0);
-        let _ = cr.show_text("Aa  vim-shell");
+        let _ = cr.show_text("Aa  LaiShell");
 
         // Accent swatches
         let swatches = [4usize, 5, 6, 7, 8, 3, 2];
@@ -2095,31 +2309,58 @@ fn build_palette_preview(palette: &str) -> gtk4::DrawingArea {
 
 /// Width of the centered content column inside the full-screen overlay,
 /// clamped so it never overflows smaller monitors.
-fn compute_content_width(config: &Config) -> i32 {
-    let mut w = config.vim.overlay_width.max(480);
+/// Smallest automatic content width; also what small and laptop screens get.
+const AUTO_MIN_CONTENT_WIDTH: i32 = 1120;
+/// Share of a wide monitor the automatic content column grows into.
+const AUTO_CONTENT_FRACTION: f64 = 0.62;
+/// Target width of one launcher tile including its gap (1120px → 8 columns).
+const APP_TILE_SLOT: i32 = 140;
 
-    if let Some(display) = gdk::Display::default() {
-        let monitors = display.monitors();
-        let mut best_area = 0i64;
-        let mut mon_width: Option<i32> = None;
-        for i in 0..monitors.n_items() {
-            if let Some(obj) = monitors.item(i) {
-                if let Ok(mon) = obj.downcast::<gdk::Monitor>() {
-                    let geo = mon.geometry();
-                    let area = geo.width() as i64 * geo.height() as i64;
-                    if area > best_area {
-                        best_area = area;
-                        mon_width = Some(geo.width());
-                    }
-                }
-            }
-        }
-        if let Some(mw) = mon_width {
-            w = w.min((mw - 80).max(480));
+fn compute_content_width(config: &Config) -> i32 {
+    let configured = config.vim.overlay_width;
+    let Some(mon_w) = overlay_monitor_width() else {
+        return if configured > 0 { configured.max(480) } else { AUTO_MIN_CONTENT_WIDTH };
+    };
+    let fit = (mon_w - 80).max(480);
+    if configured > 0 {
+        configured.max(480).min(fit)
+    } else {
+        let auto = (mon_w as f64 * AUTO_CONTENT_FRACTION).round() as i32;
+        auto.max(AUTO_MIN_CONTENT_WIDTH).min(fit)
+    }
+}
+
+/// Launcher columns that fit `content_w` (one per ~140px, 4–16).
+fn auto_app_columns(content_w: i32) -> usize {
+    (content_w / APP_TILE_SLOT).clamp(4, 16) as usize
+}
+
+/// Logical width of the monitor the overlay opens on: Hyprland's focused monitor (the layer
+/// surface is placed there), falling back to the largest monitor outside Hyprland.
+fn overlay_monitor_width() -> Option<i32> {
+    let display = gdk::Display::default()?;
+    let monitors: Vec<gdk::Monitor> = (0..display.monitors().n_items())
+        .filter_map(|i| display.monitors().item(i))
+        .filter_map(|o| o.downcast::<gdk::Monitor>().ok())
+        .collect();
+
+    let focused = crate::system::hyprland::list_monitors()
+        .into_iter()
+        .find(|m| m.focused)
+        .map(|m| m.name);
+    if let Some(name) = focused {
+        if let Some(mon) = monitors
+            .iter()
+            .find(|m| m.connector().is_some_and(|c| c == name.as_str()))
+        {
+            return Some(mon.geometry().width());
         }
     }
-
-    w
+    monitors
+        .iter()
+        .map(|m| m.geometry())
+        .max_by_key(|g| g.width() as i64 * g.height() as i64)
+        .map(|g| g.width())
 }
 
 /// Widgets of one now-playing card that need updating while the track plays.
@@ -2293,31 +2534,45 @@ fn build_media_card(player: &MediaPlayer, self_rc: &Rc<RefCell<CommandOverlay>>)
     widgets
 }
 
-fn build_list_row(item: &ModuleItem, selected: bool) -> gtk4::Box {
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+/// `tint_icon` colours the icon chip from the badge state (on/connected = green, off/muted = red).
+/// Off for lists where badge colours mean categories rather than state (ex completions).
+fn build_list_row(item: &ModuleItem, selected: bool, tint_icon: bool) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     row.add_css_class("item-row");
     if selected {
         row.add_css_class("selected");
     }
 
-    // Left icon (GTK themed icon when available, otherwise Nerd Font glyph)
+    // Left icon (GTK themed icon when available, otherwise Nerd Font glyph in a round chip)
     if let Some(icon_name) = &item.icon_name {
         let img = if icon_name.starts_with('/') {
             gtk4::Image::from_file(icon_name)
         } else {
             gtk4::Image::from_icon_name(icon_name)
         };
-        img.set_pixel_size(24);
+        img.set_pixel_size(28);
+        img.set_valign(gtk4::Align::Center);
         row.append(&img);
     } else if !item.icon.is_empty() {
         let icon_lbl = gtk4::Label::new(Some(&item.icon));
-        icon_lbl.set_width_chars(2);
+        icon_lbl.add_css_class("item-icon");
+        // Tint the chip so state (connected / muted / off) reads at a glance.
+        if tint_icon && item.badge.is_some() {
+            match item.badge_style {
+                BadgeStyle::Active => icon_lbl.add_css_class("active"),
+                BadgeStyle::Danger => icon_lbl.add_css_class("danger"),
+                _ => {}
+            }
+        }
+        icon_lbl.set_valign(gtk4::Align::Center);
+        icon_lbl.set_halign(gtk4::Align::Center);
         row.append(&icon_lbl);
     }
 
     // Center title + subtitle + optional progress bar
     let center = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
     center.set_hexpand(true);
+    center.set_valign(gtk4::Align::Center);
 
     let title_lbl = gtk4::Label::new(Some(&item.title));
     title_lbl.add_css_class("item-title");

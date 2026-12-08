@@ -40,6 +40,12 @@ impl CommandModule for EmojiModule {
         true
     }
 
+    /// A one-letter query matches ~2000 glyphs; building that many tiles per keystroke is what
+    /// made typing laggy. Results are best-first, so the cap only drops the weakest matches.
+    fn max_search_results(&self) -> Option<usize> {
+        Some(240)
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("h/j/k/l", "move"),
@@ -59,6 +65,8 @@ impl CommandModule for EmojiModule {
             for e in group
                 .emojis()
                 .filter(|e| matches!(e.skin_tone(), None | Some(emojis::SkinTone::Default)))
+                // Emoji newer than the installed font would render as a hex "tofu" box
+                .filter(|e| font_can_render(e.as_str()))
             {
                 let shortcodes: Vec<&str> = e.shortcodes().collect();
                 // Shortcodes first: an exact `:smile:` beats a loose mention in a long name
@@ -130,6 +138,48 @@ impl CommandModule for EmojiModule {
             _ => ModuleOutcome::Stay(None),
         }
     }
+}
+
+/// Whether any installed font has a glyph for the emoji's base codepoint.
+///
+/// Checked through Pango's font fallback (the same path the grid uses to draw it). Results are
+/// cached per codepoint. Without a running GTK (e.g. in tests) every emoji counts as renderable.
+fn font_can_render(emoji: &str) -> bool {
+    use gtk4::pango;
+    use gtk4::prelude::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static FONTSET: RefCell<Option<Option<pango::Fontset>>> = const { RefCell::new(None) };
+        static CACHE: RefCell<HashMap<char, bool>> = RefCell::new(HashMap::new());
+    }
+
+    let Some(ch) = emoji.chars().next() else {
+        return false;
+    };
+    // Plain-text characters (digits, #, *) start keycap sequences and always render.
+    if ch.is_ascii() || !gtk4::is_initialized_main_thread() {
+        return true;
+    }
+    if let Some(known) = CACHE.with(|c| c.borrow().get(&ch).copied()) {
+        return known;
+    }
+
+    let supported = FONTSET.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let fontset = slot.get_or_insert_with(|| {
+            let ctx = gtk4::Label::new(None).pango_context();
+            let desc = ctx.font_description().unwrap_or_default();
+            ctx.load_fontset(&desc, &pango::Language::default())
+        });
+        match fontset {
+            Some(fs) => fs.font(ch as u32).has_char(ch),
+            None => true,
+        }
+    });
+    CACHE.with(|c| c.borrow_mut().insert(ch, supported));
+    supported
 }
 
 fn group_icon(group: emojis::Group) -> &'static str {

@@ -10,6 +10,8 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 pub struct BarManager {
     windows: Vec<gtk4::ApplicationWindow>,
     handles: BuiltBarWidgets,
+    /// Connectors that currently have a bar, in build order (see [`BarManager::refit`]).
+    connectors: Vec<String>,
 }
 
 impl BarManager {
@@ -17,6 +19,49 @@ impl BarManager {
         Self::default()
     }
 
+    /// Monitors that should get a bar: one per connector, skipping outputs that mirror another
+    /// monitor and, when `bar.monitors` is set, outputs not listed there.
+    fn target_monitors(config: &Config) -> Vec<(String, gdk::Monitor)> {
+        let Some(display) = gdk::Display::default() else {
+            return Vec::new();
+        };
+        let monitors = display.monitors();
+        // A mirroring output only shows its source's picture, layer surfaces included: a bar of
+        // its own would be drawn on the source too and stack under the source's bar.
+        let mirrors = crate::system::hyprland::mirroring_outputs();
+        // GDK briefly lists a re-configured output twice; build one bar per connector.
+        let mut seen: Vec<String> = Vec::new();
+        let mut out = Vec::new();
+
+        for i in 0..monitors.n_items() {
+            let Some(monitor) = monitors
+                .item(i)
+                .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+            else {
+                continue;
+            };
+            let conn = monitor
+                .connector()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if !conn.is_empty() {
+                if seen.contains(&conn) {
+                    continue;
+                }
+                seen.push(conn.clone());
+                if mirrors.contains(&conn) {
+                    continue;
+                }
+            }
+            if !config.bar.monitors.is_empty() && !config.bar.monitors.iter().any(|m| m == &conn) {
+                continue;
+            }
+            out.push((conn, monitor));
+        }
+        out
+    }
+
+    /// Destroys and recreates every bar (config reload, monitor hotplug).
     pub fn rebuild(
         &mut self,
         app: &gtk4::Application,
@@ -28,49 +73,39 @@ impl BarManager {
             return;
         }
 
-        let Some(display) = gdk::Display::default() else {
-            return;
-        };
-        let monitors = display.monitors();
-        let count = monitors.n_items();
-
-        // GDK briefly lists a re-configured output twice; build one bar per connector.
-        let mut seen_connectors: Vec<String> = Vec::new();
-
-        for i in 0..count {
-            let Some(obj) = monitors.item(i) else {
-                continue;
-            };
-            let Ok(monitor) = obj.downcast::<gdk::Monitor>() else {
-                continue;
-            };
-
-            let conn = monitor
-                .connector()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            if !conn.is_empty() {
-                if seen_connectors.contains(&conn) {
-                    continue;
-                }
-                seen_connectors.push(conn.clone());
-            }
-
-            if !config.bar.monitors.is_empty() {
-                if !config.bar.monitors.iter().any(|m| m == &conn) {
-                    continue;
-                }
-            }
-
+        for (conn, monitor) in Self::target_monitors(config) {
             let win = self.create_bar_window(app, &monitor, config, action_tx);
             win.present();
             self.windows.push(win);
+            self.connectors.push(conn);
         }
 
         self.handles.refresh_workspaces();
     }
 
+    /// Rebuilds only if the set of monitors that should have a bar changed (e.g. an output
+    /// started or stopped mirroring), so routine display tweaks don't make the bars flicker.
+    pub fn refit(
+        &mut self,
+        app: &gtk4::Application,
+        config: &Config,
+        action_tx: &async_channel::Sender<BarAction>,
+    ) {
+        let wanted: Vec<String> = if config.bar.enabled {
+            Self::target_monitors(config)
+                .into_iter()
+                .map(|(conn, _)| conn)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if wanted != self.connectors {
+            self.rebuild(app, config, action_tx);
+        }
+    }
+
     pub fn clear(&mut self) {
+        self.connectors.clear();
         for win in self.windows.drain(..) {
             win.destroy();
         }
@@ -101,7 +136,7 @@ impl BarManager {
         win.set_default_height(config.bar.height);
 
         win.init_layer_shell();
-        win.set_namespace(Some("vim-shell-bar"));
+        win.set_namespace(Some("laishell-bar"));
         win.set_layer(Layer::Top);
         win.set_monitor(Some(monitor));
         win.set_keyboard_mode(KeyboardMode::None);

@@ -1,4 +1,5 @@
 pub mod overlay;
+mod thumbs;
 
 use crate::bar::widgets::{bar_action_to_ipc, BarAction};
 use crate::bar::BarManager;
@@ -25,7 +26,7 @@ pub fn run_daemon(
     custom_register: Option<ModuleRegisterHook>,
 ) -> Result<(), String> {
     let app = gtk4::Application::builder()
-        .application_id("dev.laios.vim-shell")
+        .application_id("dev.laios.laishell")
         .build();
 
     let custom_register = Rc::new(custom_register);
@@ -33,7 +34,7 @@ pub fn run_daemon(
     app.connect_activate(move |app| {
         if !gtk4_layer_shell::is_supported() {
             eprintln!(
-                "vim-shell: gtk4-layer-shell is not supported on this Wayland compositor (or display is not Wayland)."
+                "laishell: gtk4-layer-shell is not supported on this Wayland compositor (or display is not Wayland)."
             );
         }
 
@@ -74,7 +75,7 @@ pub fn run_daemon(
         let (hypr_tx, hypr_rx) = async_channel::unbounded::<hyprland::HyprEvent>();
 
         if let Err(err) = ipc::spawn_server(ipc_tx.clone()) {
-            eprintln!("vim-shell: {err}");
+            eprintln!("laishell: {err}");
         }
         hyprland::spawn_event_listener(hypr_tx);
 
@@ -129,13 +130,46 @@ pub fn run_daemon(
             });
         }
 
-        // Handle Hyprland live events (workspaces, active window, monitor hotplug)
-        {
+        // Refits the bars once the monitor layout has settled. Hyprland emits several events per
+        // change and GDK lags behind, so requests within 700ms collapse into one. `force` = full
+        // rebuild (hotplug replaces GDK's monitor objects); otherwise only rebuild when the set of
+        // monitors that should have a bar changed (e.g. an output started mirroring).
+        let schedule_bar_rebuild: Rc<dyn Fn(bool)> = {
             let bar_mgr = Rc::clone(&bar_manager);
             let cfg_ref = Rc::clone(&current_config);
             let app_ref = app.clone();
-            let rebuild_pending = Rc::new(std::cell::Cell::new(false));
             let bar_tx = bar_action_tx.clone();
+            let pending = Rc::new(std::cell::Cell::new(false));
+            let force_pending = Rc::new(std::cell::Cell::new(false));
+            Rc::new(move |force: bool| {
+                if force {
+                    force_pending.set(true);
+                }
+                if pending.replace(true) {
+                    return;
+                }
+                let bar_mgr = Rc::clone(&bar_mgr);
+                let cfg_ref = Rc::clone(&cfg_ref);
+                let app_ref = app_ref.clone();
+                let bar_tx = bar_tx.clone();
+                let pending = Rc::clone(&pending);
+                let force_pending = Rc::clone(&force_pending);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(700), move || {
+                    pending.set(false);
+                    let cfg = cfg_ref.borrow().clone();
+                    if force_pending.replace(false) {
+                        bar_mgr.borrow_mut().rebuild(&app_ref, &cfg, &bar_tx);
+                    } else {
+                        bar_mgr.borrow_mut().refit(&app_ref, &cfg, &bar_tx);
+                    }
+                });
+            })
+        };
+
+        // Handle Hyprland live events (workspaces, active window, monitor hotplug)
+        {
+            let bar_mgr = Rc::clone(&bar_manager);
+            let schedule_bar_rebuild = Rc::clone(&schedule_bar_rebuild);
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(ev) = hypr_rx.recv().await {
                     match ev {
@@ -145,25 +179,8 @@ pub fn run_daemon(
                         hyprland::HyprEvent::ActiveWindowChanged(title) => {
                             bar_mgr.borrow().set_active_window(&title);
                         }
-                        hyprland::HyprEvent::MonitorsChanged => {
-                            // Hyprland emits several events per change and GDK lags behind;
-                            // coalesce them and rebuild once the monitor list has settled.
-                            if !rebuild_pending.replace(true) {
-                                let bar_mgr = Rc::clone(&bar_mgr);
-                                let cfg_ref = Rc::clone(&cfg_ref);
-                                let app_ref = app_ref.clone();
-                                let bar_tx = bar_tx.clone();
-                                let pending = Rc::clone(&rebuild_pending);
-                                glib::timeout_add_local_once(
-                                    std::time::Duration::from_millis(700),
-                                    move || {
-                                        pending.set(false);
-                                        let cfg = cfg_ref.borrow().clone();
-                                        bar_mgr.borrow_mut().rebuild(&app_ref, &cfg, &bar_tx);
-                                    },
-                                );
-                            }
-                        }
+                        hyprland::HyprEvent::MonitorsChanged => schedule_bar_rebuild(true),
+                        hyprland::HyprEvent::ConfigReloaded => schedule_bar_rebuild(false),
                     }
                 }
             });
@@ -179,6 +196,7 @@ pub fn run_daemon(
             let bar_tx = bar_action_tx.clone();
             let cfg_path_reload = resolved_cfg_path.clone();
             let custom_reg_ref = Rc::clone(&custom_register);
+            let schedule_bar_rebuild = Rc::clone(&schedule_bar_rebuild);
 
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(sig) = overlay_sig_rx.recv().await {
@@ -211,6 +229,9 @@ pub fn run_daemon(
                                 .update_config(new_cfg.clone(), new_state, new_reg);
                             *cfg_ref.borrow_mut() = new_cfg;
                         }
+                        // Mirroring, enabling or disabling an output may not emit a hotplug
+                        // event, so the overlay reports its own display changes.
+                        OverlaySignal::DisplayChanged => schedule_bar_rebuild(false),
                         OverlaySignal::VisibilityChanged(open) => {
                             bar_mgr
                                 .borrow()
@@ -221,7 +242,7 @@ pub fn run_daemon(
             });
         }
 
-        // Handle incoming IPC requests (`vim-shell toggle`, `vim-shell open wifi`, etc.)
+        // Handle incoming IPC requests (`laishell toggle`, `laishell open wifi`, etc.)
         {
             let ov_ref = Rc::clone(&overlay);
             let cfg_ref = Rc::clone(&current_config);

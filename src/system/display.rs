@@ -148,6 +148,29 @@ pub fn mirror_monitor(mon: &HyprMonitor, target: &str) -> Result<String, String>
     Ok(format!("{} mirroring {target}", mon.name))
 }
 
+/// Ends mirroring: the screen gets its own picture again, placed to the right of the others.
+pub fn stop_mirroring(mon: &HyprMonitor) -> Result<String, String> {
+    if !mon.is_mirror() {
+        return Err(format!("{} is not mirroring another screen", mon.name));
+    }
+    let rule = format!("{},preferred,auto-right,{:.2}", mon.name, mon.scale.max(0.5));
+    hyprland::set_monitor_keyword(&rule)?;
+    Ok(format!("{} shows its own picture again", mon.name))
+}
+
+/// Stops every mirror; errors if no screen is mirroring.
+pub fn stop_all_mirroring() -> Result<String, String> {
+    let mirrors: Vec<HyprMonitor> = list_monitors().into_iter().filter(|m| m.is_mirror()).collect();
+    if mirrors.is_empty() {
+        return Err("No screen is mirroring".to_string());
+    }
+    for mon in &mirrors {
+        stop_mirroring(mon)?;
+    }
+    let names: Vec<&str> = mirrors.iter().map(|m| m.name.as_str()).collect();
+    Ok(format!("Stopped mirroring on {}", names.join(", ")))
+}
+
 pub fn reset_monitor_auto(mon: &HyprMonitor) -> Result<String, String> {
     let rule = format!("{},preferred,auto,auto", mon.name);
     hyprland::set_monitor_keyword(&rule)?;

@@ -1,6 +1,7 @@
 use crate::calc;
 use crate::modules::{BadgeStyle, ItemAction, ModuleItem, ModuleRegistry, ModuleViewMode};
 use std::cell::RefCell;
+use std::sync::Arc;
 
 thread_local! {
     /// Wallpaper names offered by `:wallpaper <name>` / `:p <name>` completion (set by the overlay).
@@ -118,6 +119,8 @@ pub enum ExCommand {
         monitor: Option<String>,
     },
     SetVrr(String),
+    /// `:mirror off` / `:unmirror`: every mirroring screen gets its own picture again.
+    StopMirroring,
     SetDpms {
         state: String,
         monitor: Option<String>,
@@ -125,8 +128,12 @@ pub enum ExCommand {
     SetWifi(bool),
     SetBluetooth(bool),
     Calc(String),
+    /// `:run <query>` (or any text that is not a command) opens the app launcher searching.
+    RunApp(String),
     /// `:find <query>` opens the file finder with the query prefilled.
     Find(String),
+    /// `:fw <query>` opens the window finder with the query prefilled.
+    FindWindow(String),
     Power(String),
     Unknown(String),
 }
@@ -153,6 +160,65 @@ pub struct GridSection {
     pub cols: usize,
 }
 
+/// Search data derived from the current item list; rebuilt only when the list itself changes.
+#[derive(Debug, Clone, Default)]
+struct SearchCache {
+    /// Identity of the list this cache was built for (`Arc` pointer).
+    source: Option<Arc<Vec<ModuleItem>>>,
+    lower: Arc<Vec<String>>,
+    rank: Arc<Vec<i32>>,
+}
+
+/// Lists at least this long are searched on all CPU cores.
+const PARALLEL_MIN: usize = 4_000;
+
+/// Maps `f` over `0..len` in contiguous chunks on scoped threads, preserving order.
+fn par_chunks<T: Send>(len: usize, f: impl Fn(std::ops::Range<usize>) -> Vec<T> + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    if len < PARALLEL_MIN || threads < 2 {
+        return f(0..len);
+    }
+    let chunk = len.div_ceil(threads);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..len)
+            .step_by(chunk)
+            .map(|start| {
+                let f = &f;
+                s.spawn(move || f(start..(start + chunk).min(len)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+impl SearchCache {
+    fn ensure(&mut self, items: &Arc<Vec<ModuleItem>>) {
+        if self.source.as_ref().is_some_and(|s| Arc::ptr_eq(s, items)) {
+            return;
+        }
+        self.lower = Arc::new(par_chunks(items.len(), |r| {
+            items[r].iter().map(|it| it.search_text.to_lowercase()).collect()
+        }));
+        self.rank = Arc::new(
+            items
+                .iter()
+                .map(|it| {
+                    it.meta
+                        .get("rank")
+                        .and_then(|r| r.parse::<i32>().ok())
+                        .unwrap_or(0)
+                })
+                .collect(),
+        );
+        self.source = Some(Arc::clone(items));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VimState {
     pub mode: VimMode,
@@ -163,10 +229,15 @@ pub struct VimState {
     pub auto_filter: bool,
     /// Cap on the number of filtered results kept (large sources such as the file finder).
     pub max_results: Option<usize>,
+    /// Extra cap applied only while a search query is active (keeps huge boards responsive).
+    pub max_search_results: Option<usize>,
     /// Category tabs `(name, icon)` derived from items' `tab` / `tab_icon` meta (emoji board).
     pub categories: Vec<(String, String)>,
     pub category_idx: usize,
-    pub all_items: Vec<ModuleItem>,
+    /// Shared so large sources (file index) can hand over a prebuilt list without copying it.
+    pub all_items: Arc<Vec<ModuleItem>>,
+    /// Per-item lowercase search text and rank bias, computed once per item list.
+    search_cache: SearchCache,
     pub filtered_indices: Vec<usize>,
     /// Live calculator result shown at index 0 in the App Launcher when `filter_query` is math.
     pub calc_item: Option<ModuleItem>,
@@ -189,9 +260,11 @@ impl Default for VimState {
             grid_columns: 3,
             auto_filter: false,
             max_results: None,
+            max_search_results: None,
             categories: Vec::new(),
             category_idx: 0,
-            all_items: Vec::new(),
+            all_items: Arc::new(Vec::new()),
+            search_cache: SearchCache::default(),
             filtered_indices: Vec::new(),
             calc_item: None,
             selected: 0,
@@ -213,7 +286,8 @@ impl VimState {
         self.categories.clear();
         self.category_idx = 0;
         self.active_module_id = None;
-        self.all_items.clear();
+        self.all_items = Arc::new(Vec::new());
+        self.search_cache = SearchCache::default();
         self.filtered_indices.clear();
         self.calc_item = None;
         self.selected = 0;
@@ -227,11 +301,18 @@ impl VimState {
     }
 
     pub fn set_items(&mut self, items: Vec<ModuleItem>, view_mode: ModuleViewMode) {
+        self.set_shared_items(Arc::new(items), view_mode);
+    }
+
+    /// Like [`set_items`](Self::set_items), but reuses a list the module keeps around; search
+    /// caches survive as long as the same `Arc` is handed back.
+    pub fn set_shared_items(&mut self, items: Arc<Vec<ModuleItem>>, view_mode: ModuleViewMode) {
         let prev_selected_id = self.selected_item().map(|it| it.id.clone());
         self.all_items = items;
+        self.search_cache.ensure(&self.all_items);
         self.view_mode = view_mode;
         self.categories.clear();
-        for it in &self.all_items {
+        for it in self.all_items.iter() {
             if let Some(tab) = it.meta.get("tab") {
                 if !self.categories.iter().any(|(n, _)| n == tab) {
                     self.categories.push((
@@ -295,28 +376,23 @@ impl VimState {
                 None => (0..self.all_items.len()).collect(),
             };
         } else {
-            let mut scored: Vec<(usize, i32)> = self
-                .all_items
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, item)| {
-                    fuzzy_score(&self.filter_query, &item.search_text).map(|score| {
-                        let bias = item
-                            .meta
-                            .get("rank")
-                            .and_then(|r| r.parse::<i32>().ok())
-                            .unwrap_or(0);
-                        (idx, score + bias)
-                    })
+            self.search_cache.ensure(&self.all_items);
+            let q = self.filter_query.trim().to_lowercase();
+            let q_chars: Vec<char> = q.chars().collect();
+            let lower = Arc::clone(&self.search_cache.lower);
+            let rank = Arc::clone(&self.search_cache.rank);
+            let mut scored: Vec<(usize, i32)> = par_chunks(lower.len(), |r| {
+                r.filter_map(|idx| {
+                    score_lower(&q, &q_chars, &lower[idx]).map(|score| (idx, score + rank[idx]))
                 })
-                .collect();
+                .collect()
+            });
             // Boards: when real substring matches exist, drop loose subsequence matches (noise)
             if self.view_mode == ModuleViewMode::CompactGrid {
-                let q = self.filter_query.trim().to_lowercase();
                 let exact: Vec<(usize, i32)> = scored
                     .iter()
                     .copied()
-                    .filter(|(idx, _)| self.all_items[*idx].search_text.to_lowercase().contains(&q))
+                    .filter(|(idx, _)| lower[*idx].contains(&q))
                     .collect();
                 if !exact.is_empty() {
                     scored = exact;
@@ -336,6 +412,11 @@ impl VimState {
         }
         if let Some(max) = self.max_results {
             self.filtered_indices.truncate(max);
+        }
+        if let Some(max) = self.max_search_results {
+            if !self.filter_query.trim().is_empty() {
+                self.filtered_indices.truncate(max);
+            }
         }
 
         let total = self.filtered_len();
@@ -1064,6 +1145,10 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             }
         }
         "vrr" if !arg.is_empty() => ExCommand::SetVrr(arg.to_string()),
+        "unmirror" | "nomirror" => ExCommand::StopMirroring,
+        "mirror" if matches!(arg.to_lowercase().as_str(), "off" | "stop" | "none" | "no" | "0") => {
+            ExCommand::StopMirroring
+        }
         "dpms" if !arg.is_empty() => {
             let mut sp = arg.split_whitespace();
             let state = sp.next().unwrap_or("").to_string();
@@ -1088,6 +1173,12 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
         }
         "calc" | "eval" if !arg.is_empty() => ExCommand::Calc(arg.to_string()),
         "find" | "files" | "locate" if !arg.is_empty() => ExCommand::Find(arg.to_string()),
+        "fw" | "windows" | "window" | "win" if !arg.is_empty() => {
+            ExCommand::FindWindow(arg.to_string())
+        }
+        "run" | "launch" | "app" | "apps" | "a" if !arg.is_empty() => {
+            ExCommand::RunApp(arg.to_string())
+        }
         _ => {
             if let Some(module) = registry.by_id(&verb) {
                 ExCommand::OpenModule(module.id().to_string())
@@ -1119,12 +1210,18 @@ pub fn ex_command_completions(
     if let Some(query) = lower.strip_prefix("find ") {
         return vec![find_completion(query.trim())];
     }
+    if let Some(query) = lower.strip_prefix("fw ") {
+        return vec![find_window_completion(query.trim())];
+    }
     if let Some(expr) = lower.strip_prefix('=') {
         return vec![calc_completion(expr.trim())];
     }
     // Argument completions when a space has been typed after the verb
     if let Some((verb_raw, rest_raw)) = lower.split_once(char::is_whitespace) {
         let arg_prefix = rest_raw.trim_start();
+        if matches!(verb_raw, "run" | "launch" | "app" | "apps" | "a") {
+            return vec![run_completion(trimmed.split_once(char::is_whitespace).map_or("", |(_, q)| q.trim()))];
+        }
         if matches!(verb_raw, "calc" | "eval") {
             return vec![calc_completion(arg_prefix.trim())];
         }
@@ -1154,6 +1251,12 @@ pub fn ex_command_completions(
 
     // 2. Direct value-setting commands
     let settings_cmds: &[(&str, &str, &str, &str)] = &[
+        (
+            "run ",
+            ":run <app name>",
+            "Open the app launcher already searching (or just type the app name)",
+            "󰀻",
+        ),
         (
             "calc ",
             ":calc <expression>",
@@ -1213,6 +1316,12 @@ pub fn ex_command_completions(
             ":vrr <off | on | fullscreen>",
             "Set Hyprland Adaptive Sync (VRR) mode",
             "󰾪",
+        ),
+        (
+            "mirror off",
+            ":mirror off  (:unmirror)",
+            "Stop mirroring: every screen shows its own picture again",
+            "󰍹",
         ),
         (
             "dpms ",
@@ -1318,7 +1427,38 @@ pub fn ex_command_completions(
         .collect();
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().map(|(_, _, c)| c).collect()
+    // Anything that isn't clearly a command can be an app name: offer to search the launcher.
+    // It goes first when no command name matches the typed text, so `:firefox` + Enter just works.
+    let strong_match = scored.first().is_some_and(|(s, _, _)| *s >= 250);
+    let mut out: Vec<CommandCompletion> = scored.into_iter().map(|(_, _, c)| c).collect();
+    if !lower.is_empty() {
+        let app = run_completion(trimmed.trim());
+        if strong_match {
+            out.push(app);
+        } else {
+            out.insert(0, app);
+        }
+    }
+    out
+}
+
+/// Completion entry for `:run <query>` (open the app launcher already searching).
+fn run_completion(query: &str) -> CommandCompletion {
+    CommandCompletion {
+        insert_text: if query.is_empty() {
+            "run ".to_string()
+        } else {
+            format!("run {query}")
+        },
+        label: if query.is_empty() {
+            ":run <app name>".to_string()
+        } else {
+            format!("Search apps for “{query}”")
+        },
+        description: "Open the app launcher with this search".to_string(),
+        icon: "󰀻".to_string(),
+        category: "Apps".to_string(),
+    }
 }
 
 /// Completion entry for `:find <query>`.
@@ -1337,6 +1477,21 @@ fn find_completion(query: &str) -> CommandCompletion {
         description: "Search files and folders".to_string(),
         icon: "󰍉".to_string(),
         category: "Files".to_string(),
+    }
+}
+
+/// Completion entry for `:fw <query>`.
+fn find_window_completion(query: &str) -> CommandCompletion {
+    CommandCompletion {
+        insert_text: format!("fw {query}"),
+        label: if query.is_empty() {
+            ":fw <query>".to_string()
+        } else {
+            format!(":fw {query}")
+        },
+        description: "Jump to an open window".to_string(),
+        icon: "󱂬".to_string(),
+        category: "Windows".to_string(),
     }
 }
 
@@ -1613,10 +1768,16 @@ pub fn complete_ex_command(
 /// Fast subsequence fuzzy scorer (favors prefix matches, word-boundary matches, and tight spans).
 pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
     let q = query.trim().to_lowercase();
+    let q_chars: Vec<char> = q.chars().collect();
+    score_lower(&q, &q_chars, &haystack.to_lowercase())
+}
+
+/// [`fuzzy_score`] on an already-lowercased query (`q`, `q_chars`) and haystack (`h`), so hot
+/// loops over thousands of items allocate nothing per item.
+fn score_lower(q: &str, q_chars: &[char], h: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let h = haystack.to_lowercase();
 
     // Substring matches: prefer whole words and word starts over mid-word hits, and shorter
     // haystacks over longer ones, so the closest match ranks first.
@@ -1645,7 +1806,6 @@ pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
         return Some(s - (h.len() as i32) / 12);
     }
 
-    let q_chars: Vec<char> = q.chars().collect();
     let mut qi = 0usize;
     let mut score: i32 = 0;
     let mut prev_match_idx: Option<usize> = None;
@@ -1681,6 +1841,77 @@ pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn command_line_opens_app_search() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(
+            parse_ex_command(":run fire fox", &reg),
+            ExCommand::RunApp("fire fox".to_string())
+        );
+        assert_eq!(
+            parse_ex_command("a code", &reg),
+            ExCommand::RunApp("code".to_string())
+        );
+        // Bare `:apps` / `:a` still just open the launcher.
+        assert_eq!(
+            parse_ex_command("a", &reg),
+            ExCommand::OpenModule("apps".to_string())
+        );
+
+        // Text that is not a command: app search is the first (Enter) choice.
+        let comps = ex_command_completions("firefox", &reg, &[]);
+        assert_eq!(comps[0].insert_text, "run firefox");
+        // A real command prefix keeps priority; app search is still offered last.
+        let comps = ex_command_completions("blu", &reg, &[]);
+        assert_eq!(comps[0].insert_text, "bluetooth");
+        assert_eq!(comps.last().unwrap().insert_text, "run blu");
+    }
+
+    #[test]
+    fn command_line_stops_mirroring() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        for cmd in [":mirror off", ":mirror stop", ":unmirror"] {
+            assert_eq!(parse_ex_command(cmd, &reg), ExCommand::StopMirroring, "{cmd}");
+        }
+        // Anything else after `:mirror` is not a stop request.
+        assert_ne!(parse_ex_command(":mirror DP-1", &reg), ExCommand::StopMirroring);
+    }
+
+    #[test]
+    fn command_line_opens_window_finder() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(
+            parse_ex_command(":fw fire fox", &reg),
+            ExCommand::FindWindow("fire fox".to_string())
+        );
+        for bare in [":fw", ":windows", ":g"] {
+            assert_eq!(
+                parse_ex_command(bare, &reg),
+                ExCommand::OpenModule("windows".to_string()),
+                "{bare}"
+            );
+        }
+        let comps = ex_command_completions("fw kitty", &reg, &[]);
+        assert_eq!(comps.len(), 1);
+        assert_eq!(comps[0].insert_text, "fw kitty");
+    }
+
+    #[test]
+    fn search_cap_only_applies_while_searching() {
+        let mut st = VimState {
+            max_search_results: Some(2),
+            ..VimState::default()
+        };
+        let items = (0..5)
+            .map(|i| ModuleItem::new(format!("{i}"), format!("item {i}")))
+            .collect();
+        st.set_items(items, ModuleViewMode::List);
+        assert_eq!(st.filtered_len(), 5);
+        st.filter_query = "item".to_string();
+        st.recompute_filter();
+        assert_eq!(st.filtered_len(), 2);
+    }
 
     #[test]
     fn leader_keys_open_registered_modules() {

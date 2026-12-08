@@ -25,6 +25,39 @@ impl BluetoothDevice {
             _ => "󰂯",
         }
     }
+
+    /// Plain-language device type from BlueZ's `Icon:` property.
+    pub fn kind_label(&self) -> &'static str {
+        match self.icon_kind.as_str() {
+            "audio-headset" => "Headset",
+            "audio-headphones" => "Headphones",
+            "audio-card" | "audio-speakers" => "Speaker",
+            "input-keyboard" => "Keyboard",
+            "input-mouse" => "Mouse",
+            "input-tablet" => "Tablet",
+            "input-gaming" => "Game controller",
+            "phone" => "Phone",
+            "computer" => "Computer",
+            "camera-video" | "camera-photo" => "Camera",
+            "printer" => "Printer",
+            _ => "Device",
+        }
+    }
+
+    /// BlueZ falls back to the address (`AA-BB-CC-…`) when a device has no name.
+    pub fn has_name(&self) -> bool {
+        let normalized = self.name.replace('-', ":");
+        !self.name.is_empty() && !normalized.eq_ignore_ascii_case(&self.mac)
+    }
+
+    /// Name shown in the UI; unnamed devices get a readable label instead of their address.
+    pub fn display_name(&self) -> String {
+        if self.has_name() {
+            self.name.clone()
+        } else {
+            format!("Unnamed {}", self.kind_label().to_lowercase())
+        }
+    }
 }
 
 pub fn adapter_powered() -> bool {
@@ -103,6 +136,8 @@ pub fn list_devices() -> Vec<BluetoothDevice> {
         b.connected
             .cmp(&a.connected)
             .then_with(|| b.paired.cmp(&a.paired))
+            // Named devices before anonymous ones that only report an address
+            .then_with(|| b.has_name().cmp(&a.has_name()))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     devices
@@ -132,7 +167,7 @@ pub fn scan_brief() -> Result<String, String> {
     std::thread::spawn(|| {
         let _ = run_cmd("bluetoothctl", &["--timeout", "5", "scan", "on"]);
     });
-    Ok("Scanning Bluetooth devices for 5s (press r to refresh)".to_string())
+    Ok("Searching for 5 seconds… press r again to see new devices".to_string())
 }
 
 pub fn summary() -> (String, String) {

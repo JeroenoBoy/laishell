@@ -32,7 +32,7 @@ pub fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Spawns a shell command detached from vim-shell stdio so launched apps/services don't block.
+/// Spawns a shell command detached from laishell stdio so launched apps/services don't block.
 pub fn spawn_shell_detached(cmd: &str) -> Result<(), String> {
     Command::new("sh")
         .arg("-c")

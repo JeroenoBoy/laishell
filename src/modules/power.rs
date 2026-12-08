@@ -3,6 +3,18 @@ use crate::system::power::{execute_power_action, PowerAction};
 
 pub struct PowerModule;
 
+/// One plain sentence on what the action does (shown as tooltip and in confirmations).
+fn explain(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Lock => "Locks the screen; your apps keep running.",
+        PowerAction::Suspend => "Sleeps with low power use; wakes up quickly.",
+        PowerAction::Hibernate => "Saves your session to disk and powers off.",
+        PowerAction::Logout => "Closes all apps and ends your session.",
+        PowerAction::Reboot => "Closes all apps and restarts the computer.",
+        PowerAction::Shutdown => "Closes all apps and turns the computer off.",
+    }
+}
+
 impl CommandModule for PowerModule {
     fn id(&self) -> &str {
         "power"
@@ -32,25 +44,34 @@ impl CommandModule for PowerModule {
         vec![("j/k", "move"), ("Enter", "execute"), ("Esc", "back")]
     }
 
+    /// A short vertical menu (icon, action, one-line explanation), kept narrow and centred.
     fn view_mode(&self) -> crate::modules::ModuleViewMode {
-        crate::modules::ModuleViewMode::IconGrid
+        crate::modules::ModuleViewMode::List
+    }
+
+    fn max_content_width(&self) -> Option<i32> {
+        Some(560)
     }
 
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
         PowerAction::all()
             .iter()
             .map(|&action| {
-                let mut item = ModuleItem::new(action.id(), action.label())
-                    .with_subtitle(action.command(&ctx.config.power))
+                let item = ModuleItem::new(action.id(), action.label())
+                    .with_subtitle(explain(action))
                     .with_icon(action.icon())
-                    .with_search(format!("{} {}", action.id(), action.label()));
+                    .with_search(format!(
+                        "{} {} {}",
+                        action.id(),
+                        action.label(),
+                        action.command(&ctx.config.power)
+                    ));
 
-                if action.is_destructive() {
-                    item = item.with_badge("Confirm", BadgeStyle::Danger);
+                if action.is_destructive() && ctx.config.vim.confirm_destructive {
+                    item.with_badge("Asks first", BadgeStyle::Warning)
                 } else {
-                    item = item.with_badge("Instant", BadgeStyle::Accent);
+                    item
                 }
-                item
             })
             .collect()
     }
@@ -73,7 +94,11 @@ impl CommandModule for PowerModule {
 
         if power_action.is_destructive() && ctx.config.vim.confirm_destructive {
             return ModuleOutcome::Confirm {
-                prompt: format!("Confirm {}? (y / Enter to confirm, Esc to cancel)", power_action.label()),
+                prompt: format!(
+                    "{}? {} (y / Enter to confirm, Esc to cancel)",
+                    power_action.label(),
+                    explain(power_action)
+                ),
                 action_id: power_action.id().to_string(),
             };
         }
