@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HyprWorkspace {
+    // Special (scratchpad) workspaces have no `id` in newer Hyprland JSON; default to 0.
+    #[serde(default)]
     pub id: i32,
     pub name: String,
     #[serde(default)]
@@ -142,6 +144,7 @@ pub fn switch_workspace(id: i32) -> Result<(), String> {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HyprClientWorkspace {
+    #[serde(default)]
     pub id: i32,
     #[serde(default)]
     pub name: String,
@@ -392,6 +395,27 @@ pub fn spawn_event_listener(tx: async_channel::Sender<HyprEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspaces_parse_when_special_workspace_has_no_id() {
+        // Newer Hyprland omits `id` for special (scratchpad) workspaces; one such entry
+        // must not make the whole list fail to parse.
+        let json = r#"[
+            {"address":"1","id":1,"type":"normal","name":"1","monitor":"eDP-1","windows":2},
+            {"address":"special:magic","type":"special","name":"special:magic","monitor":"eDP-1","windows":1},
+            {"address":"10","id":10,"type":"normal","name":"10","monitor":"eDP-1","windows":1}
+        ]"#;
+        let list: Vec<HyprWorkspace> = serde_json::from_str(json).unwrap();
+        let ids: Vec<i32> = list.iter().filter(|w| w.id > 0).map(|w| w.id).collect();
+        assert_eq!(ids, vec![1, 10]);
+
+        let ws: HyprClientWorkspace = serde_json::from_str(
+            r#"{"address":"special:magic","type":"special","name":"special:magic"}"#,
+        )
+        .unwrap();
+        assert_eq!(ws.id, 0);
+        assert_eq!(ws.name, "special:magic");
+    }
 
     fn monitor(name: &str, mirror_of: &str) -> HyprMonitor {
         serde_json::from_value(serde_json::json!({

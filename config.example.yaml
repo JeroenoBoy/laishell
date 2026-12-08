@@ -33,6 +33,7 @@ bar:
   margin_right: 4
   spacing: 10
   exclusive_zone: true
+  layer: bottom # bottom = hidden under fullscreen apps; top = drawn above windows
   monitors: [] # empty = show on all monitors; e.g. ["eDP-1", "DP-1"]
   clock_format: "%a %d %b %H:%M"
 
@@ -72,12 +73,72 @@ wallpaper:
   ac_power_supply: "ACAD"
 
 power:
-  lock_cmd: "hyprlock"
+  lock_cmd: "laishell lock"
   suspend_cmd: "systemctl suspend"
-  hibernate_cmd: "sh -c 'hyprlock & sleep 0.5 && systemctl hibernate'"
+  hibernate_cmd: "sh -c 'laishell lock & sleep 1 && systemctl hibernate'"
   logout_cmd: "hyprctl dispatch 'hl.dsp.exit()' | grep -qx ok || hyprctl dispatch exit"
   reboot_cmd: "systemctl reboot"
   shutdown_cmd: "systemctl poweroff"
+
+# Built-in lockscreen: `laishell lock` (bind it in Hyprland / use as hypridle's lock_cmd).
+lock:
+  pam_service: login        # file in /etc/pam.d used to check the password
+  background: screenshot    # screenshot (needs grim) | wallpaper | color | image
+  background_image: ""      # used with `background: image`
+  blur: 8                   # px, 0 = sharp
+  dim: 0.2                  # darken with the theme background, 0.0 – 1.0
+  time_format: "%H:%M"      # {time}
+  date_format: "%A %d %B"   # {date}
+  grace: 0                  # seconds after locking where any key/click unlocks
+  primary_monitor: ""       # e.g. "eDP-1": password field only there (empty = every monitor)
+  fade_in_ms: 200
+  input:
+    width: 200
+    height: 50
+    halign: center          # start/left | center | end/right
+    valign: center          # start/top  | center | end/bottom
+    x: 0
+    y: -200                 # positive y moves up, like hyprlock's `position`
+    placeholder: "Papers Please!"
+    fail_text: "Wrong password"
+    font_family: ""         # empty = font_family above
+    font_size: 14
+    border_color: accent    # theme colour name or hex
+    border_width: 2
+    rounding: -1            # -1 = pill
+    show_caps_lock: true
+  # Each label has its own font. font_family is read by Pango, so weight and style can
+  # follow the family name. Text is Pango markup with {user} {time} {date} and theme
+  # colours {fg} {fg_muted} {accent} {accent2} {success} {warning} {danger}.
+  labels:
+    - text: "{time}"
+      font_size: 25
+      valign: top
+      y: -20
+      update: 1             # re-render every second
+    - text: 'Hi, <span foreground="{accent}">{user}</span> :)'
+      font_size: 50
+      y: 350
+    - text: "Are you not me?"
+      font_family: "CaskaydiaCove Nerd Font SemiBold Italic"
+      font_size: 30
+      y: 190
+    - text: "Fuck off!"
+      font_family: "CaskaydiaCove Nerd Font Black Italic"
+      font_size: 100
+      y: 25
+    - text: "Kindly."
+      font_family: "CaskaydiaCove Nerd Font Italic"
+      font_size: 15
+      y: -50
+      # color: fg_muted     # theme colour name or hex (default fg)
+      # primary_only: true  # only on the monitor with the password field
+
+# Built-in polkit agent (password pop-up for pkexec, systemctl, mounting, …).
+# Disable any other agent (e.g. hyprpolkitagent): only one can register per session.
+polkit:
+  enabled: true
+  show_details: true        # show the action id and requesting program
 
 # Define custom themes (in addition to built-in: laios, catppuccin-mocha,
 # tokyo-night, nord, rose-pine, gruvbox-dark, kanagawa):

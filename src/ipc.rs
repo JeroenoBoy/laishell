@@ -28,6 +28,8 @@ pub enum IpcRequest {
     },
     WallpaperRandom,
     WallpaperToggleAnimated,
+    /// Lock the session with the built-in lockscreen.
+    Lock,
     Ping,
 }
 

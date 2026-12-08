@@ -24,12 +24,14 @@ On NixOS, the Home Manager module translates your Nix settings into a portable `
   - `d` — **Display Settings**: per-monitor settings menu (`Enter` on any monitor) with full Resolution & Refresh Rate picker, HiDPI Scale picker, Rotation, Position & Mirroring picker (with "Stop mirroring" while a screen mirrors another), DPMS screen power, Enable/Disable, Reset, global Adaptive Sync (VRR), multi-monitor layouts, and `brightnessctl` screen brightness presets
   - `p` — **Improved Wallpaper Engine**: three-column grid of large 16:9 previews supporting both folder-packs (`<pack>/<name>/wallpaper.{png,mp4}`) and flat image/video files, static (`hyprpaper`) + animated (`mpvpaper`) playback, AC-power-aware `auto` mode, and `Random` shuffle
   - `t` — **Live Themes**: palette-preview cards for built-in presets (`laios`, `catppuccin-mocha`, `tokyo-night`, `nord`, `rose-pine`, `gruvbox-dark`, `kanagawa`, `dracula`, `onedark`, `solarized-dark/light`, `everforest`, `ayu-mirage`, `github-dark`, `night-owl`, `monokai`, `oxocarbon`, `material-ocean`, `synthwave`), custom YAML themes, `~/.config/laishell/custom.css`, and an optional `on_theme_change` shell hook
-  - `x` — **Power & Lock**: compact vertical menu with Lock (`hyprlock`), Suspend, Hibernate, Logout, Reboot, Shutdown, each with a one-line explanation
+  - `x` — **Power & Lock**: compact vertical menu with Lock (`laishell lock`), Suspend, Hibernate, Logout, Reboot, Shutdown, each with a one-line explanation
   - `e` — **Emoji Board**: category tabs (`Tab` / `Shift-Tab`) for every emoji group, Unicode symbols and text emoticons; search spans everything with exact matches first, `Enter` copies and closes
   - `f` — **File Finder** (`:find <query>`): fuzzy search over an index of your home directory (`vim.file_roots` to change), newest first; `Enter` opens, `Ctrl-o` opens the folder, `Ctrl-y` copies the path
   - `g` — **Window Finder** (`:fw <query>`): fuzzy search over every open Hyprland window by title, app or workspace, with app icons; listed Alt-Tab style (the window you came from first) and `Enter` jumps to it, switching workspace or group tab as needed
 - **Config-Configurable Top/Bottom Bar**:
   - Multi-monitor `gtk4-layer-shell` bar (Quickshell-style compact floating islands by default, or full-width) with configurable `left`, `center`, `right` widgets (`mode_indicator`, `workspaces`, `active_window`, `clock`, `cpu`, `memory`, `storage`, `temp`, `battery`, `brightness`, `network`, `bluetooth`, `audio`, `wallpaper`, `separator`, and `custom:<id>`)
+- **Lockscreen** (`laishell lock`): `ext-session-lock` lockscreen with PAM auth, a blurred screenshot / wallpaper / image background, and hyprlock-style labels that each pick their own font (family, weight, italic, size), colour and position. Configure it under `lock:` (see `config.example.yaml`). Works as hypridle's `lock_cmd`; without a running daemon it locks on its own.
+- **Polkit Agent**: themed password pop-up for `pkexec`, `systemctl`, disk mounting and anything else that asks polkit. Enabled with `polkit.enabled`; turn off other agents such as `hyprpolkitagent`, since only one can register per session.
 - **Two-Tier Extensibility**:
   - **Zero-recompile YAML / Script Modules & Bar Widgets** in `config.yaml`
   - **Rust Trait Plugins** via `CommandModule` and `BarWidget`
@@ -105,6 +107,7 @@ hl.bind(mainMod .. " + SHIFT + SPACE", hl.dsp.exec_cmd("laishell leader"))
 hl.bind(mainMod .. " + semicolon", hl.dsp.exec_cmd("laishell command"))
 hl.bind(mainMod .. " + SHIFT + W", hl.dsp.exec_cmd("laishell open wallpaper"))
 hl.bind(mainMod .. " + X", hl.dsp.exec_cmd("laishell open power"))
+hl.bind(mainMod .. " + P", hl.dsp.exec_cmd("laishell lock"))
 ```
 
 Or in standard `hyprland.conf`:

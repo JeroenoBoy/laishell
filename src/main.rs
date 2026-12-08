@@ -51,6 +51,8 @@ enum Commands {
     Exec { command: String },
     /// Live-reload config.yaml, bar layout, custom modules, and active theme.
     Reload,
+    /// Lock the session with the built-in lockscreen (runs on its own if the daemon is down).
+    Lock,
     /// Wallpaper management shortcuts (works with or without running daemon).
     Wallpaper {
         #[command(subcommand)]
@@ -106,6 +108,11 @@ fn main() -> ExitCode {
         Commands::Close => dispatch_ipc(&IpcRequest::Close),
         Commands::Exec { command } => dispatch_ipc(&IpcRequest::Exec { command }),
         Commands::Reload => dispatch_ipc(&IpcRequest::Reload),
+        // Prefer the daemon; if it isn't running, lock from this process and wait for unlock.
+        Commands::Lock => match ipc::send_request(&IpcRequest::Lock) {
+            Ok(resp) if resp.ok => Ok(()),
+            _ => laishell::lock::run_standalone(load_config(cli.config.as_deref()).0),
+        },
         Commands::Wallpaper { action } => handle_wallpaper_cli(action, cli.config),
         Commands::PrintDefaultConfig => serde_yaml::to_string(&Config::default())
             .map_err(|e| e.to_string())

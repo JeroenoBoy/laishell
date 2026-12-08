@@ -1,7 +1,7 @@
 pub mod widgets;
 
 use crate::bar::widgets::{build_widget_by_name, BarAction, BarWidgetContext, BuiltBarWidgets};
-use crate::config::{BarPosition, Config};
+use crate::config::{BarLayer, BarPosition, Config};
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -137,7 +137,10 @@ impl BarManager {
 
         win.init_layer_shell();
         win.set_namespace(Some("laishell-bar"));
-        win.set_layer(Layer::Top);
+        win.set_layer(match config.bar.layer {
+            BarLayer::Bottom => Layer::Bottom,
+            BarLayer::Top => Layer::Top,
+        });
         win.set_monitor(Some(monitor));
         win.set_keyboard_mode(KeyboardMode::None);
 

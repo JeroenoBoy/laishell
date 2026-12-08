@@ -1180,6 +1180,8 @@ window, .laishell-root {{
         danger = p.danger,
     );
 
+    css.push_str(&lock_and_polkit_css(config, theme));
+
     let custom_css_path = config_dir().join("custom.css");
     if let Ok(extra) = fs::read_to_string(custom_css_path) {
         if !extra.trim().is_empty() {
@@ -1189,6 +1191,261 @@ window, .laishell-root {{
     }
 
     css
+}
+
+/// CSS `font-family` / `font-weight` / `font-style` for a Pango-style description such as
+/// `"CaskaydiaCove Nerd Font SemiBold Italic"`.
+fn font_css(description: &str) -> String {
+    let desc = gtk4::pango::FontDescription::from_string(description);
+    let family = desc
+        .family()
+        .map(|f| f.to_string())
+        .unwrap_or_else(|| description.to_string());
+    let weight = match desc.weight() {
+        gtk4::pango::Weight::Thin => 100,
+        gtk4::pango::Weight::Ultralight => 200,
+        gtk4::pango::Weight::Light | gtk4::pango::Weight::Semilight => 300,
+        gtk4::pango::Weight::Medium => 500,
+        gtk4::pango::Weight::Semibold => 600,
+        gtk4::pango::Weight::Bold => 700,
+        gtk4::pango::Weight::Ultrabold => 800,
+        gtk4::pango::Weight::Heavy | gtk4::pango::Weight::Ultraheavy => 900,
+        _ => 400,
+    };
+    let style = match desc.style() {
+        gtk4::pango::Style::Italic => "italic",
+        gtk4::pango::Style::Oblique => "oblique",
+        _ => "normal",
+    };
+    format!("font-family: {}; font-weight: {weight}; font-style: {style};", font_stack(&family))
+}
+
+/// Styles for the lockscreen (`lock-*`) and the polkit pop-up (`polkit-*`).
+fn lock_and_polkit_css(config: &Config, theme: &NamedTheme) -> String {
+    let p = &theme.palette;
+    let lock = &config.lock;
+    let input = &lock.input;
+    let color = |name: &str| crate::lock::resolve_color(name, theme);
+    let input_font = if input.font_family.trim().is_empty() {
+        config.font_family.clone()
+    } else {
+        input.font_family.trim().to_string()
+    };
+    let rounding = if input.rounding < 0 {
+        "999px".to_string()
+    } else {
+        format!("{}px", input.rounding)
+    };
+    let fade = if lock.fade_in_ms > 0 {
+        format!(
+            "@keyframes lock-fade {{ from {{ opacity: 0; }} to {{ opacity: 1; }} }}\n\
+             .lock-fade-in {{ animation: lock-fade {}ms ease-out; }}\n",
+            lock.fade_in_ms
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"
+/* ================= LOCKSCREEN ================= */
+window.lock-window {{
+    background: {bg};
+}}
+
+.lock-bg-color {{
+    background: {bg};
+}}
+
+.lock-bg-image {{
+    filter: blur({blur}px);
+    transform: scale({bg_scale});
+}}
+
+.lock-dim {{
+    background: {dim};
+}}
+
+.lock-label {{
+    color: {fg};
+}}
+
+{fade}
+.lock-input {{
+    {input_font_css}
+    font-size: {input_font_size}px;
+    color: {fg};
+    background: {bg_alt};
+    border: {border_width}px solid {border};
+    border-radius: {rounding};
+    padding: 0 16px;
+    box-shadow: none;
+    outline: none;
+    transition: border-color 150ms ease;
+}}
+
+.lock-input text {{
+    color: {fg};
+}}
+
+.lock-input text placeholder {{
+    color: {fg_muted};
+}}
+
+.lock-input-fail {{
+    border-color: {danger};
+    animation: lock-shake 400ms ease-in-out;
+}}
+
+@keyframes lock-shake {{
+    0%, 100% {{ margin-left: 0; margin-right: 0; }}
+    20%, 60% {{ margin-left: 0; margin-right: 16px; }}
+    40%, 80% {{ margin-left: 16px; margin-right: 0; }}
+}}
+
+.lock-status {{
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+.lock-status-info {{ color: {fg_muted}; }}
+.lock-status-warn {{ color: {warning}; }}
+.lock-status-fail {{ color: {danger}; }}
+
+/* ================= POLKIT POP-UP ================= */
+window.polkit-window {{
+    background: transparent;
+}}
+
+.polkit-backdrop {{
+    background: {backdrop};
+}}
+
+.polkit-card {{
+    background: {bg};
+    border: 1px solid {surface};
+    border-radius: {radius_lg}px;
+    padding: 22px 24px 18px 24px;
+}}
+
+window.polkit-fail .polkit-card {{
+    border-color: {danger};
+    animation: lock-shake 400ms ease-in-out;
+}}
+
+.polkit-icon {{
+    font-size: 26px;
+    color: {accent};
+    min-width: 32px;
+}}
+
+.polkit-title {{
+    font-size: 16px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.polkit-message {{
+    font-size: 13px;
+    color: {fg};
+}}
+
+.polkit-details {{
+    font-size: 11px;
+    color: {fg_muted};
+    background: {bg_alt};
+    border-radius: {radius}px;
+    padding: 8px 10px;
+}}
+
+.polkit-who, .polkit-prompt {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {fg_muted};
+    margin-top: 4px;
+}}
+
+.polkit-entry {{
+    background: {bg_alt};
+    color: {fg};
+    border: 1px solid {surface};
+    border-radius: {radius}px;
+    min-height: 34px;
+    padding: 0 10px;
+    box-shadow: none;
+    outline: none;
+}}
+
+.polkit-entry:focus-within {{
+    border-color: {accent};
+}}
+
+.polkit-identity button {{
+    background: {bg_alt};
+    color: {fg};
+    border: 1px solid {surface};
+    border-radius: {radius}px;
+    box-shadow: none;
+}}
+
+.polkit-status {{
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+.polkit-status-info {{ color: {fg_muted}; }}
+.polkit-status-fail {{ color: {danger}; }}
+
+.polkit-btn {{
+    background: {bg_alt};
+    color: {fg};
+    border: 1px solid {surface};
+    border-radius: {radius}px;
+    padding: 6px 16px;
+    font-weight: 700;
+    box-shadow: none;
+}}
+
+.polkit-btn:hover {{
+    background: {surface};
+}}
+
+.polkit-btn-primary {{
+    background: {accent};
+    border-color: {accent};
+    color: {bg};
+}}
+
+.polkit-btn-primary:hover {{
+    background: {accent};
+    opacity: 0.9;
+}}
+
+.polkit-btn:disabled {{
+    opacity: 0.5;
+}}
+"#,
+        bg = p.bg,
+        bg_alt = p.bg_alt,
+        surface = p.surface,
+        fg = p.fg,
+        fg_muted = p.fg_muted,
+        accent = p.accent,
+        warning = p.warning,
+        danger = p.danger,
+        blur = lock.blur,
+        // Blurring samples past the edges and darkens them; zoom slightly to hide that.
+        bg_scale = if lock.blur > 0 { 1.0 + f64::from(lock.blur.min(64)) * 0.008 } else { 1.0 },
+        dim = hex_to_rgba(&p.bg, lock.dim.clamp(0.0, 1.0)),
+        input_font_css = font_css(&input_font),
+        input_font_size = input.font_size.max(6),
+        border_width = input.border_width,
+        border = color(&input.border_color),
+        rounding = rounding,
+        backdrop = hex_to_rgba(&p.bg, 0.55),
+        radius = p.radius,
+        radius_lg = p.radius + 4,
+    )
 }
 
 /// Runs the user's optional `on_theme_change` shell hook after a theme switch.

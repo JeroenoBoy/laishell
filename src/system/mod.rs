@@ -4,6 +4,7 @@ pub mod bluetooth;
 pub mod display;
 pub mod hyprland;
 pub mod media;
+pub mod pam;
 pub mod power;
 pub mod stats;
 pub mod wallpaper;

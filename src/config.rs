@@ -29,6 +29,10 @@ pub struct Config {
     pub wallpaper: WallpaperConfig,
     /// Power / lock command overrides.
     pub power: PowerConfig,
+    /// Built-in lockscreen (`laishell lock`).
+    pub lock: LockConfig,
+    /// Built-in polkit authentication agent (password pop-up for `pkexec`, `systemctl`, …).
+    pub polkit: PolkitConfig,
     /// User-defined or overridden theme palettes.
     pub themes: HashMap<String, ThemePalette>,
     /// User-defined extensible command-mode modules.
@@ -47,6 +51,8 @@ impl Default for Config {
             bar: BarConfig::default(),
             wallpaper: WallpaperConfig::default(),
             power: PowerConfig::default(),
+            lock: LockConfig::default(),
+            polkit: PolkitConfig::default(),
             themes: HashMap::new(),
             custom_modules: Vec::new(),
         }
@@ -100,6 +106,17 @@ pub enum BarPosition {
     Bottom,
 }
 
+/// Layer-shell layer the bar is drawn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarLayer {
+    /// Below all windows: fullscreen apps cover the bar (default).
+    #[default]
+    Bottom,
+    /// Above normal windows; Hyprland may also draw it over fullscreen apps.
+    Top,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarConfig {
@@ -114,6 +131,8 @@ pub struct BarConfig {
     pub margin_right: i32,
     pub spacing: i32,
     pub exclusive_zone: bool,
+    /// `bottom` (default) keeps the bar underneath fullscreen windows; `top` draws it above windows.
+    pub layer: BarLayer,
     /// Optional monitor connector names (e.g. `["eDP-1"]`). Empty means all monitors.
     pub monitors: Vec<String>,
     /// `strftime` format string for the `clock` widget.
@@ -141,6 +160,7 @@ impl Default for BarConfig {
             margin_right: 4,
             spacing: 10,
             exclusive_zone: true,
+            layer: BarLayer::Bottom,
             monitors: Vec::new(),
             clock_format: "%a %d %b %H:%M".to_string(),
             left: vec![
@@ -266,9 +286,9 @@ pub struct PowerConfig {
 impl Default for PowerConfig {
     fn default() -> Self {
         Self {
-            lock_cmd: "hyprlock".to_string(),
+            lock_cmd: "laishell lock".to_string(),
             suspend_cmd: "systemctl suspend".to_string(),
-            hibernate_cmd: "sh -c 'hyprlock & sleep 0.5 && systemctl hibernate'".to_string(),
+            hibernate_cmd: "sh -c 'laishell lock & sleep 1 && systemctl hibernate'".to_string(),
             logout_cmd: "hyprctl dispatch 'hl.dsp.exit()' | grep -qx ok || hyprctl dispatch exit"
                 .to_string(),
             reboot_cmd: "systemctl reboot".to_string(),
@@ -494,9 +514,251 @@ pub fn load_config(path: Option<&Path>) -> (Config, PathBuf) {
     (config, config_path)
 }
 
+/// What is drawn behind the lockscreen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LockBackground {
+    /// A blurred screenshot of each monitor (needs `grim`; falls back to `wallpaper`).
+    #[default]
+    Screenshot,
+    /// The active laishell wallpaper (falls back to `color`).
+    Wallpaper,
+    /// The theme's background colour.
+    Color,
+    /// The image at `lock.background_image`.
+    Image,
+}
+
+/// Anchor of a lockscreen element on one axis (hyprlock's `halign` / `valign`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LockAlign {
+    #[serde(alias = "left", alias = "top")]
+    Start,
+    #[default]
+    Center,
+    #[serde(alias = "right", alias = "bottom")]
+    End,
+}
+
+/// One piece of text on the lockscreen. Every label has its own font, so a lockscreen can mix
+/// families, weights and italics the way a hyprlock config does.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockLabel {
+    /// Pango markup. Placeholders: `{user}`, `{time}`, `{date}`, and the theme colours
+    /// `{fg}`, `{fg_muted}`, `{accent}`, `{accent2}`, `{success}`, `{warning}`, `{danger}`.
+    pub text: String,
+    /// Font family, optionally followed by weight and style, as Pango reads it
+    /// (e.g. `"CaskaydiaCove Nerd Font SemiBold Italic"`). Empty = the global `font_family`.
+    pub font_family: String,
+    /// Size in pixels.
+    pub font_size: u32,
+    /// Theme colour name (`fg`, `fg_muted`, `accent`, …) or a hex colour.
+    pub color: String,
+    pub halign: LockAlign,
+    pub valign: LockAlign,
+    /// Offset in pixels from the anchor; positive `y` moves up (like hyprlock's `position`).
+    pub x: i32,
+    pub y: i32,
+    /// Re-render every N seconds (for `{time}` / `{date}`). `0` = never.
+    pub update: u32,
+    /// Only show on the monitor that has the password field.
+    pub primary_only: bool,
+}
+
+impl Default for LockLabel {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            font_family: String::new(),
+            font_size: 16,
+            color: "fg".to_string(),
+            halign: LockAlign::Center,
+            valign: LockAlign::Center,
+            x: 0,
+            y: 0,
+            update: 0,
+            primary_only: false,
+        }
+    }
+}
+
+impl LockLabel {
+    fn centered(text: &str, font_family: &str, font_size: u32, y: i32) -> Self {
+        Self {
+            text: text.to_string(),
+            font_family: font_family.to_string(),
+            font_size,
+            y,
+            ..Self::default()
+        }
+    }
+}
+
+/// The lockscreen password field.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockInputConfig {
+    pub width: i32,
+    pub height: i32,
+    pub halign: LockAlign,
+    pub valign: LockAlign,
+    /// Offset in pixels from the anchor; positive `y` moves up.
+    pub x: i32,
+    pub y: i32,
+    /// Shown while the field is empty.
+    pub placeholder: String,
+    /// Shown under the field after a wrong password.
+    pub fail_text: String,
+    /// Font of the dots and placeholder. Empty = the global `font_family`.
+    pub font_family: String,
+    pub font_size: u32,
+    /// Border colour: theme colour name or hex.
+    pub border_color: String,
+    pub border_width: u32,
+    /// Corner radius in pixels. `-1` = fully rounded.
+    pub rounding: i32,
+    /// Warn when Caps Lock is on.
+    pub show_caps_lock: bool,
+}
+
+impl Default for LockInputConfig {
+    fn default() -> Self {
+        Self {
+            width: 200,
+            height: 50,
+            halign: LockAlign::Center,
+            valign: LockAlign::Center,
+            x: 0,
+            y: -200,
+            placeholder: "Papers Please!".to_string(),
+            fail_text: "Wrong password".to_string(),
+            font_family: String::new(),
+            font_size: 14,
+            border_color: "accent".to_string(),
+            border_width: 2,
+            rounding: -1,
+            show_caps_lock: true,
+        }
+    }
+}
+
+/// Built-in lockscreen (`laishell lock`), drawn with the Wayland session-lock protocol.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockConfig {
+    /// PAM service that checks the password (a file in `/etc/pam.d`).
+    pub pam_service: String,
+    pub background: LockBackground,
+    /// Image for `background: image` (`~` allowed).
+    pub background_image: String,
+    /// Blur radius in pixels for image backgrounds. `0` = sharp.
+    pub blur: u32,
+    /// Darken the background with the theme colour, `0.0` – `1.0`.
+    pub dim: f64,
+    /// `strftime` format for `{time}`.
+    pub time_format: String,
+    /// `strftime` format for `{date}`.
+    pub date_format: String,
+    /// Seconds after locking during which any key press or click unlocks without a password.
+    pub grace: u32,
+    /// Monitor connector that gets the password field (e.g. `"eDP-1"`). Empty = every monitor.
+    pub primary_monitor: String,
+    /// Fade in over this many milliseconds. `0` = appear at once.
+    pub fade_in_ms: u32,
+    pub input: LockInputConfig,
+    /// Text on the lockscreen, each with its own font and position.
+    pub labels: Vec<LockLabel>,
+}
+
+impl Default for LockConfig {
+    fn default() -> Self {
+        let cove = "CaskaydiaCove Nerd Font";
+        Self {
+            pam_service: "login".to_string(),
+            background: LockBackground::Screenshot,
+            background_image: String::new(),
+            blur: 8,
+            dim: 0.2,
+            time_format: "%H:%M".to_string(),
+            date_format: "%A %d %B".to_string(),
+            grace: 0,
+            primary_monitor: String::new(),
+            fade_in_ms: 200,
+            input: LockInputConfig::default(),
+            labels: vec![
+                LockLabel {
+                    valign: LockAlign::Start,
+                    update: 1,
+                    ..LockLabel::centered("{time}", "", 25, -20)
+                },
+                LockLabel::centered(
+                    "Hi, <span foreground=\"{accent}\">{user}</span> :)",
+                    "",
+                    50,
+                    350,
+                ),
+                LockLabel::centered(
+                    "Are you not me?",
+                    &format!("{cove} SemiBold Italic"),
+                    30,
+                    190,
+                ),
+                LockLabel::centered("Fuck off!", &format!("{cove} Black Italic"), 100, 25),
+                LockLabel::centered("Kindly.", &format!("{cove} Italic"), 15, -50),
+            ],
+        }
+    }
+}
+
+/// Built-in polkit authentication agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolkitConfig {
+    /// Register as the session's polkit agent. Turn this off when another agent
+    /// (e.g. `hyprpolkitagent`) should handle authentication.
+    pub enabled: bool,
+    /// Show the polkit action id and the program asking for permission.
+    pub show_details: bool,
+}
+
+impl Default for PolkitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_details: true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_labels_parse_hyprlock_style() {
+        let raw = r#"
+lock:
+  blur: 0
+  labels:
+    - text: "Kindly."
+      font_family: "CaskaydiaCove Nerd Font Italic"
+      font_size: 15
+      valign: top
+      halign: right
+      y: -50
+"#;
+        let cfg: Config = serde_yaml::from_str(raw).expect("parse lock yaml");
+        assert_eq!(cfg.lock.blur, 0);
+        assert_eq!(cfg.lock.pam_service, "login");
+        let label = &cfg.lock.labels[0];
+        assert_eq!(label.valign, LockAlign::Start);
+        assert_eq!(label.halign, LockAlign::End);
+        assert_eq!(label.y, -50);
+        assert_eq!(label.color, "fg");
+        assert!(cfg.polkit.enabled);
+    }
 
     #[test]
     fn app_dir_falls_back_to_pre_rename_directory() {

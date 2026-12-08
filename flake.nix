@@ -40,6 +40,8 @@
             buildInputs = with pkgs; [
               gtk4
               gtk4-layer-shell
+              polkit
+              linux-pam
               glib
               gdk-pixbuf
               pango
@@ -82,6 +84,8 @@
             buildInputs = with pkgs; [
               gtk4
               gtk4-layer-shell
+              polkit
+              linux-pam
               glib
               gdk-pixbuf
               pango

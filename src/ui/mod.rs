@@ -94,6 +94,10 @@ pub fn run_daemon(
 
         let current_config = Rc::new(RefCell::new(config.clone()));
 
+        // Built-in lockscreen (`laishell lock`) and polkit password pop-up.
+        let lock_screen = crate::lock::LockScreen::new();
+        let polkit_agent = crate::polkit::PolkitAgent::start(&config.polkit);
+
         // Monitor AC power transitions so `animation_mode: auto` automatically switches between
         // mpvpaper (plugged in) and hyprpaper (on battery).
         {
@@ -252,6 +256,8 @@ pub fn run_daemon(
             let bar_tx = bar_action_tx.clone();
             let cfg_path_reload = resolved_cfg_path.clone();
             let custom_reg_ref = Rc::clone(&custom_register);
+            let lock_screen = lock_screen.clone();
+            let polkit_agent = polkit_agent.clone();
 
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(req) = ipc_rx.recv().await {
@@ -292,6 +298,9 @@ pub fn run_daemon(
                             ov_ref
                                 .borrow_mut()
                                 .update_config(new_cfg.clone(), new_state, new_reg);
+                            if let Some(agent) = polkit_agent.as_ref() {
+                                agent.update_config(&new_cfg.polkit);
+                            }
                             *cfg_ref.borrow_mut() = new_cfg;
                         }
                         IpcRequest::WallpaperSet { query } => {
@@ -312,6 +321,10 @@ pub fn run_daemon(
                             st.animation_mode = Some(next);
                             let _ = st.save();
                             wallpaper::restore_last_wallpaper(&cfg.wallpaper, &mut st);
+                        }
+                        IpcRequest::Lock => {
+                            ov_ref.borrow_mut().close();
+                            lock_screen.lock(&cfg_ref.borrow());
                         }
                         IpcRequest::Ping => {}
                     }
