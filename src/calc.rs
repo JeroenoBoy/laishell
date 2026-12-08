@@ -463,11 +463,11 @@ mod tests {
             evaluate_launcher_expr("0b1010 * 3").unwrap().value_str,
             "30"
         );
+        assert_eq!(evaluate_launcher_expr("250 * 20%").unwrap().value_str, "50");
         assert_eq!(
-            evaluate_launcher_expr("250 * 20%").unwrap().value_str,
-            "50"
+            evaluate_launcher_expr("=pi").unwrap().value_str,
+            "3.1415926536"
         );
-        assert_eq!(evaluate_launcher_expr("=pi").unwrap().value_str, "3.1415926536");
     }
 
     #[test]

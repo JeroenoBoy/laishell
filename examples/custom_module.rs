@@ -5,9 +5,7 @@
 //! cargo run --example custom_module
 //! ```
 
-use laishell::{
-    BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
-};
+use laishell::{BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome};
 
 struct PomodoroModule;
 

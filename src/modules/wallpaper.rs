@@ -103,7 +103,9 @@ impl CommandModule for WallpaperModule {
         ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome {
         match action {
-            ItemAction::Refresh => ModuleOutcome::Refresh(Some("Rescanned wallpaper directories".to_string())),
+            ItemAction::Refresh => {
+                ModuleOutcome::Refresh(Some("Rescanned wallpaper directories".to_string()))
+            }
             ItemAction::Toggle => cycle_mode_and_reapply(ctx),
             ItemAction::Select => {
                 let Some(item) = item else {
@@ -118,7 +120,8 @@ impl CommandModule for WallpaperModule {
                 if item.id == "__mode" {
                     // Informational chip: Enter no longer cycles; `t` or `:wall toggle` does.
                     return ModuleOutcome::Stay(Some(
-                        "Press t (or :wall toggle) to change static / animated playback".to_string(),
+                        "Press t (or :wall toggle) to change static / animated playback"
+                            .to_string(),
                     ));
                 }
                 let Some(wp_id) = item.meta.get("wp_id") else {

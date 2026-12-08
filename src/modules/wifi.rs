@@ -1,4 +1,6 @@
-use crate::modules::{BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome};
+use crate::modules::{
+    BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
+};
 use crate::system::wifi;
 
 pub struct WifiModule;
@@ -190,8 +192,7 @@ impl CommandModule for WifiModule {
             ItemAction::Toggle => outcome(wifi::set_radio(!wifi::radio_enabled())),
             ItemAction::Refresh => outcome(wifi::rescan()),
             ItemAction::Delete => {
-                let Some((item, ssid)) =
-                    item.and_then(|it| it.meta.get("ssid").map(|s| (it, s)))
+                let Some((item, ssid)) = item.and_then(|it| it.meta.get("ssid").map(|s| (it, s)))
                 else {
                     return ModuleOutcome::Stay(None);
                 };

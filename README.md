@@ -102,6 +102,7 @@ In `hyprland.lua`:
 hl.bind(mainMod .. " + SPACE", hl.dsp.exec_cmd("laishell toggle"))
 -- Optional direct module shortcuts:
 hl.bind(mainMod .. " + SHIFT + SPACE", hl.dsp.exec_cmd("laishell leader"))
+hl.bind(mainMod .. " + semicolon", hl.dsp.exec_cmd("laishell command"))
 hl.bind(mainMod .. " + SHIFT + W", hl.dsp.exec_cmd("laishell open wallpaper"))
 hl.bind(mainMod .. " + X", hl.dsp.exec_cmd("laishell open power"))
 ```
@@ -122,7 +123,7 @@ Copy [`config.example.yaml`](config.example.yaml) (or generate defaults with `la
 laishell daemon
 ```
 
-Use `laishell toggle`, `laishell leader` (jump straight to the Leader menu instead of the launcher), `laishell open <module>`, `laishell apps [query]` (open the app launcher, optionally already searching), `laishell exec ":theme nord"`, or `laishell reload` from your Hyprland keybinds or terminal.
+Use `laishell toggle`, `laishell leader` (jump straight to the Leader menu instead of the launcher), `laishell open <module>`, `laishell apps [query]` (open the app launcher, optionally already searching), `laishell command [text]` (open the launcher with the `:` command line already active, optionally pre-filled, e.g. `laishell command vol `), `laishell exec ":theme nord"`, or `laishell reload` from your Hyprland keybinds or terminal.
 
 ---
 

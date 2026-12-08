@@ -8,7 +8,8 @@ use crate::system::media::{self, MediaPlayer};
 use crate::system::{audio, bluetooth, display, power, wallpaper, wifi};
 use crate::theme;
 use crate::vim::{
-    ex_command_completions, CommandCompletion, ExCommand, KeyInput, VimEffect, VimMode, VimState,
+    ex_command_completions, CommandCompletion, ExCommand, ExReturnMode, KeyInput, VimEffect,
+    VimMode, VimState,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -323,10 +324,10 @@ impl CommandOverlay {
             let backdrop_ref = backdrop.clone();
             click_ctrl.connect_released(move |_, _, x, y| {
                 if let Some(bounds) = body_ref.compute_bounds(&backdrop_ref) {
-                    let in_rows = y >= bounds.y() as f64
-                        && y <= (bounds.y() + bounds.height()) as f64;
-                    let in_cols = x >= bounds.x() as f64
-                        && x <= (bounds.x() + bounds.width()) as f64;
+                    let in_rows =
+                        y >= bounds.y() as f64 && y <= (bounds.y() + bounds.height()) as f64;
+                    let in_cols =
+                        x >= bounds.x() as f64 && x <= (bounds.x() + bounds.width()) as f64;
                     if in_rows && !in_cols {
                         ov.borrow_mut().close();
                     }
@@ -386,12 +387,7 @@ impl CommandOverlay {
         self.calc_slot.set_size_request(pill_w, -1);
     }
 
-    pub fn update_config(
-        &mut self,
-        config: Config,
-        state: RuntimeState,
-        registry: ModuleRegistry,
-    ) {
+    pub fn update_config(&mut self, config: Config, state: RuntimeState, registry: ModuleRegistry) {
         self.config = config;
         self.state = state;
         self.registry = registry;
@@ -436,12 +432,7 @@ impl CommandOverlay {
         self.render(self_rc);
     }
 
-    pub fn open_module(
-        &mut self,
-        id: &str,
-        force_filter: bool,
-        self_rc: &Rc<RefCell<Self>>,
-    ) {
+    pub fn open_module(&mut self, id: &str, force_filter: bool, self_rc: &Rc<RefCell<Self>>) {
         if id.eq_ignore_ascii_case("leader") || id.eq_ignore_ascii_case("menu") {
             self.open_leader(self_rc);
             return;
@@ -452,8 +443,7 @@ impl CommandOverlay {
             m.id().to_string()
         }) else {
             self.vim.reset_to_leader();
-            self.vim
-                .set_status(format!("Unknown module `{id}`"), true);
+            self.vim.set_status(format!("Unknown module `{id}`"), true);
             self.show();
             self.render(self_rc);
             return;
@@ -497,6 +487,24 @@ impl CommandOverlay {
             self.body_dirty.set(true);
             self.render(self_rc);
         }
+    }
+
+    /// Opens the App Launcher with the `:` Ex-command line active (as if `:` had been
+    /// typed into its empty search bar), optionally pre-filled with `initial`.
+    /// Closes the overlay if it is already showing an Ex-command line.
+    pub fn open_command(&mut self, initial: &str, self_rc: &Rc<RefCell<Self>>) {
+        if self.visible && matches!(self.vim.mode, VimMode::ExCommand { .. }) {
+            self.close();
+            return;
+        }
+        self.open_module("apps", true, self_rc);
+        if self.vim.active_module_id.as_deref() != Some("apps") {
+            return;
+        }
+        self.vim
+            .enter_ex_mode(ExReturnMode::Filter, initial.trim_start());
+        self.body_dirty.set(true);
+        self.render(self_rc);
     }
 
     pub fn execute_ex_raw(&mut self, raw: &str, self_rc: &Rc<RefCell<Self>>) {
@@ -892,8 +900,7 @@ impl CommandOverlay {
                 self.finish_ex_result(res, Some("wallpaper"), self_rc);
             }
             ExCommand::WallpaperToggleMode => {
-                let curr =
-                    wallpaper::effective_animation_mode(&self.config.wallpaper, &self.state);
+                let curr = wallpaper::effective_animation_mode(&self.config.wallpaper, &self.state);
                 let next = curr.next();
                 self.state.animation_mode = Some(next);
                 let _ = self.state.save();
@@ -935,9 +942,7 @@ impl CommandOverlay {
             ExCommand::SetScale { scale, monitor } => {
                 let monitors = display::list_monitors();
                 let target = if let Some(ref name) = monitor {
-                    monitors
-                        .iter()
-                        .find(|m| m.name.eq_ignore_ascii_case(name))
+                    monitors.iter().find(|m| m.name.eq_ignore_ascii_case(name))
                 } else {
                     monitors.iter().find(|m| m.focused).or(monitors.first())
                 };
@@ -950,9 +955,7 @@ impl CommandOverlay {
             ExCommand::SetRotate { transform, monitor } => {
                 let monitors = display::list_monitors();
                 let target = if let Some(ref name) = monitor {
-                    monitors
-                        .iter()
-                        .find(|m| m.name.eq_ignore_ascii_case(name))
+                    monitors.iter().find(|m| m.name.eq_ignore_ascii_case(name))
                 } else {
                     monitors.iter().find(|m| m.focused).or(monitors.first())
                 };
@@ -1091,8 +1094,9 @@ impl CommandOverlay {
             VimMode::Leader => {
                 self.search_icon.set_text("󰍉");
                 self.search_text.add_css_class("placeholder");
-                self.search_text
-                    .set_text("Press a key to open a module, Space to search apps, or : for commands");
+                self.search_text.set_text(
+                    "Press a key to open a module, Space to search apps, or : for commands",
+                );
             }
             VimMode::ModuleNormal => {
                 self.search_icon.set_text("󰍉");
@@ -1109,7 +1113,11 @@ impl CommandOverlay {
         // 3. Count / prefix badge
         let is_ex_mode = matches!(self.vim.mode, VimMode::ExCommand { .. });
         let ex_completions = if is_ex_mode {
-            ex_command_completions(&self.vim.command_buffer, &self.registry, &self.theme_names())
+            ex_command_completions(
+                &self.vim.command_buffer,
+                &self.registry,
+                &self.theme_names(),
+            )
         } else {
             Vec::new()
         };
@@ -1124,7 +1132,11 @@ impl CommandOverlay {
         if is_ex_mode {
             let total = ex_completions.len();
             if total > 0 {
-                count_parts.push(format!("{}/{}", self.vim.ex_selected.min(total - 1) + 1, total));
+                count_parts.push(format!(
+                    "{}/{}",
+                    self.vim.ex_selected.min(total - 1) + 1,
+                    total
+                ));
             } else {
                 count_parts.push("0/0".to_string());
             }
@@ -1174,9 +1186,9 @@ impl CommandOverlay {
         if prev.as_ref() == Some(&key) && !self.body_dirty.get() {
             self.sync_selection(sel);
         } else {
-            let context_changed = prev
-                .as_ref()
-                .map_or(true, |p| p.kind != key.kind || p.module != key.module || p.query != key.query);
+            let context_changed = prev.as_ref().is_none_or(|p| {
+                p.kind != key.kind || p.module != key.module || p.query != key.query
+            });
 
             while let Some(child) = self.calc_slot.first_child() {
                 self.calc_slot.remove(&child);
@@ -1200,11 +1212,16 @@ impl CommandOverlay {
                 BodyKind::Empty => {
                     let query = self.vim.filter_query.trim();
                     let (title, hint) = if query.is_empty() {
-                        ("Nothing here yet", "Press r to refresh, or Esc to go back".to_string())
+                        (
+                            "Nothing here yet",
+                            "Press r to refresh, or Esc to go back".to_string(),
+                        )
                     } else if self.vim.active_module_id.as_deref() == Some("apps") {
                         (
                             "No apps found",
-                            format!("Nothing matches “{query}” · try a shorter name, or : for commands"),
+                            format!(
+                                "Nothing matches “{query}” · try a shorter name, or : for commands"
+                            ),
                         )
                     } else {
                         (
@@ -1390,7 +1407,14 @@ impl CommandOverlay {
                     let n = parts.len();
                     for (i, part) in parts.into_iter().enumerate() {
                         let back = n - 1 - i;
-                        crumbs.push((part, if back == 0 { None } else { Some(Crumb::Back(back)) }));
+                        crumbs.push((
+                            part,
+                            if back == 0 {
+                                None
+                            } else {
+                                Some(Crumb::Back(back))
+                            },
+                        ));
                     }
                 }
             }
@@ -1399,7 +1423,11 @@ impl CommandOverlay {
         let last = crumbs.len().saturating_sub(1);
         for (i, (label, action)) in crumbs.into_iter().enumerate() {
             let lbl = gtk4::Label::new(Some(&label));
-            lbl.add_css_class(if action.is_some() { "crumb-link" } else { "crumb-current" });
+            lbl.add_css_class(if action.is_some() {
+                "crumb-link"
+            } else {
+                "crumb-current"
+            });
             if let Some(action) = action {
                 let ov = Rc::clone(self_rc);
                 let click = gtk4::GestureClick::new();
@@ -1562,7 +1590,12 @@ impl CommandOverlay {
                     order.push(p.id.clone());
                 }
             }
-            players.sort_by_key(|p| order.iter().position(|id| *id == p.id).unwrap_or(usize::MAX));
+            players.sort_by_key(|p| {
+                order
+                    .iter()
+                    .position(|id| *id == p.id)
+                    .unwrap_or(usize::MAX)
+            });
         }
         let apps_active = self.vim.active_module_id.as_deref() == Some("apps");
         let changed = {
@@ -1620,7 +1653,11 @@ impl CommandOverlay {
             }
         };
         match key {
-            KeyInput::Escape | KeyInput::Ctrl('[') | KeyInput::Ctrl('t') | KeyInput::Up | KeyInput::Char('k') => {
+            KeyInput::Escape
+            | KeyInput::Ctrl('[')
+            | KeyInput::Ctrl('t')
+            | KeyInput::Up
+            | KeyInput::Char('k') => {
                 self.set_media_focus(None);
             }
             KeyInput::Left | KeyInput::Char('h') => {
@@ -1639,7 +1676,9 @@ impl CommandOverlay {
                 cmd(MediaCommand::Control("next"));
             }
             KeyInput::Char('[') | KeyInput::Char('-') => cmd(MediaCommand::Seek(-5)),
-            KeyInput::Char(']') | KeyInput::Char('=') | KeyInput::Char('+') => cmd(MediaCommand::Seek(5)),
+            KeyInput::Char(']') | KeyInput::Char('=') | KeyInput::Char('+') => {
+                cmd(MediaCommand::Seek(5))
+            }
             KeyInput::Char('q') => {
                 self.close();
                 return true;
@@ -1711,7 +1750,7 @@ impl CommandOverlay {
             let Ok(ov) = rc.try_borrow() else {
                 return glib::ControlFlow::Continue;
             };
-            let done = ov.rendered_sel.get().map_or(true, |s| ov.try_reveal(s)) || frames.get() > 60;
+            let done = ov.rendered_sel.get().is_none_or(|s| ov.try_reveal(s)) || frames.get() > 60;
             if done {
                 ov.scroll_tick_active.set(false);
                 glib::ControlFlow::Break
@@ -1739,9 +1778,8 @@ impl CommandOverlay {
             let is_selected = pos == selected;
             let badge_style = match comp.category.as_str() {
                 "Module" => BadgeStyle::Active,
-                "Setting" | "Audio" | "Display" | "Network" | "Bluetooth" | "Wallpaper" | "Calc" => {
-                    BadgeStyle::Accent
-                }
+                "Setting" | "Audio" | "Display" | "Network" | "Bluetooth" | "Wallpaper"
+                | "Calc" => BadgeStyle::Accent,
                 "Power" => BadgeStyle::Danger,
                 "Theme" => BadgeStyle::Warning,
                 _ => BadgeStyle::Normal,
@@ -1977,7 +2015,13 @@ impl CommandOverlay {
             });
             tile.add_controller(click);
 
-            grid.attach(&tile, (app_idx % cols) as i32, (app_idx / cols) as i32, 1, 1);
+            grid.attach(
+                &tile,
+                (app_idx % cols) as i32,
+                (app_idx / cols) as i32,
+                1,
+                1,
+            );
             self.item_widgets.borrow_mut().push(tile.upcast());
         }
 
@@ -2256,8 +2300,20 @@ fn build_palette_preview(palette: &str) -> gtk4::DrawingArea {
             cr.new_sub_path();
             cr.arc(x + rw - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
             cr.arc(x + rw - r, y + rh - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-            cr.arc(x + r, y + rh - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-            cr.arc(x + r, y + r, r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+            cr.arc(
+                x + r,
+                y + rh - r,
+                r,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+            );
+            cr.arc(
+                x + r,
+                y + r,
+                r,
+                std::f64::consts::PI,
+                3.0 * std::f64::consts::FRAC_PI_2,
+            );
             cr.close_path();
         };
 
@@ -2292,14 +2348,20 @@ fn build_palette_preview(palette: &str) -> gtk4::DrawingArea {
         // Accent swatches
         let swatches = [4usize, 5, 6, 7, 8, 3, 2];
         let gap = 8.0;
-        let size = ((w - 20.0 - gap * (swatches.len() as f64 - 1.0)) / swatches.len() as f64)
-            .min(26.0);
+        let size =
+            ((w - 20.0 - gap * (swatches.len() as f64 - 1.0)) / swatches.len() as f64).min(26.0);
         let total = size * swatches.len() as f64 + gap * (swatches.len() as f64 - 1.0);
         let mut x = (w - total) / 2.0;
         for idx in swatches {
             let (r, g, b) = c(idx);
             cr.set_source_rgb(r, g, b);
-            cr.arc(x + size / 2.0, h - 26.0, size / 2.0, 0.0, 2.0 * std::f64::consts::PI);
+            cr.arc(
+                x + size / 2.0,
+                h - 26.0,
+                size / 2.0,
+                0.0,
+                2.0 * std::f64::consts::PI,
+            );
             let _ = cr.fill();
             x += size + gap;
         }
@@ -2319,7 +2381,11 @@ const APP_TILE_SLOT: i32 = 140;
 fn compute_content_width(config: &Config) -> i32 {
     let configured = config.vim.overlay_width;
     let Some(mon_w) = overlay_monitor_width() else {
-        return if configured > 0 { configured.max(480) } else { AUTO_MIN_CONTENT_WIDTH };
+        return if configured > 0 {
+            configured.max(480)
+        } else {
+            AUTO_MIN_CONTENT_WIDTH
+        };
     };
     let fit = (mon_w - 80).max(480);
     if configured > 0 {
@@ -2434,7 +2500,10 @@ fn glide_media_progress(w: &MediaCardWidgets) {
 }
 
 /// One now-playing card: album art, full-width title/artist, transport buttons and progress.
-fn build_media_card(player: &MediaPlayer, self_rc: &Rc<RefCell<CommandOverlay>>) -> MediaCardWidgets {
+fn build_media_card(
+    player: &MediaPlayer,
+    self_rc: &Rc<RefCell<CommandOverlay>>,
+) -> MediaCardWidgets {
     let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     card.add_css_class("media-card");
     card.set_size_request(430, -1);
@@ -2493,11 +2562,7 @@ fn build_media_card(player: &MediaPlayer, self_rc: &Rc<RefCell<CommandOverlay>>)
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     let play_glyph = if player.is_playing() { "󰏤" } else { "󰐊" };
-    for (glyph, action) in [
-        ("󰒮", "previous"),
-        (play_glyph, "play-pause"),
-        ("󰒭", "next"),
-    ] {
+    for (glyph, action) in [("󰒮", "previous"), (play_glyph, "play-pause"), ("󰒭", "next")] {
         let btn = gtk4::Button::with_label(glyph);
         btn.add_css_class("media-btn");
         btn.set_has_frame(false);

@@ -117,11 +117,9 @@ impl CommandModule for AudioModule {
                 ("m/Space", "mute"),
                 ("Esc", "back"),
             ],
-            AudioView::Cards | AudioView::CardProfiles(_) => vec![
-                ("j/k", "move"),
-                ("Enter", "apply profile"),
-                ("Esc", "back"),
-            ],
+            AudioView::Cards | AudioView::CardProfiles(_) => {
+                vec![("j/k", "move"), ("Enter", "apply profile"), ("Esc", "back")]
+            }
         }
     }
 
@@ -371,7 +369,10 @@ fn build_overview_items() -> Vec<ModuleItem> {
                     BadgeStyle::Normal
                 },
             )
-            .with_search(format!("media player {} {} {}", player.id, player.title, player.artist))
+            .with_search(format!(
+                "media player {} {} {}",
+                player.id, player.title, player.artist
+            ))
             .with_meta("player_id", player.id.clone());
         if player.length_us > 0 {
             item = item.with_progress(player.progress());
@@ -485,24 +486,24 @@ fn build_cards_list() -> Vec<ModuleItem> {
         let is_off = active_prof.eq_ignore_ascii_case("Off");
         items.push(
             ModuleItem::new(format!("card:{}", card.device_id), card.description.clone())
-            .with_subtitle(format!(
-                "Mode: {active_prof} · {} available",
-                card.profiles.len()
-            ))
-            .with_icon("󰓃")
-            .with_badge(
-                "Change ›",
-                if is_off {
-                    BadgeStyle::Normal
-                } else {
-                    BadgeStyle::Accent
-                },
-            )
-            .with_search(format!(
-                "profile card device {} {}",
-                card.description, active_prof
-            ))
-            .with_meta("card_profiles_device", card.device_id.to_string()),
+                .with_subtitle(format!(
+                    "Mode: {active_prof} · {} available",
+                    card.profiles.len()
+                ))
+                .with_icon("󰓃")
+                .with_badge(
+                    "Change ›",
+                    if is_off {
+                        BadgeStyle::Normal
+                    } else {
+                        BadgeStyle::Accent
+                    },
+                )
+                .with_search(format!(
+                    "profile card device {} {}",
+                    card.description, active_prof
+                ))
+                .with_meta("card_profiles_device", card.device_id.to_string()),
         );
     }
     items
@@ -535,13 +536,16 @@ fn build_node_item(node: &audio::AudioNode) -> ModuleItem {
     };
 
     ModuleItem::new(format!("node:{}", node.id), node.name.clone())
-    .with_subtitle(sub)
-    .with_icon(icon)
-    .with_badge(badge, style)
-    .with_section("Devices")
-    .with_progress((node.volume_pct as f64 / 100.0).min(1.0))
-    .with_search(format!("{} {} {} output input sink source", node.name, kind_label, node.id))
-    .with_meta("node_id", node.id.to_string())
+        .with_subtitle(sub)
+        .with_icon(icon)
+        .with_badge(badge, style)
+        .with_section("Devices")
+        .with_progress((node.volume_pct as f64 / 100.0).min(1.0))
+        .with_search(format!(
+            "{} {} {} output input sink source",
+            node.name, kind_label, node.id
+        ))
+        .with_meta("node_id", node.id.to_string())
 }
 
 fn build_card_profiles_items(dev_id: u32) -> Vec<ModuleItem> {
@@ -562,13 +566,16 @@ fn build_card_profiles_items(dev_id: u32) -> Vec<ModuleItem> {
             ("Use".to_string(), BadgeStyle::Accent)
         };
         items.push(
-            ModuleItem::new(format!("prof:{}:{}", dev_id, prof.index), prof.description.clone())
-                .with_subtitle(prof.name.clone())
-                .with_icon("󰓃")
-                .with_badge(badge, style)
-                .with_search(format!("{} {}", prof.description, prof.name))
-                .with_meta("apply_profile_device", dev_id.to_string())
-                .with_meta("apply_profile_index", prof.index.to_string()),
+            ModuleItem::new(
+                format!("prof:{}:{}", dev_id, prof.index),
+                prof.description.clone(),
+            )
+            .with_subtitle(prof.name.clone())
+            .with_icon("󰓃")
+            .with_badge(badge, style)
+            .with_search(format!("{} {}", prof.description, prof.name))
+            .with_meta("apply_profile_device", dev_id.to_string())
+            .with_meta("apply_profile_index", prof.index.to_string()),
         );
     }
 

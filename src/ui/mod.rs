@@ -271,6 +271,9 @@ pub fn run_daemon(
                         IpcRequest::Exec { command } => {
                             ov_ref.borrow_mut().execute_ex_raw(&command, &ov_ref);
                         }
+                        IpcRequest::OpenCommand { initial } => {
+                            ov_ref.borrow_mut().open_command(&initial, &ov_ref);
+                        }
                         IpcRequest::Reload => {
                             let (new_cfg, _) = load_config(Some(&cfg_path_reload));
                             let new_state = RuntimeState::load();

@@ -256,9 +256,12 @@ impl CommandModule for FilesModule {
         }
         let idx = self.index.lock().ok()?;
         if idx.items.is_empty() && idx.scanning {
-            return Some(Arc::new(vec![ModuleItem::new("__indexing", "Indexing files…")
-                .with_subtitle("This takes a few seconds the first time · press r to refresh")
-                .with_icon("󰑓")]));
+            return Some(Arc::new(vec![ModuleItem::new(
+                "__indexing",
+                "Indexing files…",
+            )
+            .with_subtitle("This takes a few seconds the first time · press r to refresh")
+            .with_icon("󰑓")]));
         }
         Some(Arc::clone(&idx.items))
     }

@@ -63,7 +63,10 @@ impl BuiltBarWidgets {
             let mut child = container.first_child();
             while let Some(w) = child {
                 child = w.next_sibling();
-                let id = w.widget_name().strip_prefix("ws-").and_then(|n| n.parse::<i32>().ok());
+                let id = w
+                    .widget_name()
+                    .strip_prefix("ws-")
+                    .and_then(|n| n.parse::<i32>().ok());
                 match (id, w.downcast::<gtk4::Button>()) {
                     (Some(id), Ok(btn)) if ids.contains(&id) => existing.push((id, btn)),
                     (_, Ok(btn)) => container.remove(&btn),
@@ -132,7 +135,10 @@ pub fn build_widget_by_name(
             .custom_widgets
             .iter()
             .find(|w| w.id == custom_id)?;
-        return Some(build_custom_widget(custom_cfg.clone(), ctx.action_tx.clone()));
+        return Some(build_custom_widget(
+            custom_cfg.clone(),
+            ctx.action_tx.clone(),
+        ));
     }
 
     match name {
@@ -158,7 +164,10 @@ pub fn build_widget_by_name(
         _ => {
             // Check if user put the bare custom widget id without `custom:` prefix
             if let Some(custom_cfg) = ctx.config.bar.custom_widgets.iter().find(|w| w.id == name) {
-                return Some(build_custom_widget(custom_cfg.clone(), ctx.action_tx.clone()));
+                return Some(build_custom_widget(
+                    custom_cfg.clone(),
+                    ctx.action_tx.clone(),
+                ));
             }
             None
         }
@@ -360,12 +369,8 @@ fn build_temp() -> gtk4::Widget {
 }
 
 fn build_battery() -> gtk4::Widget {
-    const ICONS_CHARGING: &[&str] = &[
-        "󰢟", "󰢜", "󰂆", "󰂇", "󰂈", "󰢝", "󰂉", "󰢞", "󰂊", "󰂋", "󰂅",
-    ];
-    const ICONS_DISCHARGING: &[&str] = &[
-        "󰂎", "󱊡", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹",
-    ];
+    const ICONS_CHARGING: &[&str] = &["󰢟", "󰢜", "󰂆", "󰂇", "󰂈", "󰢝", "󰂉", "󰢞", "󰂊", "󰂋", "󰂅"];
+    const ICONS_DISCHARGING: &[&str] = &["󰂎", "󱊡", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"];
 
     let label = gtk4::Label::new(None);
     label.add_css_class("bar-pill");
@@ -439,9 +444,17 @@ fn build_brightness(action_tx: async_channel::Sender<BarAction>) -> gtk4::Widget
     label.add_css_class("bar-pill");
     spawn_polled_label(&label, Duration::from_secs(3), || {
         if let Some(pct) = display::get_brightness_pct() {
-            (format!("󰃠 {pct}%"), Some("Open Display Settings".to_string()), None)
+            (
+                format!("󰃠 {pct}%"),
+                Some("Open Display Settings".to_string()),
+                None,
+            )
         } else {
-            ("󰍹".to_string(), Some("Open Display Settings".to_string()), None)
+            (
+                "󰍹".to_string(),
+                Some("Open Display Settings".to_string()),
+                None,
+            )
         }
     });
     make_clickable_pill(

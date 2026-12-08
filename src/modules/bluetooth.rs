@@ -1,4 +1,6 @@
-use crate::modules::{BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome};
+use crate::modules::{
+    BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
+};
 use crate::system::bluetooth;
 
 pub struct BluetoothModule;
@@ -112,7 +114,9 @@ impl CommandModule for BluetoothModule {
         if devices.is_empty() {
             items.push(
                 ModuleItem::new("__empty", "No devices yet")
-                    .with_subtitle("Put your device in pairing mode, then choose Search for devices")
+                    .with_subtitle(
+                        "Put your device in pairing mode, then choose Search for devices",
+                    )
                     .with_icon("󰂲")
                     .with_section("Devices"),
             );
@@ -176,13 +180,15 @@ impl CommandModule for BluetoothModule {
                 }
                 .to_string(),
             ),
-            (ItemAction::Select, _) if item.meta.contains_key("mac") => Some(if flag("connected") {
-                format!("Disconnecting {}…", item.title)
-            } else if flag("paired") {
-                format!("Connecting to {}…", item.title)
-            } else {
-                format!("Pairing with {}…", item.title)
-            }),
+            (ItemAction::Select, _) if item.meta.contains_key("mac") => {
+                Some(if flag("connected") {
+                    format!("Disconnecting {}…", item.title)
+                } else if flag("paired") {
+                    format!("Connecting to {}…", item.title)
+                } else {
+                    format!("Pairing with {}…", item.title)
+                })
+            }
             (ItemAction::Delete, _) if item.meta.contains_key("mac") => {
                 Some(format!("Forgetting {}…", item.title))
             }
@@ -206,10 +212,7 @@ impl CommandModule for BluetoothModule {
                 let Some(mac) = item.meta.get("mac") else {
                     return ModuleOutcome::Stay(None);
                 };
-                device_outcome(
-                    bluetooth::remove(mac),
-                    format!("Forgot {}", item.title),
-                )
+                device_outcome(bluetooth::remove(mac), format!("Forgot {}", item.title))
             }
             ItemAction::Select => {
                 let Some(item) = item else {

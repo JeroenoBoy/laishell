@@ -1,11 +1,11 @@
 use clap::{Parser, Subcommand};
-use std::io::{self, Write};
-use std::path::PathBuf;
-use std::process::ExitCode;
 use laishell::config::{load_config, Config, RuntimeState};
 use laishell::ipc::{self, IpcRequest};
 use laishell::system::wallpaper;
 use laishell::ui;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -38,6 +38,12 @@ enum Commands {
     Apps {
         /// Search text to start with.
         query: Vec<String>,
+    },
+    /// Open the App Launcher with the `:` Ex-command line active, optionally pre-filled (e.g. `laishell command vol `).
+    #[command(visible_alias = "cmd")]
+    Command {
+        /// Ex-command text to start with.
+        initial: Vec<String>,
     },
     /// Close the Vim Command Mode overlay.
     Close,
@@ -94,6 +100,9 @@ fn main() -> ExitCode {
                 })
             }
         }
+        Commands::Command { initial } => dispatch_ipc(&IpcRequest::OpenCommand {
+            initial: initial.join(" "),
+        }),
         Commands::Close => dispatch_ipc(&IpcRequest::Close),
         Commands::Exec { command } => dispatch_ipc(&IpcRequest::Exec { command }),
         Commands::Reload => dispatch_ipc(&IpcRequest::Reload),

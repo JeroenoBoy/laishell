@@ -1,5 +1,7 @@
 use crate::config::{Config, CustomModuleConfig, CustomModuleItemConfig};
-use crate::modules::{BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome};
+use crate::modules::{
+    BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
+};
 use crate::system::{run_cmd, spawn_shell_detached};
 
 /// Declarative, zero-recompile extendable CommandModule loaded from `config.yaml`.
@@ -30,7 +32,10 @@ impl CustomCommandModule {
         // First try JSON array of CustomModuleItemConfig
         if trimmed.starts_with('[') {
             if let Ok(parsed) = serde_json::from_str::<Vec<CustomModuleItemConfig>>(trimmed) {
-                return parsed.into_iter().map(|it| self.to_module_item(it)).collect();
+                return parsed
+                    .into_iter()
+                    .map(|it| self.to_module_item(it))
+                    .collect();
             }
         }
 
@@ -42,8 +47,18 @@ impl CustomCommandModule {
             .map(|(idx, line)| {
                 let parts: Vec<&str> = line.split('\t').collect();
                 let (id, title, subtitle, badge) = match parts.as_slice() {
-                    [only] => (only.to_string(), only.to_string(), String::new(), String::new()),
-                    [id, title] => (id.to_string(), title.to_string(), String::new(), String::new()),
+                    [only] => (
+                        only.to_string(),
+                        only.to_string(),
+                        String::new(),
+                        String::new(),
+                    ),
+                    [id, title] => (
+                        id.to_string(),
+                        title.to_string(),
+                        String::new(),
+                        String::new(),
+                    ),
                     [id, title, sub] => (
                         id.to_string(),
                         title.to_string(),
@@ -56,7 +71,12 @@ impl CustomCommandModule {
                         sub.to_string(),
                         badge.to_string(),
                     ),
-                    _ => (format!("item-{idx}"), line.to_string(), String::new(), String::new()),
+                    _ => (
+                        format!("item-{idx}"),
+                        line.to_string(),
+                        String::new(),
+                        String::new(),
+                    ),
                 };
                 self.to_module_item(CustomModuleItemConfig {
                     id: id.clone(),

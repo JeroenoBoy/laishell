@@ -30,10 +30,7 @@ pub fn set_monitor_scale(mon: &HyprMonitor, scale: f64) -> Result<String, String
 pub fn set_monitor_scale_auto(mon: &HyprMonitor) -> Result<String, String> {
     let mode = format!("{}x{}@{:.2}", mon.width, mon.height, mon.refresh_rate);
     let pos = format!("{}x{}", mon.x, mon.y);
-    let rule = format!(
-        "{},{mode},{pos},auto,transform,{}",
-        mon.name, mon.transform
-    );
+    let rule = format!("{},{mode},{pos},auto,transform,{}", mon.name, mon.transform);
     hyprland::set_monitor_keyword(&rule)?;
     Ok(format!("{} scale → auto", mon.name))
 }
@@ -153,14 +150,21 @@ pub fn stop_mirroring(mon: &HyprMonitor) -> Result<String, String> {
     if !mon.is_mirror() {
         return Err(format!("{} is not mirroring another screen", mon.name));
     }
-    let rule = format!("{},preferred,auto-right,{:.2}", mon.name, mon.scale.max(0.5));
+    let rule = format!(
+        "{},preferred,auto-right,{:.2}",
+        mon.name,
+        mon.scale.max(0.5)
+    );
     hyprland::set_monitor_keyword(&rule)?;
     Ok(format!("{} shows its own picture again", mon.name))
 }
 
 /// Stops every mirror; errors if no screen is mirroring.
 pub fn stop_all_mirroring() -> Result<String, String> {
-    let mirrors: Vec<HyprMonitor> = list_monitors().into_iter().filter(|m| m.is_mirror()).collect();
+    let mirrors: Vec<HyprMonitor> = list_monitors()
+        .into_iter()
+        .filter(|m| m.is_mirror())
+        .collect();
     if mirrors.is_empty() {
         return Err("No screen is mirroring".to_string());
     }
@@ -255,7 +259,10 @@ pub fn apply_multi_monitor_layout(layout: &str) -> Result<String, String> {
                 "{},preferred,auto-right,{:.2}",
                 secondary.name, secondary.scale
             ))?;
-            Ok(format!("Extended {} right of {}", secondary.name, primary.name))
+            Ok(format!(
+                "Extended {} right of {}",
+                secondary.name, primary.name
+            ))
         }
         "extend-left" => {
             hyprland::set_monitor_keyword(&format!(
@@ -266,7 +273,10 @@ pub fn apply_multi_monitor_layout(layout: &str) -> Result<String, String> {
                 "{},preferred,auto-left,{:.2}",
                 secondary.name, secondary.scale
             ))?;
-            Ok(format!("Extended {} left of {}", secondary.name, primary.name))
+            Ok(format!(
+                "Extended {} left of {}",
+                secondary.name, primary.name
+            ))
         }
         "mirror" => {
             hyprland::set_monitor_keyword(&format!(

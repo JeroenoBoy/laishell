@@ -88,7 +88,9 @@ impl CommandModule for AppsModule {
         ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome {
         match action {
-            ItemAction::Refresh => ModuleOutcome::Refresh(Some("Reloaded applications".to_string())),
+            ItemAction::Refresh => {
+                ModuleOutcome::Refresh(Some("Reloaded applications".to_string()))
+            }
             ItemAction::Select => {
                 let Some(item) = item else {
                     return ModuleOutcome::Stay(None);
@@ -109,7 +111,11 @@ impl CommandModule for AppsModule {
                     comment: item.subtitle.clone(),
                     exec: item.meta.get("exec").cloned().unwrap_or_default(),
                     icon: item.icon_name.clone(),
-                    terminal: item.meta.get("terminal").map(|s| s == "true").unwrap_or(false),
+                    terminal: item
+                        .meta
+                        .get("terminal")
+                        .map(|s| s == "true")
+                        .unwrap_or(false),
                     keywords: Vec::new(),
                     categories: Vec::new(),
                     wm_class: None,

@@ -221,5 +221,3 @@ mod tests {
         assert!(!is_charging_status("Discharging", true));
     }
 }
-
-

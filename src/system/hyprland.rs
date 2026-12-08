@@ -133,7 +133,10 @@ fn lua_then_legacy(lua: &[&str], legacy: &[&str]) -> Result<(), String> {
 
 pub fn switch_workspace(id: i32) -> Result<(), String> {
     let id = id.to_string();
-    let lua = format!("hl.dispatch(hl.dsp.focus({{ workspace = {} }}))", lua_str(&id));
+    let lua = format!(
+        "hl.dispatch(hl.dsp.focus({{ workspace = {} }}))",
+        lua_str(&id)
+    );
     lua_then_legacy(&["eval", &lua], &["dispatch", "workspace", &id])
 }
 
@@ -248,7 +251,10 @@ pub fn mirroring_outputs() -> Vec<String> {
 /// into the body of an `hl.monitor({ ... })` Lua table.
 fn monitor_rule_to_lua(rule: &str) -> String {
     let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
-    let mut fields = vec![format!("output = {}", lua_str(parts.first().copied().unwrap_or("")))];
+    let mut fields = vec![format!(
+        "output = {}",
+        lua_str(parts.first().copied().unwrap_or(""))
+    )];
     if parts.get(1) == Some(&"disable") {
         fields.push("disabled = true".to_string());
     } else {
@@ -309,7 +315,10 @@ pub fn set_dpms(state: &str, monitor: Option<&str>) -> Result<(), String> {
             lua_str(state),
             lua_str(m)
         ),
-        None => format!("hl.dispatch(hl.dsp.dpms({{ action = {} }}))", lua_str(state)),
+        None => format!(
+            "hl.dispatch(hl.dsp.dpms({{ action = {} }}))",
+            lua_str(state)
+        ),
     };
     lua_then_legacy(&["eval", &lua], &legacy)
 }
@@ -352,17 +361,11 @@ pub fn spawn_event_listener(tx: async_channel::Sender<HyprEvent>) {
                     continue;
                 };
                 let msg = match event {
-                    "workspace"
-                    | "workspacev2"
-                    | "createworkspace"
-                    | "createworkspacev2"
-                    | "destroyworkspace"
-                    | "destroyworkspacev2"
-                    | "moveworkspace"
-                    | "focusedmon"
-                    | "openwindow"
-                    | "closewindow"
-                    | "movewindow" => Some(HyprEvent::WorkspacesChanged),
+                    "workspace" | "workspacev2" | "createworkspace" | "createworkspacev2"
+                    | "destroyworkspace" | "destroyworkspacev2" | "moveworkspace"
+                    | "focusedmon" | "openwindow" | "closewindow" | "movewindow" => {
+                        Some(HyprEvent::WorkspacesChanged)
+                    }
                     "activewindow" => {
                         let title = data
                             .split_once(',')

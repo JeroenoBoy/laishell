@@ -112,10 +112,7 @@ pub fn parse_pw_dump_cards(raw: &str) -> Vec<AudioCard> {
             .and_then(Value::as_array)
         {
             if let Some(first) = arr.first() {
-                active_profile_index = first
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32);
+                active_profile_index = first.get("index").and_then(Value::as_u64).map(|v| v as u32);
                 active_profile_desc = first
                     .get("description")
                     .or_else(|| first.get("name"))

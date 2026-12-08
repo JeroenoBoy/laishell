@@ -248,79 +248,118 @@ fn extra_themes() -> Vec<NamedTheme> {
         preset(
             "dracula",
             "Dark purple with vivid pink, cyan and green accents",
-            ["#282a36", "#21222c", "#44475a", "#6272a4", "#f8f8f2", "#bd93f9", "#bd93f9", "#8be9fd", "#50fa7b", "#f1fa8c", "#ff5555"],
+            [
+                "#282a36", "#21222c", "#44475a", "#6272a4", "#f8f8f2", "#bd93f9", "#bd93f9",
+                "#8be9fd", "#50fa7b", "#f1fa8c", "#ff5555",
+            ],
             10,
         ),
         preset(
             "onedark-vivid",
             "One Dark with saturated, high-chroma accents",
-            ["#282c34", "#21252b", "#353b45", "#4b5263", "#abb2bf", "#7f848e", "#61afef", "#2bbac5", "#89ca78", "#e5c07b", "#ef596f"],
+            [
+                "#282c34", "#21252b", "#353b45", "#4b5263", "#abb2bf", "#7f848e", "#61afef",
+                "#2bbac5", "#89ca78", "#e5c07b", "#ef596f",
+            ],
             8,
         ),
         preset(
             "onedark",
             "Atom One Dark: balanced slate with soft blue and green",
-            ["#282c34", "#21252b", "#3e4451", "#4b5263", "#abb2bf", "#5c6370", "#61afef", "#56b6c2", "#98c379", "#e5c07b", "#e06c75"],
+            [
+                "#282c34", "#21252b", "#3e4451", "#4b5263", "#abb2bf", "#5c6370", "#61afef",
+                "#56b6c2", "#98c379", "#e5c07b", "#e06c75",
+            ],
             8,
         ),
         preset(
             "solarized-dark",
             "Ethan Schoonover's low-contrast teal classic",
-            ["#002b36", "#073642", "#0f4552", "#586e75", "#93a1a1", "#657b83", "#268bd2", "#2aa198", "#859900", "#b58900", "#dc322f"],
+            [
+                "#002b36", "#073642", "#0f4552", "#586e75", "#93a1a1", "#657b83", "#268bd2",
+                "#2aa198", "#859900", "#b58900", "#dc322f",
+            ],
             6,
         ),
         preset(
             "solarized-light",
             "Warm paper-white light variant of Solarized",
-            ["#fdf6e3", "#eee8d5", "#e4dcc3", "#93a1a1", "#073642", "#657b83", "#268bd2", "#2aa198", "#859900", "#b58900", "#dc322f"],
+            [
+                "#fdf6e3", "#eee8d5", "#e4dcc3", "#93a1a1", "#073642", "#657b83", "#268bd2",
+                "#2aa198", "#859900", "#b58900", "#dc322f",
+            ],
             6,
         ),
         preset(
             "everforest",
             "Comfortable green-tinted forest palette",
-            ["#2d353b", "#232a2e", "#3d484d", "#475258", "#d3c6aa", "#859289", "#a7c080", "#83c092", "#a7c080", "#dbbc7f", "#e67e80"],
+            [
+                "#2d353b", "#232a2e", "#3d484d", "#475258", "#d3c6aa", "#859289", "#a7c080",
+                "#83c092", "#a7c080", "#dbbc7f", "#e67e80",
+            ],
             10,
         ),
         preset(
             "ayu-mirage",
             "Muted dusk blue with warm orange highlights",
-            ["#1f2430", "#1a1f29", "#2d3640", "#3d4752", "#cccac2", "#707a8c", "#ffcc66", "#73d0ff", "#87d96c", "#ffa759", "#f28779"],
+            [
+                "#1f2430", "#1a1f29", "#2d3640", "#3d4752", "#cccac2", "#707a8c", "#ffcc66",
+                "#73d0ff", "#87d96c", "#ffa759", "#f28779",
+            ],
             8,
         ),
         preset(
             "github-dark",
             "GitHub's dark default: neutral gray with blue links",
-            ["#0d1117", "#010409", "#21262d", "#30363d", "#e6edf3", "#8b949e", "#58a6ff", "#79c0ff", "#3fb950", "#d29922", "#f85149"],
+            [
+                "#0d1117", "#010409", "#21262d", "#30363d", "#e6edf3", "#8b949e", "#58a6ff",
+                "#79c0ff", "#3fb950", "#d29922", "#f85149",
+            ],
             8,
         ),
         preset(
             "night-owl",
             "Deep navy tuned for late-night coding",
-            ["#011627", "#010e1a", "#0b2942", "#1d3b53", "#d6deeb", "#5f7e97", "#82aaff", "#7fdbca", "#addb67", "#ecc48d", "#ef5350"],
+            [
+                "#011627", "#010e1a", "#0b2942", "#1d3b53", "#d6deeb", "#5f7e97", "#82aaff",
+                "#7fdbca", "#addb67", "#ecc48d", "#ef5350",
+            ],
             8,
         ),
         preset(
             "monokai",
             "Classic high-contrast olive dark with neon accents",
-            ["#272822", "#1e1f1c", "#3e3d32", "#49483e", "#f8f8f2", "#75715e", "#a6e22e", "#66d9ef", "#a6e22e", "#e6db74", "#f92672"],
+            [
+                "#272822", "#1e1f1c", "#3e3d32", "#49483e", "#f8f8f2", "#75715e", "#a6e22e",
+                "#66d9ef", "#a6e22e", "#e6db74", "#f92672",
+            ],
             6,
         ),
         preset(
             "oxocarbon",
             "IBM Carbon-inspired near-black with electric accents",
-            ["#161616", "#0f0f0f", "#262626", "#393939", "#f2f4f8", "#878d96", "#78a9ff", "#33b1ff", "#42be65", "#f1c21b", "#ff7eb6"],
+            [
+                "#161616", "#0f0f0f", "#262626", "#393939", "#f2f4f8", "#878d96", "#78a9ff",
+                "#33b1ff", "#42be65", "#f1c21b", "#ff7eb6",
+            ],
             6,
         ),
         preset(
             "material-ocean",
             "Material Design ocean: deep blue-gray with teal",
-            ["#0f111a", "#090b10", "#1a1c25", "#292d3e", "#a6accd", "#464b5d", "#82aaff", "#89ddff", "#c3e88d", "#ffcb6b", "#f07178"],
+            [
+                "#0f111a", "#090b10", "#1a1c25", "#292d3e", "#a6accd", "#464b5d", "#82aaff",
+                "#89ddff", "#c3e88d", "#ffcb6b", "#f07178",
+            ],
             10,
         ),
         preset(
             "synthwave",
             "Neon magenta and cyan over night purple",
-            ["#262335", "#241b2f", "#34294f", "#495495", "#ffffff", "#848bbd", "#ff7edb", "#36f9f6", "#72f1b8", "#fede5d", "#fe4450"],
+            [
+                "#262335", "#241b2f", "#34294f", "#495495", "#ffffff", "#848bbd", "#ff7edb",
+                "#36f9f6", "#72f1b8", "#fede5d", "#fe4450",
+            ],
             10,
         ),
     ]
@@ -1194,7 +1233,10 @@ mod font_tests {
             font_stack("JetBrainsMono Nerd Font"),
             "\"JetBrainsMono Nerd Font Propo\", \"JetBrainsMono Nerd Font\""
         );
-        assert_eq!(font_stack("JetBrainsMono Nerd Font Mono"), "\"JetBrainsMono Nerd Font Mono\"");
+        assert_eq!(
+            font_stack("JetBrainsMono Nerd Font Mono"),
+            "\"JetBrainsMono Nerd Font Mono\""
+        );
         assert_eq!(font_stack("Inter"), "\"Inter\"");
     }
 }

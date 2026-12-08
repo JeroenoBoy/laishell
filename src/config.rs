@@ -269,7 +269,8 @@ impl Default for PowerConfig {
             lock_cmd: "hyprlock".to_string(),
             suspend_cmd: "systemctl suspend".to_string(),
             hibernate_cmd: "sh -c 'hyprlock & sleep 0.5 && systemctl hibernate'".to_string(),
-            logout_cmd: "hyprctl dispatch 'hl.dsp.exit()' | grep -qx ok || hyprctl dispatch exit".to_string(),
+            logout_cmd: "hyprctl dispatch 'hl.dsp.exit()' | grep -qx ok || hyprctl dispatch exit"
+                .to_string(),
             reboot_cmd: "systemctl reboot".to_string(),
             shutdown_cmd: "systemctl poweroff".to_string(),
         }

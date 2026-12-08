@@ -389,7 +389,10 @@ fn build_overview_items() -> Vec<ModuleItem> {
                 parts.push(format!("{}× scale", trim_float(mon.scale)));
             }
             if mon.transform != 0 {
-                parts.push(format!("Rotated {}", display::transform_label(mon.transform)));
+                parts.push(format!(
+                    "Rotated {}",
+                    display::transform_label(mon.transform)
+                ));
             }
             if let Some(source) = mon.mirror_source_name(&monitors) {
                 parts.push(format!("Mirroring {source}"));
@@ -418,7 +421,10 @@ fn build_overview_items() -> Vec<ModuleItem> {
     // Mirroring is easy to turn on from the layouts below; make turning it off just as easy.
     let mirroring: Vec<String> = monitors
         .iter()
-        .filter_map(|m| m.mirror_source_name(&monitors).map(|src| format!("{} → {src}", m.name)))
+        .filter_map(|m| {
+            m.mirror_source_name(&monitors)
+                .map(|src| format!("{} → {src}", m.name))
+        })
         .collect();
     if !mirroring.is_empty() {
         items.push(
@@ -440,17 +446,26 @@ fn build_overview_items() -> Vec<ModuleItem> {
             (
                 "extend-right",
                 "Extend to the right",
-                format!("{} sits to the right of {}", monitors[1].name, monitors[0].name),
+                format!(
+                    "{} sits to the right of {}",
+                    monitors[1].name, monitors[0].name
+                ),
             ),
             (
                 "extend-left",
                 "Extend to the left",
-                format!("{} sits to the left of {}", monitors[1].name, monitors[0].name),
+                format!(
+                    "{} sits to the left of {}",
+                    monitors[1].name, monitors[0].name
+                ),
             ),
             (
                 "mirror",
                 "Mirror",
-                format!("Show the same picture on {} and {}", monitors[0].name, monitors[1].name),
+                format!(
+                    "Show the same picture on {} and {}",
+                    monitors[0].name, monitors[1].name
+                ),
             ),
             (
                 "primary-only",
@@ -460,7 +475,10 @@ fn build_overview_items() -> Vec<ModuleItem> {
             (
                 "external-only",
                 "Second screen only",
-                format!("Use only {} and turn {} off", monitors[1].name, monitors[0].name),
+                format!(
+                    "Use only {} and turn {} off",
+                    monitors[1].name, monitors[0].name
+                ),
             ),
         ];
         for (id, title, sub) in layouts {
@@ -557,7 +575,9 @@ fn build_monitor_menu_items(mon_name: &str) -> Vec<ModuleItem> {
     };
     items.push(
         ModuleItem::new("opt:position", "Position & mirroring")
-            .with_subtitle(format!("{pos_label} · place next to another screen or copy it"))
+            .with_subtitle(format!(
+                "{pos_label} · place next to another screen or copy it"
+            ))
             .with_icon("󰆾")
             .with_badge("Change ›", BadgeStyle::Normal)
             .with_section("Arrangement")
@@ -666,24 +686,27 @@ fn build_scale_picker_items(mon_name: &str) -> Vec<ModuleItem> {
     for &preset in SCALE_PRESETS {
         let active = (mon.scale - preset).abs() < 0.03;
         items.push(
-            ModuleItem::new(format!("scale:{preset:.2}"), format!("{}×", trim_float(preset)))
-                .with_subtitle(format!(
-                    "Looks like {}×{}",
-                    (mon.width as f64 / preset).round() as u32,
-                    (mon.height as f64 / preset).round() as u32
-                ))
-                .with_icon("󰍉")
-                .with_badge(
-                    if active { "Current" } else { "Set" },
-                    if active {
-                        BadgeStyle::Active
-                    } else {
-                        BadgeStyle::Normal
-                    },
-                )
-                .with_search(format!("{preset:.2}x scale"))
-                .with_meta("picker_monitor", mon.name.clone())
-                .with_meta("scale_value", format!("{preset:.2}")),
+            ModuleItem::new(
+                format!("scale:{preset:.2}"),
+                format!("{}×", trim_float(preset)),
+            )
+            .with_subtitle(format!(
+                "Looks like {}×{}",
+                (mon.width as f64 / preset).round() as u32,
+                (mon.height as f64 / preset).round() as u32
+            ))
+            .with_icon("󰍉")
+            .with_badge(
+                if active { "Current" } else { "Set" },
+                if active {
+                    BadgeStyle::Active
+                } else {
+                    BadgeStyle::Normal
+                },
+            )
+            .with_search(format!("{preset:.2}x scale"))
+            .with_meta("picker_monitor", mon.name.clone())
+            .with_meta("scale_value", format!("{preset:.2}")),
         );
     }
 
@@ -702,8 +725,18 @@ fn build_position_picker_items(mon_name: &str) -> Vec<ModuleItem> {
 
     let positions = [
         ("auto", "Automatic", "Let Hyprland decide", "󰆾"),
-        ("auto-right", "Right", "To the right of your other screens", "󰁔"),
-        ("auto-left", "Left", "To the left of your other screens", "󰁍"),
+        (
+            "auto-right",
+            "Right",
+            "To the right of your other screens",
+            "󰁔",
+        ),
+        (
+            "auto-left",
+            "Left",
+            "To the left of your other screens",
+            "󰁍",
+        ),
         ("auto-up", "Above", "Above your other screens", "󰁝"),
         ("auto-down", "Below", "Below your other screens", "󰁅"),
         ("0x0", "Top-left corner", "Pin to position 0, 0", "󰆾"),

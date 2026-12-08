@@ -202,7 +202,10 @@ impl SearchCache {
             return;
         }
         self.lower = Arc::new(par_chunks(items.len(), |r| {
-            items[r].iter().map(|it| it.search_text.to_lowercase()).collect()
+            items[r]
+                .iter()
+                .map(|it| it.search_text.to_lowercase())
+                .collect()
         }));
         self.rank = Arc::new(
             items
@@ -280,6 +283,16 @@ impl Default for VimState {
 }
 
 impl VimState {
+    /// Switches into Ex-command (`:`) mode, returning to `return_mode` on Esc.
+    /// `initial` pre-fills the command line (one leading `:` is stripped).
+    pub fn enter_ex_mode(&mut self, return_mode: ExReturnMode, initial: &str) {
+        self.command_buffer.clear();
+        self.command_buffer
+            .push_str(initial.strip_prefix(':').unwrap_or(initial));
+        self.ex_selected = 0;
+        self.mode = VimMode::ExCommand { return_mode };
+    }
+
     pub fn reset_to_leader(&mut self) {
         self.mode = VimMode::Leader;
         self.auto_filter = false;
@@ -401,11 +414,12 @@ impl VimState {
             scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             // Mixed boards (emoji / symbols / emoticons): keep each kind together, best matches first
             if self.view_mode == ModuleViewMode::CompactGrid {
-                let kind = |idx: usize| match self.all_items[idx].meta.get("cols").map(String::as_str) {
-                    Some("12") => 0,
-                    Some("14") => 1,
-                    _ => 2,
-                };
+                let kind =
+                    |idx: usize| match self.all_items[idx].meta.get("cols").map(String::as_str) {
+                        Some("12") => 0,
+                        Some("14") => 1,
+                        _ => 2,
+                    };
                 scored.sort_by_key(|(idx, _)| kind(*idx));
             }
             self.filtered_indices = scored.into_iter().map(|(i, _)| i).collect();
@@ -547,11 +561,7 @@ impl VimState {
         match key {
             KeyInput::Escape | KeyInput::Ctrl('[') | KeyInput::Char('q') => VimEffect::CloseOverlay,
             KeyInput::Char(':') => {
-                self.command_buffer.clear();
-                self.ex_selected = 0;
-                self.mode = VimMode::ExCommand {
-                    return_mode: ExReturnMode::Leader,
-                };
+                self.enter_ex_mode(ExReturnMode::Leader, "");
                 VimEffect::Redraw
             }
             KeyInput::Char('/') | KeyInput::Char(' ') => VimEffect::OpenModule {
@@ -666,11 +676,7 @@ impl VimState {
                 VimEffect::Redraw
             }
             KeyInput::Char(':') => {
-                self.command_buffer.clear();
-                self.ex_selected = 0;
-                self.mode = VimMode::ExCommand {
-                    return_mode: ExReturnMode::ModuleNormal,
-                };
+                self.enter_ex_mode(ExReturnMode::ModuleNormal, "");
                 VimEffect::Redraw
             }
             KeyInput::Backspace | KeyInput::Char('-') => VimEffect::ReturnToLeader,
@@ -706,11 +712,7 @@ impl VimState {
             }
             // Typing `:` at the start of the filter bar seamlessly enters Ex-command mode (`:b`, `:w`, `:vol 50`, etc.)
             KeyInput::Char(':') if self.filter_query.is_empty() => {
-                self.command_buffer.clear();
-                self.ex_selected = 0;
-                self.mode = VimMode::ExCommand {
-                    return_mode: ExReturnMode::Filter,
-                };
+                self.enter_ex_mode(ExReturnMode::Filter, "");
                 VimEffect::Redraw
             }
             // Secondary actions without leaving the search bar (file finder: open folder / copy path)
@@ -1114,11 +1116,7 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
         }
         "scale" if !arg.is_empty() => {
             let mut sp = arg.split_whitespace();
-            let val = sp
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('x')
-                .parse::<f64>();
+            let val = sp.next().unwrap_or("").trim_end_matches('x').parse::<f64>();
             let monitor = sp.next().map(String::from);
             match val {
                 Ok(scale) => ExCommand::SetScale { scale, monitor },
@@ -1146,7 +1144,12 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
         }
         "vrr" if !arg.is_empty() => ExCommand::SetVrr(arg.to_string()),
         "unmirror" | "nomirror" => ExCommand::StopMirroring,
-        "mirror" if matches!(arg.to_lowercase().as_str(), "off" | "stop" | "none" | "no" | "0") => {
+        "mirror"
+            if matches!(
+                arg.to_lowercase().as_str(),
+                "off" | "stop" | "none" | "no" | "0"
+            ) =>
+        {
             ExCommand::StopMirroring
         }
         "dpms" if !arg.is_empty() => {
@@ -1164,13 +1167,11 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             None => ExCommand::Unknown(trimmed.to_string()),
         },
         "theme" if !arg.is_empty() => ExCommand::SetTheme(arg.to_string()),
-        "wall" | "wallpaper" | "wp" | "p" if !arg.is_empty() => {
-            match arg.to_lowercase().as_str() {
-                "random" | "shuffle" => ExCommand::WallpaperRandom,
-                "toggle" | "animate" | "mode" => ExCommand::WallpaperToggleMode,
-                _ => ExCommand::WallpaperQuery(arg.to_string()),
-            }
-        }
+        "wall" | "wallpaper" | "wp" | "p" if !arg.is_empty() => match arg.to_lowercase().as_str() {
+            "random" | "shuffle" => ExCommand::WallpaperRandom,
+            "toggle" | "animate" | "mode" => ExCommand::WallpaperToggleMode,
+            _ => ExCommand::WallpaperQuery(arg.to_string()),
+        },
         "calc" | "eval" if !arg.is_empty() => ExCommand::Calc(arg.to_string()),
         "find" | "files" | "locate" if !arg.is_empty() => ExCommand::Find(arg.to_string()),
         "fw" | "windows" | "window" | "win" if !arg.is_empty() => {
@@ -1220,7 +1221,11 @@ pub fn ex_command_completions(
     if let Some((verb_raw, rest_raw)) = lower.split_once(char::is_whitespace) {
         let arg_prefix = rest_raw.trim_start();
         if matches!(verb_raw, "run" | "launch" | "app" | "apps" | "a") {
-            return vec![run_completion(trimmed.split_once(char::is_whitespace).map_or("", |(_, q)| q.trim()))];
+            return vec![run_completion(
+                trimmed
+                    .split_once(char::is_whitespace)
+                    .map_or("", |(_, q)| q.trim()),
+            )];
         }
         if matches!(verb_raw, "calc" | "eval") {
             return vec![calc_completion(arg_prefix.trim())];
@@ -1269,12 +1274,7 @@ pub fn ex_command_completions(
             "Set output volume or adjust by ±N%",
             "󰕾",
         ),
-        (
-            "mute",
-            ":mute",
-            "Toggle default audio output mute",
-            "󰖁",
-        ),
+        ("mute", ":mute", "Toggle default audio output mute", "󰖁"),
         (
             "mic ",
             ":mic <0-150 | +N | -N | mute>",
@@ -1369,11 +1369,29 @@ pub fn ex_command_completions(
     let extra_cmds: &[(&str, &str, &str, &str, &str)] = &[
         ("lock", ":lock", "Lock the screen now", "󰌾", "Power"),
         ("sleep", ":sleep", "Suspend system to RAM", "󰤄", "Power"),
-        ("hibernate", ":hibernate", "Hibernate system to disk", "󰒲", "Power"),
+        (
+            "hibernate",
+            ":hibernate",
+            "Hibernate system to disk",
+            "󰒲",
+            "Power",
+        ),
         ("logout", ":logout", "Exit Hyprland session", "󰍃", "Power"),
         ("reboot", ":reboot", "Restart the computer", "󰜉", "Power"),
-        ("shutdown", ":shutdown", "Power off the computer", "󰐥", "Power"),
-        ("reload", ":reload", "Reload config.yaml, bar & theme", "󰑓", "Shell"),
+        (
+            "shutdown",
+            ":shutdown",
+            "Power off the computer",
+            "󰐥",
+            "Power",
+        ),
+        (
+            "reload",
+            ":reload",
+            "Reload config.yaml, bar & theme",
+            "󰑓",
+            "Shell",
+        ),
         ("quit", ":quit  (:q)", "Close the overlay", "󰅖", "Shell"),
     ];
 
@@ -1872,10 +1890,17 @@ mod tests {
     fn command_line_stops_mirroring() {
         let reg = ModuleRegistry::from_config(&Config::default());
         for cmd in [":mirror off", ":mirror stop", ":unmirror"] {
-            assert_eq!(parse_ex_command(cmd, &reg), ExCommand::StopMirroring, "{cmd}");
+            assert_eq!(
+                parse_ex_command(cmd, &reg),
+                ExCommand::StopMirroring,
+                "{cmd}"
+            );
         }
         // Anything else after `:mirror` is not a stop request.
-        assert_ne!(parse_ex_command(":mirror DP-1", &reg), ExCommand::StopMirroring);
+        assert_ne!(
+            parse_ex_command(":mirror DP-1", &reg),
+            ExCommand::StopMirroring
+        );
     }
 
     #[test]
@@ -1936,6 +1961,36 @@ mod tests {
             state.handle_key(KeyInput::Escape, &reg, &[]),
             VimEffect::CloseOverlay
         );
+    }
+
+    #[test]
+    fn enter_ex_mode_prefills_buffer_and_strips_leading_colon() {
+        let mut state = VimState {
+            mode: VimMode::Filter,
+            active_module_id: Some("apps".to_string()),
+            ex_selected: 3,
+            ..Default::default()
+        };
+        state.enter_ex_mode(ExReturnMode::Filter, ":vol 50");
+        assert_eq!(
+            state.mode,
+            VimMode::ExCommand {
+                return_mode: ExReturnMode::Filter
+            }
+        );
+        assert_eq!(state.command_buffer, "vol 50");
+        assert_eq!(state.ex_selected, 0);
+
+        state.enter_ex_mode(ExReturnMode::Filter, "theme ");
+        assert_eq!(state.command_buffer, "theme ");
+
+        state.enter_ex_mode(ExReturnMode::Filter, "");
+        assert!(state.command_buffer.is_empty());
+
+        // Esc goes back to the filter bar, just like typing `:` by hand
+        let reg = ModuleRegistry::from_config(&Config::default());
+        state.handle_key(KeyInput::Escape, &reg, &[]);
+        assert_eq!(state.mode, VimMode::Filter);
     }
 
     #[test]

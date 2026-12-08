@@ -79,7 +79,9 @@ fn start_workers() -> async_channel::Sender<PathBuf> {
 
 /// Main thread: load the finished thumbnail, cache it, and hand it to every waiting picture.
 fn deliver(src: &Path, thumb: Option<&Path>) {
-    let waiting = WAITING.with(|w| w.borrow_mut().remove(src)).unwrap_or_default();
+    let waiting = WAITING
+        .with(|w| w.borrow_mut().remove(src))
+        .unwrap_or_default();
     let Some(tex) = thumb.and_then(|t| gdk::Texture::from_filename(t).ok()) else {
         return;
     };
@@ -178,12 +180,24 @@ mod tests {
         assert!(thumb.starts_with(dir.join("laishell/thumbs")));
         let small = Pixbuf::from_file(&thumb).unwrap();
         assert_eq!((small.width(), small.height()), (480, 270));
-        assert_eq!(ensure_thumbnail(&src), Some(thumb), "second call reuses the cache");
+        assert_eq!(
+            ensure_thumbnail(&src),
+            Some(thumb),
+            "second call reuses the cache"
+        );
 
         // Video frames need ffmpeg; skip that half when it is not installed.
         let video = dir.join("clip.mp4");
         let made_video = Command::new("ffmpeg")
-            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=10:duration=2"])
+            .args([
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=1280x720:rate=10:duration=2",
+            ])
             .arg(&video)
             .status()
             .is_ok_and(|s| s.success());

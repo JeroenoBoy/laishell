@@ -10,11 +10,22 @@ use std::time::Duration;
 pub enum IpcRequest {
     Toggle,
     ToggleLeader,
-    Open { module: String },
+    Open {
+        module: String,
+    },
     Close,
-    Exec { command: String },
+    Exec {
+        command: String,
+    },
+    /// Open the App Launcher with the `:` Ex-command line active, optionally pre-filled.
+    OpenCommand {
+        #[serde(default)]
+        initial: String,
+    },
     Reload,
-    WallpaperSet { query: String },
+    WallpaperSet {
+        query: String,
+    },
     WallpaperRandom,
     WallpaperToggleAnimated,
     Ping,
@@ -141,5 +152,31 @@ fn handle_client(mut stream: UnixStream, tx: async_channel::Sender<IpcRequest>) 
         raw.push('\n');
         let _ = stream.write_all(raw.as_bytes());
         let _ = stream.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_command_round_trips() {
+        let req = IpcRequest::OpenCommand {
+            initial: "vol 50".to_string(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(json, r#"{"type":"open_command","initial":"vol 50"}"#);
+        match serde_json::from_str::<IpcRequest>(&json).unwrap() {
+            IpcRequest::OpenCommand { initial } => assert_eq!(initial, "vol 50"),
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_command_initial_defaults_to_empty() {
+        match serde_json::from_str::<IpcRequest>(r#"{"type":"open_command"}"#).unwrap() {
+            IpcRequest::OpenCommand { initial } => assert!(initial.is_empty()),
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 }

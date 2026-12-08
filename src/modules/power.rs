@@ -1,4 +1,6 @@
-use crate::modules::{BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome};
+use crate::modules::{
+    BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
+};
 use crate::system::power::{execute_power_action, PowerAction};
 
 pub struct PowerModule;
