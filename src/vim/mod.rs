@@ -776,6 +776,8 @@ impl VimState {
             }
             KeyInput::Char('m') => VimEffect::StartJump,
             KeyInput::Char('d') => VimEffect::TriggerAction(ItemAction::Delete),
+            KeyInput::Char('y') => VimEffect::TriggerAction(ItemAction::Copy),
+            KeyInput::Char('s') => VimEffect::TriggerAction(ItemAction::Shell),
             KeyInput::Char('r') => VimEffect::TriggerAction(ItemAction::Refresh),
             KeyInput::Char('K') => VimEffect::TriggerAction(ItemAction::MoveUp),
             KeyInput::Char('J') => VimEffect::TriggerAction(ItemAction::MoveDown),
@@ -826,6 +828,7 @@ impl VimState {
             // Secondary actions without leaving the search bar (file finder: open folder / copy path)
             KeyInput::Ctrl('o') => VimEffect::TriggerAction(ItemAction::Toggle),
             KeyInput::Ctrl('y') => VimEffect::TriggerAction(ItemAction::Increment),
+            KeyInput::Ctrl('s') => VimEffect::TriggerAction(ItemAction::Shell),
             KeyInput::Enter => VimEffect::TriggerAction(ItemAction::Select),
             KeyInput::Down => {
                 self.move_vertical(1);
@@ -1310,6 +1313,16 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             None => ExCommand::Unknown(trimmed.to_string()),
         },
         "theme" if !arg.is_empty() => ExCommand::SetTheme(arg.to_string()),
+        "wh" | "wallhaven" => ExCommand::ModuleCommand {
+            module: "wallpaper".to_string(),
+            args: format!("search {arg}"),
+        },
+        "wall" | "wallpaper" | "wp" | "p" if arg.to_lowercase().starts_with("search") => {
+            ExCommand::ModuleCommand {
+                module: "wallpaper".to_string(),
+                args: arg.to_string(),
+            }
+        }
         "wall" | "wallpaper" | "wp" | "p" if !arg.is_empty() => match arg.to_lowercase().as_str() {
             "random" | "shuffle" => ExCommand::WallpaperRandom,
             "toggle" | "animate" | "mode" => ExCommand::WallpaperToggleMode,
@@ -1535,6 +1548,12 @@ pub fn ex_command_completions(
             ":nix <query>  (:ns)",
             "Search nixpkgs packages, NixOS options and flakes",
             "󱄅",
+        ),
+        (
+            "wh ",
+            ":wh <query>  (:wall search)",
+            "Search wallhaven.cc for new wallpapers",
+            "󰍉",
         ),
         (
             "open ",

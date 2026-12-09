@@ -197,6 +197,10 @@ impl BarManager {
 
         let ctx = BarWidgetContext {
             config: config.clone(),
+            connector: monitor
+                .connector()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             action_tx: action_tx.clone(),
         };
 

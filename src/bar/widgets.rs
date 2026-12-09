@@ -18,6 +18,8 @@ pub enum BarAction {
 
 pub struct BarWidgetContext {
     pub config: Config,
+    /// Connector name of the monitor this bar is drawn on.
+    pub connector: String,
     pub action_tx: async_channel::Sender<BarAction>,
 }
 
@@ -75,6 +77,21 @@ fn compute_workspace_pills(
         .collect()
 }
 
+/// Workspaces that live on `connector`. An empty connector means "unknown monitor": show all.
+fn workspaces_on_monitor(
+    workspaces: &[hyprland::HyprWorkspace],
+    connector: &str,
+) -> Vec<hyprland::HyprWorkspace> {
+    if connector.is_empty() {
+        return workspaces.to_vec();
+    }
+    workspaces
+        .iter()
+        .filter(|w| w.monitor == connector)
+        .cloned()
+        .collect()
+}
+
 fn set_css_class(widget: &impl IsA<gtk4::Widget>, class: &str, enabled: bool) {
     if enabled {
         if !widget.has_css_class(class) {
@@ -85,13 +102,161 @@ fn set_css_class(widget: &impl IsA<gtk4::Widget>, class: &str, enabled: bool) {
     }
 }
 
+/// The workspace pills of one bar. Every bar only shows the workspaces that live on the monitor
+/// it is drawn on.
+struct WorkspaceBar {
+    /// Connector name of the monitor this bar belongs to (empty when unknown).
+    connector: String,
+    container: gtk4::Box,
+    last: RefCell<Option<Vec<WorkspacePillState>>>,
+    generation: Rc<Cell<u64>>,
+}
+
+impl WorkspaceBar {
+    fn new(connector: String) -> Rc<Self> {
+        let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        container.add_css_class("bar-workspaces");
+        // Fixed-height row: every pill (active or not) shares the exact same vertical center.
+        container.set_height_request(12);
+        Rc::new(Self {
+            connector,
+            container,
+            last: RefCell::new(None),
+            generation: Rc::new(Cell::new(0)),
+        })
+    }
+
+    fn update(&self, pills: Vec<WorkspacePillState>) {
+        if self.last.borrow().as_ref() == Some(&pills) {
+            return;
+        }
+        *self.last.borrow_mut() = Some(pills.clone());
+        let gen = self.generation.get().wrapping_add(1);
+        self.generation.set(gen);
+        self.render(&pills, gen);
+    }
+
+    fn render(&self, pills: &[WorkspacePillState], gen: u64) {
+        let container = &self.container;
+        // Update pills in place (never rebuild them) so the CSS transitions animate
+        // the active pill growing/shrinking and the colour changes.
+        let mut existing: Vec<(i32, gtk4::Button)> = Vec::new();
+        let mut child = container.first_child();
+        while let Some(w) = child {
+            child = w.next_sibling();
+            let id = w
+                .widget_name()
+                .strip_prefix("ws-")
+                .and_then(|n| n.parse::<i32>().ok());
+            match (id, w.downcast::<gtk4::Button>()) {
+                (Some(id), Ok(btn)) if pills.iter().any(|p| p.id == id) => existing.push((id, btn)),
+                (_, Ok(btn)) => container.remove(&btn),
+                (_, Err(w)) => container.remove(&w),
+            }
+        }
+
+        // When a brand-new workspace becomes active while the previous active pill stays in
+        // the bar, giving the new pill `.active` (40px) immediately causes the bar island to
+        // jump +20px wider than its final width and then shrink back as the old pill collapses
+        // 40->20px. Instead, insert the new pill at 20px (exact final island width) and swap
+        // `.active` off the old pill and onto the new pill together on the next frame so both
+        // animate in lockstep with constant island width.
+        let old_active = existing
+            .iter()
+            .find(|(_, b)| b.has_css_class("active"))
+            .cloned();
+        let active_is_new = pills
+            .iter()
+            .find(|p| p.active)
+            .is_some_and(|p| !existing.iter().any(|(id, _)| *id == p.id));
+        let defer_active_swap = container.is_mapped() && active_is_new && old_active.is_some();
+
+        let mut new_active_btn: Option<gtk4::Button> = None;
+        let mut old_active_target_occupied = false;
+        let mut prev: Option<gtk4::Button> = None;
+
+        for pill in pills {
+            let btn = match existing.iter().find(|(i, _)| *i == pill.id) {
+                Some((_, b)) => {
+                    let expected_prev = prev.as_ref().map(|p| p.upcast_ref::<gtk4::Widget>());
+                    if b.prev_sibling().as_ref() != expected_prev {
+                        container.reorder_child_after(b, prev.as_ref());
+                    }
+                    b.clone()
+                }
+                None => {
+                    let btn = gtk4::Button::with_label(&pill.id.to_string());
+                    btn.set_widget_name(&format!("ws-{}", pill.id));
+                    btn.set_has_frame(false);
+                    btn.set_focusable(false);
+                    btn.add_css_class("ws-btn");
+                    btn.set_valign(gtk4::Align::Center);
+                    if let Some(lbl) = btn.child().and_then(|c| c.downcast::<gtk4::Label>().ok()) {
+                        lbl.set_valign(gtk4::Align::Center);
+                        lbl.set_vexpand(false);
+                    }
+                    let ws_id = pill.id;
+                    btn.connect_clicked(move |_| {
+                        let _ = hyprland::switch_workspace(ws_id);
+                    });
+                    container.insert_child_after(&btn, prev.as_ref());
+                    btn
+                }
+            };
+
+            if defer_active_swap {
+                if pill.active {
+                    set_css_class(&btn, "active", false);
+                    set_css_class(&btn, "occupied", false);
+                    new_active_btn = Some(btn.clone());
+                } else if old_active.as_ref().is_some_and(|(id, _)| *id == pill.id) {
+                    old_active_target_occupied = pill.occupied;
+                } else {
+                    set_css_class(&btn, "active", false);
+                    set_css_class(&btn, "occupied", pill.occupied);
+                }
+            } else {
+                set_css_class(&btn, "occupied", pill.occupied);
+                set_css_class(&btn, "active", pill.active);
+            }
+            prev = Some(btn);
+        }
+
+        if defer_active_swap {
+            if let (Some((_, old_btn)), Some(new_btn)) = (old_active, new_active_btn) {
+                let old_weak = old_btn.downgrade();
+                let new_weak = new_btn.downgrade();
+                let ws_gen = Rc::clone(&self.generation);
+                let laid_out = Cell::new(false);
+                container.add_tick_callback(move |_, _| {
+                    if ws_gen.get() != gen {
+                        return glib::ControlFlow::Break;
+                    }
+                    if !laid_out.replace(true) {
+                        // Let the current frame run LAYOUT so `new_btn` commits its initial
+                        // 20px CSS style before starting the 20->40px transition.
+                        return glib::ControlFlow::Continue;
+                    }
+                    if let Some(old_b) = old_weak.upgrade() {
+                        set_css_class(&old_b, "active", false);
+                        set_css_class(&old_b, "occupied", old_active_target_occupied);
+                    }
+                    if let Some(new_b) = new_weak.upgrade() {
+                        set_css_class(&new_b, "occupied", false);
+                        set_css_class(&new_b, "active", true);
+                    }
+                    glib::ControlFlow::Break
+                });
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct BuiltBarWidgets {
-    pub workspaces_boxes: Vec<gtk4::Box>,
+    workspaces_bars: Vec<Rc<WorkspaceBar>>,
     pub active_window_labels: Vec<gtk4::Label>,
     pub mode_labels: Vec<gtk4::Label>,
-    last_workspaces: RefCell<Option<Vec<WorkspacePillState>>>,
-    ws_generation: Rc<Cell<u64>>,
 }
 
 impl BuiltBarWidgets {
@@ -100,151 +265,47 @@ impl BuiltBarWidgets {
     }
 
     pub fn refresh_workspaces(&self) {
-        if self.workspaces_boxes.is_empty() {
+        if self.workspaces_bars.is_empty() {
             return;
         }
         let snapshot = hyprland::workspace_snapshot();
-        let (workspaces, active_id) = match snapshot {
-            Some(snap) => (snap.workspaces, snap.active_id),
+        let (workspaces, focused_active, active_by_monitor) = match snapshot {
+            Some(snap) => (snap.workspaces, snap.active_id, snap.active_by_monitor),
             None => {
                 // Keep existing pills on transient IPC hiccups; only fall back to `[1]` on init.
-                if self.last_workspaces.borrow().is_some() {
+                if self
+                    .workspaces_bars
+                    .iter()
+                    .all(|b| b.last.borrow().is_some())
+                {
                     return;
                 }
-                (Vec::new(), Some(1))
+                (Vec::new(), Some(1), Vec::new())
             }
         };
 
-        let prev_active_id = self
-            .last_workspaces
-            .borrow()
-            .as_ref()
-            .and_then(|v| v.iter().find(|p| p.active).map(|p| p.id));
-        let pills = compute_workspace_pills(&workspaces, active_id, prev_active_id);
-
-        if self.last_workspaces.borrow().as_ref() == Some(&pills) {
-            return;
-        }
-        *self.last_workspaces.borrow_mut() = Some(pills.clone());
-        let gen = self.ws_generation.get().wrapping_add(1);
-        self.ws_generation.set(gen);
-
-        for container in &self.workspaces_boxes {
-            // Update pills in place (never rebuild them) so the CSS transitions animate
-            // the active pill growing/shrinking and the colour changes.
-            let mut existing: Vec<(i32, gtk4::Button)> = Vec::new();
-            let mut child = container.first_child();
-            while let Some(w) = child {
-                child = w.next_sibling();
-                let id = w
-                    .widget_name()
-                    .strip_prefix("ws-")
-                    .and_then(|n| n.parse::<i32>().ok());
-                match (id, w.downcast::<gtk4::Button>()) {
-                    (Some(id), Ok(btn)) if pills.iter().any(|p| p.id == id) => {
-                        existing.push((id, btn))
-                    }
-                    (_, Ok(btn)) => container.remove(&btn),
-                    (_, Err(w)) => container.remove(&w),
-                }
-            }
-
-            // When a brand-new workspace becomes active while the previous active pill stays in
-            // the bar, giving the new pill `.active` (40px) immediately causes the bar island to
-            // jump +20px wider than its final width and then shrink back as the old pill collapses
-            // 40->20px. Instead, insert the new pill at 20px (exact final island width) and swap
-            // `.active` off the old pill and onto the new pill together on the next frame so both
-            // animate in lockstep with constant island width.
-            let old_active = existing
+        for bar in &self.workspaces_bars {
+            let monitor_workspaces = workspaces_on_monitor(&workspaces, &bar.connector);
+            let active_id = active_by_monitor
                 .iter()
-                .find(|(_, b)| b.has_css_class("active"))
-                .cloned();
-            let active_is_new = pills
-                .iter()
-                .find(|p| p.active)
-                .is_some_and(|p| !existing.iter().any(|(id, _)| *id == p.id));
-            let defer_active_swap = container.is_mapped() && active_is_new && old_active.is_some();
-
-            let mut new_active_btn: Option<gtk4::Button> = None;
-            let mut old_active_target_occupied = false;
-            let mut prev: Option<gtk4::Button> = None;
-
-            for pill in &pills {
-                let btn = match existing.iter().find(|(i, _)| *i == pill.id) {
-                    Some((_, b)) => {
-                        let expected_prev = prev.as_ref().map(|p| p.upcast_ref::<gtk4::Widget>());
-                        if b.prev_sibling().as_ref() != expected_prev {
-                            container.reorder_child_after(b, prev.as_ref());
-                        }
-                        b.clone()
-                    }
-                    None => {
-                        let btn = gtk4::Button::with_label(&pill.id.to_string());
-                        btn.set_widget_name(&format!("ws-{}", pill.id));
-                        btn.set_has_frame(false);
-                        btn.set_focusable(false);
-                        btn.add_css_class("ws-btn");
-                        btn.set_valign(gtk4::Align::Center);
-                        if let Some(lbl) =
-                            btn.child().and_then(|c| c.downcast::<gtk4::Label>().ok())
-                        {
-                            lbl.set_valign(gtk4::Align::Center);
-                            lbl.set_vexpand(false);
-                        }
-                        let ws_id = pill.id;
-                        btn.connect_clicked(move |_| {
-                            let _ = hyprland::switch_workspace(ws_id);
-                        });
-                        container.insert_child_after(&btn, prev.as_ref());
-                        btn
-                    }
-                };
-
-                if defer_active_swap {
-                    if pill.active {
-                        set_css_class(&btn, "active", false);
-                        set_css_class(&btn, "occupied", false);
-                        new_active_btn = Some(btn.clone());
-                    } else if old_active.as_ref().is_some_and(|(id, _)| *id == pill.id) {
-                        old_active_target_occupied = pill.occupied;
-                    } else {
-                        set_css_class(&btn, "active", false);
-                        set_css_class(&btn, "occupied", pill.occupied);
-                    }
-                } else {
-                    set_css_class(&btn, "occupied", pill.occupied);
-                    set_css_class(&btn, "active", pill.active);
-                }
-                prev = Some(btn);
-            }
-
-            if defer_active_swap {
-                if let (Some((_, old_btn)), Some(new_btn)) = (old_active, new_active_btn) {
-                    let old_weak = old_btn.downgrade();
-                    let new_weak = new_btn.downgrade();
-                    let ws_gen = Rc::clone(&self.ws_generation);
-                    let laid_out = Cell::new(false);
-                    container.add_tick_callback(move |_, _| {
-                        if ws_gen.get() != gen {
-                            return glib::ControlFlow::Break;
-                        }
-                        if !laid_out.replace(true) {
-                            // Let the current frame run LAYOUT so `new_btn` commits its initial
-                            // 20px CSS style before starting the 20->40px transition.
-                            return glib::ControlFlow::Continue;
-                        }
-                        if let Some(old_b) = old_weak.upgrade() {
-                            set_css_class(&old_b, "active", false);
-                            set_css_class(&old_b, "occupied", old_active_target_occupied);
-                        }
-                        if let Some(new_b) = new_weak.upgrade() {
-                            set_css_class(&new_b, "occupied", false);
-                            set_css_class(&new_b, "active", true);
-                        }
-                        glib::ControlFlow::Break
-                    });
-                }
-            }
+                .find(|(name, _)| name == &bar.connector)
+                .map(|(_, id)| *id)
+                .or_else(|| {
+                    // Per-monitor data is unavailable entirely (older Hyprland, IPC hiccup) or the
+                    // bar has no connector: fall back to the focused monitor's workspace. With
+                    // partial data, a monitor showing a special workspace simply has no active
+                    // pill; never borrow another monitor's workspace.
+                    (active_by_monitor.is_empty() || bar.connector.is_empty())
+                        .then_some(focused_active)
+                        .flatten()
+                });
+            let prev_active_id = bar
+                .last
+                .borrow()
+                .as_ref()
+                .and_then(|v| v.iter().find(|p| p.active).map(|p| p.id));
+            let pills = compute_workspace_pills(&monitor_workspaces, active_id, prev_active_id);
+            bar.update(pills);
         }
     }
 
@@ -282,7 +343,7 @@ pub fn build_widget_by_name(
 
     match name {
         "mode_indicator" => Some(build_mode_indicator(ctx.action_tx.clone(), handles)),
-        "workspaces" => Some(build_workspaces(handles)),
+        "workspaces" => Some(build_workspaces(handles, &ctx.connector)),
         "active_window" => Some(build_active_window(handles)),
         "clock" => Some(build_clock(ctx.config.bar.clock_format.clone())),
         "cpu" => Some(opens_monitor(build_cpu(), &ctx.action_tx)),
@@ -360,13 +421,11 @@ fn build_mode_indicator(
     make_clickable_pill(&label, action_tx, BarAction::ToggleOverlay).upcast()
 }
 
-fn build_workspaces(handles: &mut BuiltBarWidgets) -> gtk4::Widget {
-    let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
-    container.add_css_class("bar-workspaces");
-    // Fixed-height row: every pill (active or not) shares the exact same vertical center.
-    container.set_height_request(12);
-    handles.workspaces_boxes.push(container.clone());
-    container.upcast()
+fn build_workspaces(handles: &mut BuiltBarWidgets, connector: &str) -> gtk4::Widget {
+    let bar = WorkspaceBar::new(connector.to_string());
+    let widget = bar.container.clone().upcast();
+    handles.workspaces_bars.push(bar);
+    widget
 }
 
 fn build_active_window(handles: &mut BuiltBarWidgets) -> gtk4::Widget {
@@ -985,5 +1044,25 @@ mod tests {
                 occupied: false,
             }]
         );
+    }
+
+    #[test]
+    fn filters_workspaces_to_the_bars_own_monitor() {
+        let mut other = ws(5, 1);
+        other.monitor = "HDMI-A-1".to_string();
+        let workspaces = vec![ws(1, 2), ws(2, 0), other];
+
+        let ids = |monitor: &str| -> Vec<i32> {
+            let own = workspaces_on_monitor(&workspaces, monitor);
+            compute_workspace_pills(&own, None, None)
+                .into_iter()
+                .map(|p| p.id)
+                .collect()
+        };
+
+        assert_eq!(ids("eDP-1"), vec![1, 2]);
+        assert_eq!(ids("HDMI-A-1"), vec![5]);
+        // An unknown connector keeps the old behaviour and shows every workspace.
+        assert_eq!(ids(""), vec![1, 2, 5]);
     }
 }

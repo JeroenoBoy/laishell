@@ -187,7 +187,11 @@ impl CommandModule for CustomCommandModule {
             ItemAction::Delete => self.cfg.on_delete.as_deref(),
             ItemAction::Decrement => self.cfg.on_decrement.as_deref(),
             ItemAction::Increment => self.cfg.on_increment.as_deref(),
-            ItemAction::Refresh | ItemAction::MoveUp | ItemAction::MoveDown => None,
+            ItemAction::Refresh
+            | ItemAction::MoveUp
+            | ItemAction::MoveDown
+            | ItemAction::Copy
+            | ItemAction::Shell => None,
         };
 
         let Some(tpl) = template else {

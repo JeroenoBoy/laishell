@@ -1,27 +1,34 @@
 use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
-use crate::system::display::{self, BRIGHTNESS_PRESETS, SCALE_PRESETS};
+use crate::system::display::{
+    self, Align, Side, BRIGHTNESS_PRESETS, SCALE_PRESETS,
+};
+use crate::system::hyprland::HyprMonitor;
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DisplayView {
-    Overview,
+    Main,
     BrightnessPicker,
-    Monitor(String),
-    ModePicker(String),
+    ResolutionPicker(String),
+    RefreshPicker(String),
     ScalePicker(String),
+    TransformPicker(String),
     PositionPicker(String),
+    LayoutPicker,
 }
 
 pub struct DisplayModule {
     view: Mutex<DisplayView>,
+    focus_brightness: Mutex<bool>,
 }
 
 impl DisplayModule {
     pub fn new() -> Self {
         Self {
-            view: Mutex::new(DisplayView::Overview),
+            view: Mutex::new(DisplayView::Main),
+            focus_brightness: Mutex::new(false),
         }
     }
 
@@ -29,7 +36,7 @@ impl DisplayModule {
         self.view
             .lock()
             .map(|v| v.clone())
-            .unwrap_or(DisplayView::Overview)
+            .unwrap_or(DisplayView::Main)
     }
 
     fn set_view(&self, next: DisplayView) {
@@ -55,7 +62,7 @@ impl CommandModule for DisplayModule {
     }
 
     fn description(&self) -> &str {
-        "Monitor modes, scaling, rotation, VRR, position & brightness"
+        "Visual layout, resolution, refresh rate, scale, rotation, VRR & brightness"
     }
 
     fn icon(&self) -> &str {
@@ -71,16 +78,53 @@ impl CommandModule for DisplayModule {
     }
 
     fn on_open(&self) {
-        self.set_view(DisplayView::Overview);
+        self.set_view(DisplayView::Main);
+        if let Ok(mut b) = self.focus_brightness.lock() {
+            *b = false;
+        }
+    }
+
+    fn opened_as(&self, name: &str) {
+        if name.eq_ignore_ascii_case("brightness") {
+            if let Ok(mut b) = self.focus_brightness.lock() {
+                *b = true;
+            }
+        }
+    }
+
+    fn initial_tab(&self) -> Option<String> {
+        let monitors = display::list_monitors();
+        if monitors.len() < 2 {
+            return None;
+        }
+        monitors
+            .iter()
+            .find(|m| m.focused)
+            .or_else(|| monitors.first())
+            .map(|m| m.name.clone())
+    }
+
+    fn initial_selection(&self) -> Option<String> {
+        let focus_bright = self.focus_brightness.lock().map(|b| *b).unwrap_or(false);
+        if !focus_bright {
+            return None;
+        }
+        let monitors = display::list_monitors();
+        if monitors.len() >= 2 {
+            let target = monitors
+                .iter()
+                .find(|m| m.focused)
+                .or_else(|| monitors.first())?;
+            Some(format!("bright:{}", target.name))
+        } else {
+            Some("bright:__global".to_string())
+        }
     }
 
     fn go_back(&self) -> bool {
         let next = match self.current_view() {
-            DisplayView::Overview => return false,
-            DisplayView::BrightnessPicker | DisplayView::Monitor(_) => DisplayView::Overview,
-            DisplayView::ModePicker(mon)
-            | DisplayView::ScalePicker(mon)
-            | DisplayView::PositionPicker(mon) => DisplayView::Monitor(mon),
+            DisplayView::Main => return false,
+            _ => DisplayView::Main,
         };
         self.set_view(next);
         true
@@ -88,30 +132,33 @@ impl CommandModule for DisplayModule {
 
     fn breadcrumb_suffix(&self) -> Option<String> {
         match self.current_view() {
-            DisplayView::Overview => None,
+            DisplayView::Main => None,
             DisplayView::BrightnessPicker => Some("Brightness".to_string()),
-            DisplayView::Monitor(m) => Some(m),
-            DisplayView::ModePicker(m) => Some(format!("{m} › Resolution & Hz")),
+            DisplayView::ResolutionPicker(m) => Some(format!("{m} › Resolution")),
+            DisplayView::RefreshPicker(m) => Some(format!("{m} › Refresh rate")),
             DisplayView::ScalePicker(m) => Some(format!("{m} › Scale")),
-            DisplayView::PositionPicker(m) => Some(format!("{m} › Position & Mirror")),
+            DisplayView::TransformPicker(m) => Some(format!("{m} › Orientation")),
+            DisplayView::PositionPicker(m) => Some(format!("{m} › Position & mirroring")),
+            DisplayView::LayoutPicker => Some("Multi-monitor presets".to_string()),
         }
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.current_view() {
-            DisplayView::Overview => vec![
-                ("j/k", "move"),
-                ("Enter", "open / apply"),
-                ("h/l", "adjust"),
-                ("t", "monitor on/off"),
-                ("d", "rotate"),
-            ],
-            DisplayView::Monitor(_) => vec![
-                ("j/k", "move"),
-                ("Enter", "open / apply"),
-                ("h/l", "adjust"),
-                ("Esc", "back"),
-            ],
+            DisplayView::Main => {
+                let multi = display::list_monitors().len() >= 2;
+                let mut h = vec![
+                    ("j/k", "move"),
+                    ("h/l", "adjust"),
+                    ("Enter", "open / apply"),
+                ];
+                if multi {
+                    h.push(("Tab", "next monitor"));
+                }
+                h.push(("y", "copy config"));
+                h.push(("r", "refresh"));
+                h
+            }
             _ => vec![
                 ("j/k", "move"),
                 ("/", "filter"),
@@ -123,12 +170,14 @@ impl CommandModule for DisplayModule {
 
     fn items(&self, _ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
         match self.current_view() {
-            DisplayView::Overview => build_overview_items(),
+            DisplayView::Main => build_main_items(),
             DisplayView::BrightnessPicker => build_brightness_picker_items(),
-            DisplayView::Monitor(mon_name) => build_monitor_menu_items(&mon_name),
-            DisplayView::ModePicker(mon_name) => build_mode_picker_items(&mon_name),
-            DisplayView::ScalePicker(mon_name) => build_scale_picker_items(&mon_name),
-            DisplayView::PositionPicker(mon_name) => build_position_picker_items(&mon_name),
+            DisplayView::ResolutionPicker(m) => build_resolution_picker_items(&m),
+            DisplayView::RefreshPicker(m) => build_refresh_picker_items(&m),
+            DisplayView::ScalePicker(m) => build_scale_picker_items(&m),
+            DisplayView::TransformPicker(m) => build_transform_picker_items(&m),
+            DisplayView::PositionPicker(m) => build_position_picker_items(&m),
+            DisplayView::LayoutPicker => build_layout_picker_items(),
         }
     }
 
@@ -141,6 +190,9 @@ impl CommandModule for DisplayModule {
         if action == ItemAction::Refresh {
             return ModuleOutcome::Refresh(Some("Refreshed display settings".to_string()));
         }
+        if action == ItemAction::Copy {
+            return copy_hyprland_config_outcome();
+        }
         let Some(item) = item else {
             return ModuleOutcome::Stay(None);
         };
@@ -150,8 +202,8 @@ impl CommandModule for DisplayModule {
             return ModuleOutcome::Refresh(None);
         }
 
-        // Overview: Screen brightness
-        if item.id == "__brightness" {
+        // Brightness row (works in single and multi-monitor tabs)
+        if item.meta.contains_key("brightness_row") {
             return match action {
                 ItemAction::Increment => outcome(display::adjust_brightness(5)),
                 ItemAction::Decrement => outcome(display::adjust_brightness(-5)),
@@ -168,7 +220,7 @@ impl CommandModule for DisplayModule {
             };
         }
 
-        // Brightness preset item
+        // Brightness preset selection
         if let Some(pct_str) = item.meta.get("brightness_pct") {
             if action == ItemAction::Select {
                 if let Ok(pct) = pct_str.parse::<u32>() {
@@ -178,8 +230,8 @@ impl CommandModule for DisplayModule {
             return ModuleOutcome::Stay(None);
         }
 
-        // Overview: Adaptive Sync (VRR)
-        if item.id == "__vrr" {
+        // Adaptive Sync (VRR) row
+        if item.meta.contains_key("vrr_row") {
             let cur = display::get_vrr_mode();
             let next = match action {
                 ItemAction::Select | ItemAction::Toggle | ItemAction::Increment => (cur + 1) % 3,
@@ -189,9 +241,34 @@ impl CommandModule for DisplayModule {
             return outcome(display::set_vrr_mode(next));
         }
 
-        // "Stop mirroring": one monitor (its name) or every mirroring screen ("*")
+        // Identify displays OSD
+        if item.meta.contains_key("identify_displays") {
+            if matches!(action, ItemAction::Select | ItemAction::Toggle) {
+                return ModuleOutcome::IdentifyDisplays;
+            }
+            return ModuleOutcome::Stay(None);
+        }
+
+        // Copy Hyprland config row
+        if item.meta.contains_key("copy_config") {
+            if matches!(action, ItemAction::Select | ItemAction::Copy) {
+                return copy_hyprland_config_outcome();
+            }
+            return ModuleOutcome::Stay(None);
+        }
+
+        // Open multi-monitor layout presets picker
+        if item.meta.contains_key("open_layouts") {
+            if action == ItemAction::Select {
+                self.set_view(DisplayView::LayoutPicker);
+                return ModuleOutcome::Refresh(None);
+            }
+            return ModuleOutcome::Stay(None);
+        }
+
+        // Stop mirroring: single monitor name or "*" for all
         if let Some(target) = item.meta.get("stop_mirror") {
-            if action != ItemAction::Select {
+            if !matches!(action, ItemAction::Select | ItemAction::Toggle) {
                 return ModuleOutcome::Stay(None);
             }
             if target == "*" {
@@ -204,7 +281,7 @@ impl CommandModule for DisplayModule {
             };
         }
 
-        // Overview: Multi-monitor layout preset
+        // Multi-monitor layout preset selection
         if let Some(layout) = item.meta.get("layout") {
             if action == ItemAction::Select {
                 return outcome(display::apply_multi_monitor_layout(layout));
@@ -212,44 +289,44 @@ impl CommandModule for DisplayModule {
             return ModuleOutcome::Stay(None);
         }
 
-        // Overview: Monitor row -> Enter opens that monitor's display settings menu!
-        if let Some(mon_name) = item.meta.get("open_monitor") {
-            if action == ItemAction::Select {
-                self.set_view(DisplayView::Monitor(mon_name.clone()));
-                return ModuleOutcome::Refresh(None);
-            }
+        // Per-monitor setting rows in Main view
+        if let (Some(mon_name), Some(kind)) = (
+            item.meta.get("mon_target"),
+            item.meta.get("mon_setting"),
+        ) {
             let monitors = display::list_monitors();
             let Some(mon) = monitors.iter().find(|m| &m.name == mon_name) else {
                 return ModuleOutcome::Error(format!("Monitor `{mon_name}` no longer connected"));
             };
-            return match action {
-                ItemAction::Increment => outcome(display::apply_monitor_scale(mon, 1)),
-                ItemAction::Decrement => outcome(display::apply_monitor_scale(mon, -1)),
-                ItemAction::Toggle => outcome(display::toggle_monitor_enabled(mon)),
-                ItemAction::Delete => outcome(display::cycle_monitor_transform(mon, 1)),
-                _ => ModuleOutcome::Stay(None),
-            };
-        }
 
-        // Per-monitor settings menu actions
-        if let Some(mon_name) = item.meta.get("mon_action_target") {
-            let monitors = display::list_monitors();
-            let Some(mon) = monitors.iter().find(|m| &m.name == mon_name) else {
-                self.set_view(DisplayView::Overview);
-                return ModuleOutcome::Error(format!("Monitor `{mon_name}` no longer connected"));
-            };
-
-            match item.id.as_str() {
-                "opt:modes" => match action {
+            match kind.as_str() {
+                "resolution" => match action {
                     ItemAction::Select => {
-                        self.set_view(DisplayView::ModePicker(mon_name.clone()));
+                        self.set_view(DisplayView::ResolutionPicker(mon_name.clone()));
                         return ModuleOutcome::Refresh(None);
                     }
-                    ItemAction::Increment => return outcome(display::cycle_monitor_mode(mon, 1)),
-                    ItemAction::Decrement => return outcome(display::cycle_monitor_mode(mon, -1)),
+                    ItemAction::Increment => {
+                        return outcome(display::cycle_monitor_resolution(mon, 1));
+                    }
+                    ItemAction::Decrement => {
+                        return outcome(display::cycle_monitor_resolution(mon, -1));
+                    }
                     _ => return ModuleOutcome::Stay(None),
                 },
-                "opt:scale" => match action {
+                "refresh" => match action {
+                    ItemAction::Select => {
+                        self.set_view(DisplayView::RefreshPicker(mon_name.clone()));
+                        return ModuleOutcome::Refresh(None);
+                    }
+                    ItemAction::Increment => {
+                        return outcome(display::cycle_monitor_refresh_rate(mon, 1));
+                    }
+                    ItemAction::Decrement => {
+                        return outcome(display::cycle_monitor_refresh_rate(mon, -1));
+                    }
+                    _ => return ModuleOutcome::Stay(None),
+                },
+                "scale" => match action {
                     ItemAction::Select => {
                         self.set_view(DisplayView::ScalePicker(mon_name.clone()));
                         return ModuleOutcome::Refresh(None);
@@ -258,8 +335,12 @@ impl CommandModule for DisplayModule {
                     ItemAction::Decrement => return outcome(display::apply_monitor_scale(mon, -1)),
                     _ => return ModuleOutcome::Stay(None),
                 },
-                "opt:transform" => match action {
-                    ItemAction::Select | ItemAction::Toggle | ItemAction::Increment => {
+                "transform" => match action {
+                    ItemAction::Select => {
+                        self.set_view(DisplayView::TransformPicker(mon_name.clone()));
+                        return ModuleOutcome::Refresh(None);
+                    }
+                    ItemAction::Toggle | ItemAction::Increment => {
                         return outcome(display::cycle_monitor_transform(mon, 1));
                     }
                     ItemAction::Decrement => {
@@ -267,26 +348,32 @@ impl CommandModule for DisplayModule {
                     }
                     _ => return ModuleOutcome::Stay(None),
                 },
-                "opt:position" => {
-                    if action == ItemAction::Select {
+                "position" => match action {
+                    ItemAction::Select => {
                         self.set_view(DisplayView::PositionPicker(mon_name.clone()));
                         return ModuleOutcome::Refresh(None);
                     }
-                    return ModuleOutcome::Stay(None);
-                }
-                "opt:dpms" => {
+                    ItemAction::Increment => {
+                        return outcome(display::cycle_monitor_side(&monitors, mon_name, 1));
+                    }
+                    ItemAction::Decrement => {
+                        return outcome(display::cycle_monitor_side(&monitors, mon_name, -1));
+                    }
+                    _ => return ModuleOutcome::Stay(None),
+                },
+                "dpms" => {
                     if matches!(action, ItemAction::Select | ItemAction::Toggle) {
                         return outcome(display::toggle_monitor_dpms(mon));
                     }
                     return ModuleOutcome::Stay(None);
                 }
-                "opt:enable" => {
+                "enable" => {
                     if matches!(action, ItemAction::Select | ItemAction::Toggle) {
                         return outcome(display::toggle_monitor_enabled(mon));
                     }
                     return ModuleOutcome::Stay(None);
                 }
-                "opt:reset" => {
+                "reset" => {
                     if action == ItemAction::Select {
                         return outcome(display::reset_monitor_auto(mon));
                     }
@@ -296,17 +383,23 @@ impl CommandModule for DisplayModule {
             }
         }
 
-        // Sub-picker selections: Mode, Scale, Position/Mirror
+        // Sub-picker selections: Resolution, Refresh, Scale, Transform, Position/Relative, Mirror
         if let Some(mon_name) = item.meta.get("picker_monitor") {
             if action != ItemAction::Select {
                 return ModuleOutcome::Stay(None);
             }
             let monitors = display::list_monitors();
             let Some(mon) = monitors.iter().find(|m| &m.name == mon_name) else {
-                self.set_view(DisplayView::Overview);
+                self.set_view(DisplayView::Main);
                 return ModuleOutcome::Error(format!("Monitor `{mon_name}` no longer connected"));
             };
 
+            if let (Some(w), Some(h)) = (
+                item.meta.get("res_w").and_then(|s| s.parse::<u32>().ok()),
+                item.meta.get("res_h").and_then(|s| s.parse::<u32>().ok()),
+            ) {
+                return outcome(display::set_monitor_resolution(mon, w, h));
+            }
             if let Some(mode) = item.meta.get("mode_value") {
                 return outcome(display::set_monitor_mode(mon, mode));
             }
@@ -319,10 +412,29 @@ impl CommandModule for DisplayModule {
                     ModuleOutcome::Error("Invalid scale value".to_string())
                 };
             }
+            if let Some(t) = item
+                .meta
+                .get("transform_value")
+                .and_then(|s| s.parse::<u8>().ok())
+            {
+                return outcome(display::set_monitor_transform(mon, t));
+            }
+            if let (Some(anchor), Some(side), Some(align)) = (
+                item.meta.get("rel_anchor"),
+                item.meta.get("rel_side").and_then(|s| Side::from_id(s)),
+                item.meta.get("rel_align").and_then(|s| Align::from_id(s)),
+            ) {
+                return outcome(display::place_monitor_relative(
+                    &monitors, mon_name, anchor, side, align,
+                ));
+            }
             if let Some(pos) = item.meta.get("position_value") {
                 return outcome(display::set_monitor_position(mon, pos));
             }
             if let Some(target) = item.meta.get("mirror_target") {
+                if mon.mirror_source_name(&monitors).as_deref() == Some(target.as_str()) {
+                    return outcome(display::stop_mirroring(mon));
+                }
                 return outcome(display::mirror_monitor(mon, target));
             }
         }
@@ -338,28 +450,374 @@ fn outcome(res: Result<String, String>) -> ModuleOutcome {
     }
 }
 
-fn build_overview_items() -> Vec<ModuleItem> {
-    let mut items = Vec::new();
+fn copy_hyprland_config_outcome() -> ModuleOutcome {
     let monitors = display::list_monitors();
+    if monitors.is_empty() {
+        return ModuleOutcome::Error("No connected monitors to export".to_string());
+    }
+    let text = display::export_hyprland_config(&monitors);
+    let count = monitors.len();
+    ModuleOutcome::CopyToClipboard {
+        text,
+        message: format!(
+            "Copied Hyprland config for {count} display{}",
+            if count == 1 { "" } else { "s" }
+        ),
+    }
+}
 
-    if let Some(pct) = display::get_brightness_pct() {
-        items.push(
-            ModuleItem::new("__brightness", "Brightness")
-                .with_subtitle("h / l to adjust · Enter for presets")
-                .with_icon("󰃠")
-                .with_badge(format!("{pct}%"), BadgeStyle::Normal)
-                .with_progress(pct as f64 / 100.0)
-                .with_section("Screen")
-                .with_search("brightness backlight screen display"),
-        );
+fn build_main_items() -> Vec<ModuleItem> {
+    let monitors = display::list_monitors();
+    let brightness = display::get_brightness_pct();
+    let vrr = display::get_vrr_mode();
+
+    if monitors.is_empty() {
+        let mut items = Vec::new();
+        append_screen_controls(&mut items, None, None, brightness, vrr);
+        if items.is_empty() {
+            items.push(
+                ModuleItem::new("__none", "No displays detected")
+                    .with_subtitle("Requires Hyprland (hyprctl) or brightnessctl")
+                    .with_icon("󰶐"),
+            );
+        }
+        return items;
     }
 
-    let vrr = display::get_vrr_mode();
-    items.push(
-        ModuleItem::new("__vrr", "Adaptive sync (VRR)")
-            .with_subtitle("Smoother motion in games · Enter to cycle Off / On / Fullscreen only")
-            .with_section("Screen")
-            .with_icon("󰾪")
+    let tabbed = monitors.len() >= 2;
+    let mut items = Vec::new();
+    for mon in &monitors {
+        let tab = if tabbed {
+            Some(mon.name.as_str())
+        } else {
+            None
+        };
+        append_monitor_controls(&mut items, mon, &monitors, tab, brightness, vrr);
+    }
+    items
+}
+
+fn tag_tab(mut item: ModuleItem, tab: Option<&str>) -> ModuleItem {
+    if let Some(t) = tab {
+        item = item
+            .with_meta("tab", t)
+            .with_meta("tab_icon", "󰍹")
+            .with_meta("stage_monitor", t);
+    }
+    item
+}
+
+fn append_monitor_controls(
+    items: &mut Vec<ModuleItem>,
+    mon: &HyprMonitor,
+    all_monitors: &[HyprMonitor],
+    tab: Option<&str>,
+    brightness: Option<u32>,
+    vrr: u8,
+) {
+    let id_suffix = &mon.name;
+
+    if mon.disabled {
+        items.push(tag_tab(
+            ModuleItem::new(
+                format!("enable:{id_suffix}"),
+                format!("Turn on {}", mon.name),
+            )
+            .with_subtitle(format!(
+                "{} is currently disabled · Enter to re-enable it",
+                mon.friendly_name()
+            ))
+            .with_icon("󰶐")
+            .with_badge("Off", BadgeStyle::Danger)
+            .with_section("Status")
+            .with_search(format!("enable turn on {} {}", mon.name, mon.description))
+            .with_meta("mon_target", mon.name.clone())
+            .with_meta("mon_setting", "enable"),
+            tab,
+        ));
+
+        items.push(tag_tab(
+            ModuleItem::new(format!("reset:{id_suffix}"), "Reset to defaults")
+                .with_subtitle("Re-enable with preferred resolution, automatic position and scale")
+                .with_icon("󰜉")
+                .with_badge("Reset", BadgeStyle::Warning)
+                .with_section("Status")
+                .with_search("reset default auto enable")
+                .with_meta("mon_target", mon.name.clone())
+                .with_meta("mon_setting", "reset"),
+            tab,
+        ));
+
+        append_screen_controls(items, Some(mon), tab, brightness, vrr);
+        return;
+    }
+
+    // 1. Picture section: Resolution, Refresh Rate, Scale, Orientation
+    let unique_res = display::unique_resolutions(mon);
+    let native = display::native_resolution(mon);
+    let is_native = native == Some((mon.width, mon.height));
+    let aspect = display::aspect_ratio_label(mon.width, mon.height);
+    let mut res_parts = Vec::new();
+    if !aspect.is_empty() {
+        res_parts.push(aspect);
+    }
+    if is_native {
+        res_parts.push("Native".to_string());
+    }
+    if unique_res.len() > 1 {
+        res_parts.push(format!("{} sizes · h/l to step", unique_res.len()));
+    }
+    items.push(tag_tab(
+        ModuleItem::new(format!("res:{id_suffix}"), "Resolution")
+            .with_subtitle(res_parts.join(" · "))
+            .with_icon("󰹑")
+            .with_badge(
+                format!("{} × {} ›", mon.width, mon.height),
+                BadgeStyle::Normal,
+            )
+            .with_section("Picture")
+            .with_search("resolution size pixels mode width height")
+            .with_meta("mon_target", mon.name.clone())
+            .with_meta("mon_setting", "resolution"),
+        tab,
+    ));
+
+    let rates = display::refresh_rates_for(mon, mon.width, mon.height);
+    let hz_subtitle = if rates.len() > 1 {
+        let list: Vec<String> = rates
+            .iter()
+            .take(4)
+            .map(|r| format!("{:.0} Hz", r.refresh_hz))
+            .collect();
+        format!("{} · h/l to step", list.join(", "))
+    } else {
+        format!("Only {:.0} Hz reported at this resolution", mon.refresh_rate)
+    };
+    let hz_style = if mon.refresh_rate >= 100.0 {
+        BadgeStyle::Accent
+    } else {
+        BadgeStyle::Normal
+    };
+    items.push(tag_tab(
+        ModuleItem::new(format!("hz:{id_suffix}"), "Refresh rate")
+            .with_subtitle(hz_subtitle)
+            .with_icon("󰓅")
+            .with_badge(format!("{:.0} Hz ›", mon.refresh_rate), hz_style)
+            .with_section("Picture")
+            .with_search("refresh rate hz fps hertz smooth")
+            .with_meta("mon_target", mon.name.clone())
+            .with_meta("mon_setting", "refresh"),
+        tab,
+    ));
+
+    let (lw, lh) = mon.logical_size();
+    let scale_norm = ((mon.scale - 1.0) / 1.5).clamp(0.0, 1.0);
+    items.push(tag_tab(
+        ModuleItem::new(format!("scale:{id_suffix}"), "Scale")
+            .with_subtitle(format!(
+                "Workspace {} × {} · h/l to step",
+                lw.round() as u32,
+                lh.round() as u32
+            ))
+            .with_icon("󰍉")
+            .with_progress(scale_norm)
+            .with_badge(
+                format!("{}× ›", display::format_scale_label(mon.scale)),
+                BadgeStyle::Normal,
+            )
+            .with_section("Picture")
+            .with_search("scale dpi hidpi zoom size text")
+            .with_meta("mon_target", mon.name.clone())
+            .with_meta("mon_setting", "scale"),
+        tab,
+    ));
+
+    items.push(tag_tab(
+        ModuleItem::new(format!("rot:{id_suffix}"), "Orientation")
+            .with_subtitle(format!(
+                "{} · h/l to rotate 90° · Enter for all orientations",
+                display::transform_name(mon.transform)
+            ))
+            .with_icon("󰑵")
+            .with_badge(
+                format!("{} ›", display::transform_label(mon.transform)),
+                if mon.transform != 0 {
+                    BadgeStyle::Active
+                } else {
+                    BadgeStyle::Normal
+                },
+            )
+            .with_section("Picture")
+            .with_search("rotation orientation transform portrait landscape flip")
+            .with_meta("mon_target", mon.name.clone())
+            .with_meta("mon_setting", "transform"),
+        tab,
+    ));
+
+    // 2. Arrangement section (when 2+ monitors are connected)
+    if all_monitors.len() >= 2 {
+        let pos_desc = display::describe_position(mon, all_monitors);
+        let pos_badge = display::short_position_badge(mon, all_monitors);
+        let is_mirroring = mon.is_mirror();
+        items.push(tag_tab(
+            ModuleItem::new(format!("pos:{id_suffix}"), "Position & mirroring")
+                .with_subtitle(format!(
+                    "{pos_desc} · drag above, h/l to move side, Enter for alignment & mirror"
+                ))
+                .with_icon("󰆾")
+                .with_badge(
+                    format!("{pos_badge} ›"),
+                    if is_mirroring {
+                        BadgeStyle::Active
+                    } else {
+                        BadgeStyle::Normal
+                    },
+                )
+                .with_section("Arrangement")
+                .with_search("position layout mirror arrange offset side left right above below")
+                .with_meta("mon_target", mon.name.clone())
+                .with_meta("mon_setting", "position"),
+            tab,
+        ));
+
+        let mirroring: Vec<String> = all_monitors
+            .iter()
+            .filter_map(|m| {
+                m.mirror_source_name(all_monitors)
+                    .map(|src| format!("{} → {src}", m.name))
+            })
+            .collect();
+        if !mirroring.is_empty() {
+            items.push(tag_tab(
+                ModuleItem::new(format!("unmirror:{id_suffix}"), "Stop mirroring")
+                    .with_subtitle(format!(
+                        "Give {} its own desktop again, placed to the right",
+                        mirroring.join(", ")
+                    ))
+                    .with_icon("󰍹")
+                    .with_badge("Mirroring", BadgeStyle::Active)
+                    .with_section("Arrangement")
+                    .with_search("stop mirroring unmirror extend separate")
+                    .with_meta("stop_mirror", "*"),
+                tab,
+            ));
+        }
+
+        items.push(tag_tab(
+            ModuleItem::new(format!("layouts:{id_suffix}"), "Multi-monitor presets")
+                .with_subtitle("Extend right / left, Mirror, Primary only, External only")
+                .with_icon("󰍺")
+                .with_badge("Presets ›", BadgeStyle::Normal)
+                .with_section("Arrangement")
+                .with_search("layout preset extend mirror primary external only multi")
+                .with_meta("open_layouts", "1"),
+            tab,
+        ));
+
+        items.push(tag_tab(
+            ModuleItem::new(format!("identify:{id_suffix}"), "Identify screens")
+                .with_subtitle("Flash display numbers and connector names on every screen")
+                .with_icon("󰋼")
+                .with_badge("Flash", BadgeStyle::Accent)
+                .with_section("Arrangement")
+                .with_search("identify flash number overlay which monitor")
+                .with_meta("identify_displays", "1"),
+            tab,
+        ));
+    }
+
+    // 3. Screen & sync section (Brightness + VRR)
+    append_screen_controls(items, Some(mon), tab, brightness, vrr);
+
+    // 4. Power & actions section
+    if all_monitors.len() >= 2 {
+        items.push(tag_tab(
+            ModuleItem::new(format!("enable:{id_suffix}"), "Use this monitor")
+                .with_subtitle("Turning it off moves open windows to your other screens")
+                .with_icon("󰍹")
+                .with_badge("On", BadgeStyle::Active)
+                .with_section("Power & actions")
+                .with_search("enable disable output monitor power toggle off")
+                .with_meta("mon_target", mon.name.clone())
+                .with_meta("mon_setting", "enable"),
+            tab,
+        ));
+    }
+
+    items.push(tag_tab(
+        ModuleItem::new(format!("dpms:{id_suffix}"), "Screen power (DPMS)")
+            .with_subtitle("Blank the panel without disconnecting the output")
+            .with_icon("󰐥")
+            .with_badge(
+                if mon.dpms_status { "On" } else { "Off" },
+                if mon.dpms_status {
+                    BadgeStyle::Active
+                } else {
+                    BadgeStyle::Warning
+                },
+            )
+            .with_section("Power & actions")
+            .with_search("dpms power sleep blank screen off on")
+            .with_meta("mon_target", mon.name.clone())
+            .with_meta("mon_setting", "dpms"),
+        tab,
+    ));
+
+    items.push(tag_tab(
+        ModuleItem::new(format!("copycfg:{id_suffix}"), "Copy Hyprland monitor rules")
+            .with_subtitle("Copy `monitor = ...` lines for your current setup (shortcut: y)")
+            .with_icon("󰆏")
+            .with_badge("Copy", BadgeStyle::Normal)
+            .with_section("Power & actions")
+            .with_search("copy export config hyprland monitor rules clipboard")
+            .with_meta("copy_config", "1"),
+        tab,
+    ));
+
+    items.push(tag_tab(
+        ModuleItem::new(format!("reset:{id_suffix}"), "Reset to defaults")
+            .with_subtitle("Preferred resolution, automatic position and scale")
+            .with_icon("󰜉")
+            .with_badge("Reset", BadgeStyle::Warning)
+            .with_section("Power & actions")
+            .with_search("reset default auto preferred restore")
+            .with_meta("mon_target", mon.name.clone())
+            .with_meta("mon_setting", "reset"),
+        tab,
+    ));
+}
+
+fn append_screen_controls(
+    items: &mut Vec<ModuleItem>,
+    mon: Option<&HyprMonitor>,
+    tab: Option<&str>,
+    brightness: Option<u32>,
+    vrr: u8,
+) {
+    let suffix = tab.unwrap_or("__global");
+    if let Some(pct) = brightness {
+        items.push(tag_tab(
+            ModuleItem::new(format!("bright:{suffix}"), "Brightness")
+                .with_subtitle("h/l ±5% · Space dim/full · Enter for presets")
+                .with_icon("󰃠")
+                .with_badge(format!("{pct}% ›"), BadgeStyle::Normal)
+                .with_progress(pct as f64 / 100.0)
+                .with_section("Screen & sync")
+                .with_search("brightness backlight dim screen light")
+                .with_meta("brightness_row", "1"),
+            tab,
+        ));
+    }
+
+    let vrr_sub = if mon.is_some_and(HyprMonitor::is_vrr_capable) {
+        "Panel supports VRR · h/l or Enter to cycle Off / Always On / Fullscreen"
+    } else {
+        "Variable refresh rate · h/l or Enter to cycle Off / Always On / Fullscreen"
+    };
+    items.push(tag_tab(
+        ModuleItem::new(format!("vrr:{suffix}"), "Adaptive sync (VRR)")
+            .with_subtitle(vrr_sub)
+            .with_icon("󰿪")
             .with_badge(
                 display::vrr_label(vrr),
                 if vrr > 0 {
@@ -368,145 +826,23 @@ fn build_overview_items() -> Vec<ModuleItem> {
                     BadgeStyle::Normal
                 },
             )
-            .with_search("vrr adaptive sync freesync gsync refresh variable"),
-    );
-
-    for mon in &monitors {
-        // Friendly model name first; the connector (DP-1, eDP-1…) goes in the subtitle.
-        let title = if mon.description.is_empty() {
-            mon.name.clone()
-        } else {
-            mon.description.clone()
-        };
-
-        let mut parts = vec![mon.name.clone()];
-        if mon.disabled {
-            parts.push("Turned off".to_string());
-        } else {
-            parts.push(format!("{}×{}", mon.width, mon.height));
-            parts.push(format!("{:.0} Hz", mon.refresh_rate));
-            if (mon.scale - 1.0).abs() > f64::EPSILON {
-                parts.push(format!("{}× scale", trim_float(mon.scale)));
-            }
-            if mon.transform != 0 {
-                parts.push(format!(
-                    "Rotated {}",
-                    display::transform_label(mon.transform)
-                ));
-            }
-            if let Some(source) = mon.mirror_source_name(&monitors) {
-                parts.push(format!("Mirroring {source}"));
-            }
-        }
-
-        let (badge, style) = if mon.disabled {
-            ("Off".to_string(), BadgeStyle::Danger)
-        } else if mon.focused && monitors.len() > 1 {
-            ("Active ›".to_string(), BadgeStyle::Active)
-        } else {
-            ("Settings ›".to_string(), BadgeStyle::Normal)
-        };
-
-        items.push(
-            ModuleItem::new(format!("mon:{}", mon.name), title)
-                .with_subtitle(parts.join(" · "))
-                .with_icon(if mon.disabled { "󰶐" } else { "󰍹" })
-                .with_badge(badge, style)
-                .with_section("Monitors")
-                .with_search(format!("{} {} monitor display", mon.name, mon.description))
-                .with_meta("open_monitor", mon.name.clone()),
-        );
-    }
-
-    // Mirroring is easy to turn on from the layouts below; make turning it off just as easy.
-    let mirroring: Vec<String> = monitors
-        .iter()
-        .filter_map(|m| {
-            m.mirror_source_name(&monitors)
-                .map(|src| format!("{} → {src}", m.name))
-        })
-        .collect();
-    if !mirroring.is_empty() {
-        items.push(
-            ModuleItem::new("__stop_mirror", "Stop mirroring")
-                .with_subtitle(format!(
-                    "Give {} its own picture again, to the right of the others",
-                    mirroring.join(", ")
-                ))
-                .with_icon("󰍹")
-                .with_badge("Mirroring", BadgeStyle::Active)
-                .with_section("Multi-monitor layout")
-                .with_search("stop mirroring unmirror mirror off disable mirror extend")
-                .with_meta("stop_mirror", "*"),
-        );
-    }
-
-    if monitors.len() >= 2 {
-        let layouts = [
-            (
-                "extend-right",
-                "Extend to the right",
-                format!(
-                    "{} sits to the right of {}",
-                    monitors[1].name, monitors[0].name
-                ),
-            ),
-            (
-                "extend-left",
-                "Extend to the left",
-                format!(
-                    "{} sits to the left of {}",
-                    monitors[1].name, monitors[0].name
-                ),
-            ),
-            (
-                "mirror",
-                "Mirror",
-                format!(
-                    "Show the same picture on {} and {}",
-                    monitors[0].name, monitors[1].name
-                ),
-            ),
-            (
-                "primary-only",
-                "Main screen only",
-                format!("Use only {} and turn the others off", monitors[0].name),
-            ),
-            (
-                "external-only",
-                "Second screen only",
-                format!(
-                    "Use only {} and turn {} off",
-                    monitors[1].name, monitors[0].name
-                ),
-            ),
-        ];
-        for (id, title, sub) in layouts {
-            items.push(
-                ModuleItem::new(format!("layout:{id}"), title)
-                    .with_subtitle(sub)
-                    .with_icon("󰍺")
-                    .with_badge("Apply", BadgeStyle::Normal)
-                    .with_section("Multi-monitor layout")
-                    .with_search(format!("layout multi monitor {title}"))
-                    .with_meta("layout", id),
-            );
-        }
-    }
-
-    items
+            .with_section("Screen & sync")
+            .with_search("vrr adaptive sync freesync gsync variable refresh")
+            .with_meta("vrr_row", "1"),
+        tab,
+    ));
 }
 
 fn build_brightness_picker_items() -> Vec<ModuleItem> {
     let mut items = vec![ModuleItem::new("__back", "← Back to Display Settings")
-        .with_subtitle("Return to display overview")
+        .with_subtitle("Return to display settings (Esc)")
         .with_icon("󰁍")];
 
     let current = display::get_brightness_pct().unwrap_or(0);
     for &pct in BRIGHTNESS_PRESETS {
         let is_close = (current as i32 - pct as i32).abs() <= 3;
         items.push(
-            ModuleItem::new(format!("bright:{pct}"), format!("{pct}%"))
+            ModuleItem::new(format!("bright-preset:{pct}"), format!("{pct}%"))
                 .with_icon("󰃠")
                 .with_badge(
                     if is_close { "Current" } else { "Set" },
@@ -517,6 +853,7 @@ fn build_brightness_picker_items() -> Vec<ModuleItem> {
                     },
                 )
                 .with_progress(pct as f64 / 100.0)
+                .with_section("Backlight presets")
                 .with_search(format!("brightness {pct}%"))
                 .with_meta("brightness_pct", pct.to_string()),
         );
@@ -524,140 +861,98 @@ fn build_brightness_picker_items() -> Vec<ModuleItem> {
     items
 }
 
-fn build_monitor_menu_items(mon_name: &str) -> Vec<ModuleItem> {
-    let mut items = vec![ModuleItem::new("__back", "← Back to Displays")
-        .with_subtitle("Return to display overview (or press Esc)")
-        .with_icon("󰁍")];
+fn build_resolution_picker_items(mon_name: &str) -> Vec<ModuleItem> {
+    let mut items = vec![ModuleItem::new("__back", format!("← Back to {mon_name}"))
+        .with_subtitle("Return to monitor settings (Esc)")
+        .with_icon("󰁍")
+        .with_meta("stage_monitor", mon_name.to_string())];
 
     let monitors = display::list_monitors();
     let Some(mon) = monitors.iter().find(|m| m.name == mon_name) else {
         return items;
     };
 
-    let current_mode = format!("{}×{} · {:.0} Hz", mon.width, mon.height, mon.refresh_rate);
-    items.push(
-        ModuleItem::new("opt:modes", "Resolution & refresh rate")
-            .with_subtitle(format!(
-                "{current_mode} · {} options",
-                mon.available_modes.len()
-            ))
-            .with_icon("󰹑")
-            .with_badge("Change ›", BadgeStyle::Normal)
-            .with_section("Picture")
-            .with_search("resolution refresh rate hz mode fps")
-            .with_meta("mon_action_target", mon.name.clone()),
-    );
+    let native = display::native_resolution(mon);
+    for (w, h) in display::unique_resolutions(mon) {
+        let active = mon.width == w && mon.height == h;
+        let is_native = native == Some((w, h));
+        let aspect = display::aspect_ratio_label(w, h);
+        let rates = display::refresh_rates_for(mon, w, h);
+        let max_hz = rates.first().map(|r| r.refresh_hz).unwrap_or(60.0);
 
-    items.push(
-        ModuleItem::new("opt:scale", "Scale")
-            .with_subtitle("Makes text and windows larger · h / l to step")
-            .with_icon("󰍉")
-            .with_badge(format!("{}× ›", trim_float(mon.scale)), BadgeStyle::Normal)
-            .with_section("Picture")
-            .with_search("scale dpi hidpi zoom")
-            .with_meta("mon_action_target", mon.name.clone()),
-    );
+        let mut parts = Vec::new();
+        if !aspect.is_empty() {
+            parts.push(aspect.clone());
+        }
+        if is_native {
+            parts.push("Native".to_string());
+        }
+        parts.push(if rates.len() > 1 {
+            format!("up to {max_hz:.0} Hz ({} rates)", rates.len())
+        } else {
+            format!("{max_hz:.0} Hz")
+        });
 
-    items.push(
-        ModuleItem::new("opt:transform", "Rotation")
-            .with_subtitle("Enter or h / l to turn by 90°")
-            .with_icon("󰑵")
-            .with_badge(display::transform_label(mon.transform), BadgeStyle::Normal)
-            .with_section("Picture")
-            .with_search("rotation transform orientation portrait landscape")
-            .with_meta("mon_action_target", mon.name.clone()),
-    );
+        let (badge, style) = if active {
+            ("Current", BadgeStyle::Active)
+        } else if is_native {
+            ("Native", BadgeStyle::Accent)
+        } else {
+            ("Apply", BadgeStyle::Normal)
+        };
 
-    let pos_label = if let Some(source) = mon.mirror_source_name(&monitors) {
-        format!("Mirroring {source}")
-    } else {
-        format!("At {}, {}", mon.x, mon.y)
-    };
-    items.push(
-        ModuleItem::new("opt:position", "Position & mirroring")
-            .with_subtitle(format!(
-                "{pos_label} · place next to another screen or copy it"
-            ))
-            .with_icon("󰆾")
-            .with_badge("Change ›", BadgeStyle::Normal)
-            .with_section("Arrangement")
-            .with_search("position layout mirror arrange offset")
-            .with_meta("mon_action_target", mon.name.clone()),
-    );
-
-    items.push(
-        ModuleItem::new("opt:dpms", "Screen power")
-            .with_subtitle("Blank the panel without disconnecting it")
-            .with_section("Power")
-            .with_icon("󰐥")
-            .with_badge(
-                if mon.dpms_status { "On" } else { "Off" },
-                if mon.dpms_status {
-                    BadgeStyle::Active
-                } else {
-                    BadgeStyle::Warning
-                },
-            )
-            .with_search("dpms power sleep screen off on")
-            .with_meta("mon_action_target", mon.name.clone()),
-    );
-
-    items.push(
-        ModuleItem::new("opt:enable", "Use this monitor")
-            .with_subtitle("Turning it off moves windows to your other screens")
-            .with_section("Power")
-            .with_icon(if mon.disabled { "󰶐" } else { "󰍹" })
-            .with_badge(
-                if mon.disabled { "Off" } else { "On" },
-                if mon.disabled {
-                    BadgeStyle::Danger
-                } else {
-                    BadgeStyle::Active
-                },
-            )
-            .with_search("enable disable output toggle")
-            .with_meta("mon_action_target", mon.name.clone()),
-    );
-
-    items.push(
-        ModuleItem::new("opt:reset", "Reset to defaults")
-            .with_subtitle("Recommended resolution, automatic position and scale")
-            .with_section("Power")
-            .with_icon("󰜉")
-            .with_badge("Reset", BadgeStyle::Warning)
-            .with_search("reset default auto preferred")
-            .with_meta("mon_action_target", mon.name.clone()),
-    );
-
+        items.push(
+            ModuleItem::new(format!("res:{w}x{h}"), format!("{w} × {h}"))
+                .with_subtitle(parts.join(" · "))
+                .with_icon("󰹑")
+                .with_badge(badge, style)
+                .with_section("Resolutions")
+                .with_search(format!("{w}x{h} {w} {h} {aspect} resolution"))
+                .with_meta("stage_monitor", mon.name.clone())
+                .with_meta("picker_monitor", mon.name.clone())
+                .with_meta("res_w", w.to_string())
+                .with_meta("res_h", h.to_string()),
+        );
+    }
     items
 }
 
-fn build_mode_picker_items(mon_name: &str) -> Vec<ModuleItem> {
+fn build_refresh_picker_items(mon_name: &str) -> Vec<ModuleItem> {
     let mut items = vec![ModuleItem::new("__back", format!("← Back to {mon_name}"))
-        .with_subtitle("Return to monitor settings")
-        .with_icon("󰁍")];
+        .with_subtitle("Return to monitor settings (Esc)")
+        .with_icon("󰁍")
+        .with_meta("stage_monitor", mon_name.to_string())];
 
     let monitors = display::list_monitors();
     let Some(mon) = monitors.iter().find(|m| m.name == mon_name) else {
         return items;
     };
 
-    for mode in &mon.available_modes {
-        let active = display::is_mode_active(mon, mode);
+    let rates = display::refresh_rates_for(mon, mon.width, mon.height);
+    for m in rates {
+        let active = (m.refresh_hz - mon.refresh_rate).abs() < 1.0;
+        let is_high = m.refresh_hz >= 100.0;
+        let sub = format!("{} × {} · {:.2} Hz", m.width, m.height, m.refresh_hz);
+        let (badge, style) = if active {
+            ("Current", BadgeStyle::Active)
+        } else if is_high {
+            ("Smooth", BadgeStyle::Accent)
+        } else {
+            ("Apply", BadgeStyle::Normal)
+        };
         items.push(
-            ModuleItem::new(format!("mode:{mode}"), pretty_mode(mode))
-                .with_icon("󰹑")
-                .with_badge(
-                    if active { "Current" } else { "Apply" },
-                    if active {
-                        BadgeStyle::Active
-                    } else {
-                        BadgeStyle::Normal
-                    },
-                )
-                .with_search(format!("{mode} resolution refresh hz"))
-                .with_meta("picker_monitor", mon.name.clone())
-                .with_meta("mode_value", mode.clone()),
+            ModuleItem::new(
+                format!("hz:{}", m.raw),
+                format!("{:.0} Hz", m.refresh_hz),
+            )
+            .with_subtitle(sub)
+            .with_icon("󰓅")
+            .with_badge(badge, style)
+            .with_section(format!("Refresh rates for {} × {}", mon.width, mon.height))
+            .with_search(format!("{:.0} hz refresh rate {}", m.refresh_hz, m.raw))
+            .with_meta("stage_monitor", mon.name.clone())
+            .with_meta("picker_monitor", mon.name.clone())
+            .with_meta("mode_value", m.raw),
         );
     }
     items
@@ -665,8 +960,9 @@ fn build_mode_picker_items(mon_name: &str) -> Vec<ModuleItem> {
 
 fn build_scale_picker_items(mon_name: &str) -> Vec<ModuleItem> {
     let mut items = vec![ModuleItem::new("__back", format!("← Back to {mon_name}"))
-        .with_subtitle("Return to monitor settings")
-        .with_icon("󰁍")];
+        .with_subtitle("Return to monitor settings (Esc)")
+        .with_icon("󰁍")
+        .with_meta("stage_monitor", mon_name.to_string())];
 
     let monitors = display::list_monitors();
     let Some(mon) = monitors.iter().find(|m| m.name == mon_name) else {
@@ -675,23 +971,26 @@ fn build_scale_picker_items(mon_name: &str) -> Vec<ModuleItem> {
 
     items.push(
         ModuleItem::new("scale:auto", "Automatic")
-            .with_subtitle("Pick a comfortable size for this screen")
+            .with_subtitle("Let Hyprland pick a crisp scale for this panel")
             .with_icon("󰍉")
-            .with_badge("Auto", BadgeStyle::Normal)
-            .with_search("auto scale")
+            .with_badge("Auto", BadgeStyle::Accent)
+            .with_section("Scale")
+            .with_search("auto automatic scale default")
+            .with_meta("stage_monitor", mon.name.clone())
             .with_meta("picker_monitor", mon.name.clone())
             .with_meta("scale_value", "auto"),
     );
 
     for &preset in SCALE_PRESETS {
         let active = (mon.scale - preset).abs() < 0.03;
+        let pct = (preset * 100.0).round() as u32;
         items.push(
             ModuleItem::new(
                 format!("scale:{preset:.2}"),
-                format!("{}×", trim_float(preset)),
+                format!("{}×  ({pct}%)", display::format_scale_label(preset)),
             )
             .with_subtitle(format!(
-                "Looks like {}×{}",
+                "Workspace {} × {}",
                 (mon.width as f64 / preset).round() as u32,
                 (mon.height as f64 / preset).round() as u32
             ))
@@ -704,7 +1003,10 @@ fn build_scale_picker_items(mon_name: &str) -> Vec<ModuleItem> {
                     BadgeStyle::Normal
                 },
             )
-            .with_search(format!("{preset:.2}x scale"))
+            .with_progress(((preset - 1.0) / 1.5).clamp(0.0, 1.0))
+            .with_section("Scale")
+            .with_search(format!("{preset:.2}x {pct}% scale dpi"))
+            .with_meta("stage_monitor", mon.name.clone())
             .with_meta("picker_monitor", mon.name.clone())
             .with_meta("scale_value", format!("{preset:.2}")),
         );
@@ -713,60 +1015,148 @@ fn build_scale_picker_items(mon_name: &str) -> Vec<ModuleItem> {
     items
 }
 
-fn build_position_picker_items(mon_name: &str) -> Vec<ModuleItem> {
+fn build_transform_picker_items(mon_name: &str) -> Vec<ModuleItem> {
     let mut items = vec![ModuleItem::new("__back", format!("← Back to {mon_name}"))
-        .with_subtitle("Return to monitor settings")
-        .with_icon("󰁍")];
+        .with_subtitle("Return to monitor settings (Esc)")
+        .with_icon("󰁍")
+        .with_meta("stage_monitor", mon_name.to_string())];
 
     let monitors = display::list_monitors();
     let Some(mon) = monitors.iter().find(|m| m.name == mon_name) else {
         return items;
     };
 
-    let positions = [
-        ("auto", "Automatic", "Let Hyprland decide", "󰆾"),
-        (
-            "auto-right",
-            "Right",
-            "To the right of your other screens",
-            "󰁔",
-        ),
-        (
-            "auto-left",
-            "Left",
-            "To the left of your other screens",
-            "󰁍",
-        ),
-        ("auto-up", "Above", "Above your other screens", "󰁝"),
-        ("auto-down", "Below", "Below your other screens", "󰁅"),
-        ("0x0", "Top-left corner", "Pin to position 0, 0", "󰆾"),
+    let options: &[(u8, &str, &str)] = &[
+        (0, "Landscape (0°)", "Standard upright orientation"),
+        (1, "Portrait (90°)", "Rotated 90° counter-clockwise"),
+        (2, "Landscape flipped (180°)", "Upside down"),
+        (3, "Portrait flipped (270°)", "Rotated 90° clockwise"),
+        (4, "Mirrored landscape (0°)", "Horizontally flipped"),
+        (5, "Mirrored portrait (90°)", "Flipped and rotated 90°"),
+        (6, "Mirrored landscape (180°)", "Flipped and rotated 180°"),
+        (7, "Mirrored portrait (270°)", "Flipped and rotated 270°"),
     ];
 
-    for (val, label, desc, icon) in positions {
+    for &(t, title, desc) in options {
+        let active = mon.transform == t;
+        let section = if t < 4 { "Rotation" } else { "Mirrored / flipped" };
         items.push(
-            ModuleItem::new(format!("pos:{val}"), label)
+            ModuleItem::new(format!("transform:{t}"), title)
                 .with_subtitle(desc)
-                .with_icon(icon)
-                .with_badge("Place", BadgeStyle::Normal)
-                .with_section("Place this screen")
-                .with_search(format!("position {val} {label} {desc}"))
+                .with_icon("󰑵")
+                .with_badge(
+                    if active { "Current" } else { "Apply" },
+                    if active {
+                        BadgeStyle::Active
+                    } else {
+                        BadgeStyle::Normal
+                    },
+                )
+                .with_section(section)
+                .with_search(format!("{title} {desc} transform {t}"))
+                .with_meta("stage_monitor", mon.name.clone())
                 .with_meta("picker_monitor", mon.name.clone())
-                .with_meta("position_value", val),
+                .with_meta("transform_value", t.to_string()),
         );
     }
+    items
+}
 
+fn build_position_picker_items(mon_name: &str) -> Vec<ModuleItem> {
+    let mut items = vec![ModuleItem::new("__back", format!("← Back to {mon_name}"))
+        .with_subtitle("Return to monitor settings (Esc)")
+        .with_icon("󰁍")
+        .with_meta("stage_monitor", mon_name.to_string())];
+
+    let monitors = display::list_monitors();
+    let Some(mon) = monitors.iter().find(|m| m.name == mon_name) else {
+        return items;
+    };
+
+    // Snapped relative placements against each other active monitor
+    let others: Vec<&HyprMonitor> = monitors
+        .iter()
+        .filter(|m| m.name != mon.name && !m.disabled && !m.is_mirror())
+        .collect();
+
+    for anchor in &others {
+        let sec = format!("Place relative to {}", anchor.name);
+        let placements = [
+            (
+                Side::Right,
+                Align::Start,
+                format!("Right of {} (top aligned)", anchor.name),
+                "󰁔",
+            ),
+            (
+                Side::Right,
+                Align::Center,
+                format!("Right of {} (centered)", anchor.name),
+                "󰁔",
+            ),
+            (
+                Side::Left,
+                Align::Start,
+                format!("Left of {} (top aligned)", anchor.name),
+                "󰁍",
+            ),
+            (
+                Side::Left,
+                Align::Center,
+                format!("Left of {} (centered)", anchor.name),
+                "󰁍",
+            ),
+            (
+                Side::Above,
+                Align::Center,
+                format!("Above {} (centered)", anchor.name),
+                "󰁝",
+            ),
+            (
+                Side::Below,
+                Align::Center,
+                format!("Below {} (centered)", anchor.name),
+                "󰁅",
+            ),
+        ];
+
+        for (side, align, title, icon) in placements {
+            items.push(
+                ModuleItem::new(
+                    format!("rel:{}:{}:{}", anchor.name, side.id(), align.id()),
+                    title.clone(),
+                )
+                .with_subtitle(format!(
+                    "Snaps {} cleanly beside {} and normalizes coordinates",
+                    mon.name, anchor.name
+                ))
+                .with_icon(icon)
+                .with_badge("Snap", BadgeStyle::Normal)
+                .with_section(sec.clone())
+                .with_search(format!("position {title} {} {}", side.label(), anchor.name))
+                .with_meta("stage_monitor", mon.name.clone())
+                .with_meta("picker_monitor", mon.name.clone())
+                .with_meta("rel_anchor", anchor.name.clone())
+                .with_meta("rel_side", side.id())
+                .with_meta("rel_align", align.id()),
+            );
+        }
+    }
+
+    // Mirroring controls
     let mirror_source = mon.mirror_source_name(&monitors);
     if let Some(source) = &mirror_source {
         items.push(
             ModuleItem::new("stop-mirror", "Stop mirroring")
                 .with_subtitle(format!(
-                    "Stop copying {source}: {} gets its own picture, to the right",
+                    "Stop copying {source}: {} gets its own desktop, placed to the right",
                     mon.name
                 ))
                 .with_section("Mirror another screen")
                 .with_icon("󰍹")
-                .with_badge("Turn off", BadgeStyle::Normal)
+                .with_badge("Turn off", BadgeStyle::Active)
                 .with_search("stop mirroring unmirror mirror off disable")
+                .with_meta("stage_monitor", mon.name.clone())
                 .with_meta("stop_mirror", mon.name.clone()),
         );
     }
@@ -781,7 +1171,11 @@ fn build_position_picker_items(mon_name: &str) -> Vec<ModuleItem> {
                 format!("mirror:{}", other.name),
                 format!("Mirror {}", other.name),
             )
-            .with_subtitle(format!("Show the same picture as {}", other.name))
+            .with_subtitle(format!(
+                "Show the same picture as {} ({})",
+                other.name,
+                other.friendly_name()
+            ))
             .with_section("Mirror another screen")
             .with_icon("󰍺")
             .with_badge(
@@ -792,43 +1186,139 @@ fn build_position_picker_items(mon_name: &str) -> Vec<ModuleItem> {
                     BadgeStyle::Normal
                 },
             )
-            .with_search(format!("mirror clone {}", other.name))
+            .with_search(format!("mirror clone duplicate {}", other.name))
+            .with_meta("stage_monitor", mon.name.clone())
             .with_meta("picker_monitor", mon.name.clone())
             .with_meta("mirror_target", other.name.clone()),
+        );
+    }
+
+    // Hyprland automatic / explicit coordinate helpers
+    let raw_positions = [
+        ("auto", "Automatic", "Let Hyprland decide position", "󰆾"),
+        ("0x0", "Pin to origin (0, 0)", "Top-left corner of virtual desktop", "󰆾"),
+    ];
+    for (val, label, desc, icon) in raw_positions {
+        items.push(
+            ModuleItem::new(format!("pos:{val}"), label)
+                .with_subtitle(desc)
+                .with_icon(icon)
+                .with_badge("Apply", BadgeStyle::Normal)
+                .with_section("Other")
+                .with_search(format!("position {val} {label} {desc}"))
+                .with_meta("stage_monitor", mon.name.clone())
+                .with_meta("picker_monitor", mon.name.clone())
+                .with_meta("position_value", val),
         );
     }
 
     items
 }
 
-/// `1.0` → `"1"`, `1.25` → `"1.25"`, `1.50` → `"1.5"`.
-fn trim_float(v: f64) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
-}
+fn build_layout_picker_items() -> Vec<ModuleItem> {
+    let mut items = vec![ModuleItem::new("__back", "← Back to Display Settings")
+        .with_subtitle("Return to display settings (Esc)")
+        .with_icon("󰁍")];
 
-/// `"2560x1440@143.97Hz"` → `"2560 × 1440 · 144 Hz"`.
-fn pretty_mode(raw: &str) -> String {
-    let Some((res, rate)) = raw.split_once('@') else {
-        return raw.to_string();
-    };
-    let res = res.replacen('x', " × ", 1);
-    match rate.trim_end_matches("Hz").parse::<f64>() {
-        Ok(hz) => format!("{res} · {hz:.0} Hz"),
-        Err(_) => format!("{res} · {rate}"),
+    let monitors = display::list_monitors();
+    if monitors.len() < 2 {
+        return items;
     }
+
+    let mirroring: Vec<String> = monitors
+        .iter()
+        .filter_map(|m| {
+            m.mirror_source_name(&monitors)
+                .map(|src| format!("{} → {src}", m.name))
+        })
+        .collect();
+    if !mirroring.is_empty() {
+        items.push(
+            ModuleItem::new("__stop_mirror", "Stop mirroring")
+                .with_subtitle(format!(
+                    "Give {} its own desktop again, placed to the right",
+                    mirroring.join(", ")
+                ))
+                .with_icon("󰍹")
+                .with_badge("Mirroring", BadgeStyle::Active)
+                .with_section("Multi-monitor presets")
+                .with_search("stop mirroring unmirror extend")
+                .with_meta("stop_mirror", "*"),
+        );
+    }
+
+    let layouts = [
+        (
+            "extend-right",
+            "Extend to the right",
+            format!("{} sits to the right of {}", monitors[1].name, monitors[0].name),
+        ),
+        (
+            "extend-left",
+            "Extend to the left",
+            format!("{} sits to the left of {}", monitors[1].name, monitors[0].name),
+        ),
+        (
+            "mirror",
+            "Mirror displays",
+            format!(
+                "Show the same picture on {} and {}",
+                monitors[0].name, monitors[1].name
+            ),
+        ),
+        (
+            "primary-only",
+            "Main screen only",
+            format!("Use only {} and turn the others off", monitors[0].name),
+        ),
+        (
+            "external-only",
+            "Second screen only",
+            format!(
+                "Use only {} and turn {} off",
+                monitors[1].name, monitors[0].name
+            ),
+        ),
+    ];
+
+    for (id, title, sub) in layouts {
+        items.push(
+            ModuleItem::new(format!("layout:{id}"), title)
+                .with_subtitle(sub)
+                .with_icon("󰍺")
+                .with_badge("Apply", BadgeStyle::Normal)
+                .with_section("Multi-monitor presets")
+                .with_search(format!("layout multi monitor {title}"))
+                .with_meta("layout", id),
+        );
+    }
+
+    items
 }
 
 #[cfg(test)]
-mod label_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn floats_and_modes_are_readable() {
-        assert_eq!(trim_float(1.0), "1");
-        assert_eq!(trim_float(1.25), "1.25");
-        assert_eq!(trim_float(1.5), "1.5");
-        assert_eq!(pretty_mode("2560x1440@143.97Hz"), "2560 × 1440 · 144 Hz");
-        assert_eq!(pretty_mode("weird"), "weird");
+    fn navigation_returns_to_main_from_every_picker() {
+        let module = DisplayModule::new();
+        assert!(!module.go_back());
+
+        for view in [
+            DisplayView::BrightnessPicker,
+            DisplayView::ResolutionPicker("eDP-1".into()),
+            DisplayView::RefreshPicker("eDP-1".into()),
+            DisplayView::ScalePicker("eDP-1".into()),
+            DisplayView::TransformPicker("eDP-1".into()),
+            DisplayView::PositionPicker("eDP-1".into()),
+            DisplayView::LayoutPicker,
+        ] {
+            module.set_view(view);
+            assert!(module.breadcrumb_suffix().is_some());
+            assert!(module.go_back());
+            assert_eq!(module.current_view(), DisplayView::Main);
+            assert!(module.breadcrumb_suffix().is_none());
+        }
     }
 }

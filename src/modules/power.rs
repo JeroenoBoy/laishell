@@ -51,10 +51,6 @@ impl CommandModule for PowerModule {
         crate::modules::ModuleViewMode::List
     }
 
-    fn max_content_width(&self) -> Option<i32> {
-        Some(560)
-    }
-
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
         PowerAction::all()
             .iter()

@@ -13,6 +13,7 @@ use crate::config::{
     BarConfig, BarLayer, BarPosition, IdleConfig, KeybindsConfig, SettingsState, ShortcutConfig,
     VimConfig,
 };
+use crate::modules::lock::{duration as lock_duration, LockModule};
 use crate::modules::{
     module_catalog, BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleInfo, ModuleItem,
     ModuleOutcome,
@@ -30,17 +31,20 @@ enum SettingsView {
     Overlay,
     Power,
     Keybinds,
+    /// Lock & idle (the lock module's rows, shown here).
+    Lock,
     /// One shortcut of the Keybinds page, by index.
     Shortcut(usize),
 }
 
 impl SettingsView {
-    const PAGES: [SettingsView; 6] = [
+    const PAGES: [SettingsView; 7] = [
         SettingsView::Bar,
         SettingsView::Size,
         SettingsView::Widgets,
         SettingsView::Overlay,
         SettingsView::Power,
+        SettingsView::Lock,
         SettingsView::Keybinds,
     ];
 
@@ -53,6 +57,7 @@ impl SettingsView {
             SettingsView::Overlay => "overlay",
             SettingsView::Power => "power",
             SettingsView::Keybinds => "keybinds",
+            SettingsView::Lock => "lock",
             SettingsView::Shortcut(_) => "shortcut",
         }
     }
@@ -66,6 +71,7 @@ impl SettingsView {
             SettingsView::Overlay => "Overlay",
             SettingsView::Power => "Power",
             SettingsView::Keybinds | SettingsView::Shortcut(_) => "Keybinds",
+            SettingsView::Lock => "Lock & idle",
         }
     }
 }
@@ -87,7 +93,6 @@ const SPACINGS: &[i32] = &[0, 2, 4, 6, 8, 10, 12, 16, 20, 24];
 const EDGE_MARGINS: &[i32] = &[0, 2, 3, 4, 6, 8, 10, 12, 16, 20];
 const SIDE_MARGINS: &[i32] = &[0, 2, 4, 6, 8, 10, 12, 16, 24, 32, 48, 64];
 const GRID_COLUMNS: &[u32] = &[0, 4, 5, 6, 7, 8, 9, 10, 12];
-const LEADER_COLUMNS: &[u32] = &[1, 2, 3, 4, 5, 6];
 const OVERLAY_WIDTHS: &[i32] = &[0, 800, 960, 1120, 1280, 1440, 1600, 1920];
 
 /// Built-in bar widgets: name, label, icon.
@@ -351,7 +356,7 @@ fn grid_columns_label(v: u32) -> String {
 
 fn overlay_width_label(v: i32) -> String {
     if v <= 0 {
-        "Automatic".to_string()
+        "Default (1120 px)".to_string()
     } else {
         px(v)
     }
@@ -450,6 +455,20 @@ impl SettingsModule {
                     }
                     .to_string(),
                 ),
+                SettingsView::Lock => {
+                    let idle = ctx.config.effective_idle(ctx.state);
+                    (
+                        "Auto lock, screen off, suspend, keep awake, lockscreen look",
+                        "󰌾",
+                        if idle.keep_awake {
+                            "Keeping awake".to_string()
+                        } else if idle.auto_lock {
+                            format!("Lock after {}", lock_duration(idle.lock_after))
+                        } else {
+                            "Auto lock off".to_string()
+                        },
+                    )
+                }
                 SettingsView::Keybinds => {
                     let kb = ctx.config.effective_keybinds(ctx.state);
                     let n = kb.shortcuts.len();
@@ -593,14 +612,6 @@ impl SettingsModule {
             "Icons per row in the app grid",
             "󰕰",
             grid_columns_label(vim.app_grid_columns),
-            ov,
-        ));
-        items.push(value_item(
-            "leader-columns",
-            "Menu columns",
-            "Columns in the leader menu",
-            "󰘸",
-            vim.leader_columns.to_string(),
             ov,
         ));
         items.push(toggle_item(
@@ -764,6 +775,7 @@ impl SettingsModule {
                 format!("{} removed from the bar", item.title)
             }
             ItemAction::Refresh => return Err(ModuleOutcome::Refresh(None)),
+            ItemAction::Copy | ItemAction::Shell => return Err(ModuleOutcome::Stay(None)),
         };
         zones.save(s);
         Ok(message)
@@ -1291,11 +1303,11 @@ impl CommandModule for SettingsModule {
             "keybinds",
             "keys",
             "shortcuts",
+            "lockscreen",
+            "idle",
+            "autolock",
+            "caffeine",
         ]
-    }
-
-    fn max_content_width(&self) -> Option<i32> {
-        Some(640)
     }
 
     fn submit_prompt(
@@ -1330,6 +1342,19 @@ impl CommandModule for SettingsModule {
         self.set_view(SettingsView::Menu);
     }
 
+    /// `:idle`, `:keybinds`, `:widgets`… open straight on their page.
+    fn opened_as(&self, name: &str) {
+        let page = match name.to_lowercase().as_str() {
+            "lockscreen" | "idle" | "autolock" | "caffeine" => SettingsView::Lock,
+            "keybinds" | "keys" | "shortcuts" => SettingsView::Keybinds,
+            "widgets" => SettingsView::Widgets,
+            "bar" | "panel" => SettingsView::Bar,
+            "lid" => SettingsView::Power,
+            _ => return,
+        };
+        self.set_view(page);
+    }
+
     fn go_back(&self) -> bool {
         match self.view() {
             SettingsView::Menu => false,
@@ -1361,6 +1386,7 @@ impl CommandModule for SettingsModule {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.view() {
             SettingsView::Menu => vec![("j/k", "move"), ("Enter/l", "open"), ("Esc", "back")],
+            SettingsView::Lock => LockModule.hints(),
             SettingsView::Keybinds => vec![
                 ("j/k", "move"),
                 ("Enter", "change / edit"),
@@ -1401,6 +1427,7 @@ impl CommandModule for SettingsModule {
             SettingsView::Widgets => Self::widget_items(&bar, &mut items),
             SettingsView::Overlay => Self::overlay_items(&vim, &mut items),
             SettingsView::Power => Self::power_items(&idle, &mut items),
+            SettingsView::Lock => return LockModule.items(ctx),
             SettingsView::Keybinds => {
                 self.keybind_items(&ctx.config.effective_keybinds(ctx.state), &mut items)
             }
@@ -1435,6 +1462,9 @@ impl CommandModule for SettingsModule {
             ItemAction::Select | ItemAction::Toggle | ItemAction::Increment | ItemAction::Decrement
         );
 
+        if self.view() == SettingsView::Lock {
+            return LockModule.activate(Some(item), action, ctx);
+        }
         if matches!(
             self.view(),
             SettingsView::Keybinds | SettingsView::Shortcut(_)
@@ -1539,11 +1569,6 @@ impl CommandModule for SettingsModule {
                     let v = step(GRID_COLUMNS, vim.app_grid_columns, forward, wrap);
                     s.app_grid_columns = Some(v);
                     format!("Launcher columns → {}", grid_columns_label(v))
-                }
-                "leader-columns" => {
-                    let v = step(LEADER_COLUMNS, vim.leader_columns, forward, wrap);
-                    s.leader_columns = Some(v);
-                    format!("Menu columns → {v}")
                 }
                 "relative-numbers" => {
                     let v = !vim.relative_numbers;

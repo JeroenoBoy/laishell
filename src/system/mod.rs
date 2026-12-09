@@ -15,6 +15,7 @@ pub mod notifications;
 pub mod pam;
 pub mod power;
 pub mod stats;
+pub mod wallhaven;
 pub mod wallpaper;
 pub mod wifi;
 

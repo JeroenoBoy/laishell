@@ -1,3 +1,4 @@
+mod display_stage;
 pub mod overlay;
 mod thumbs;
 

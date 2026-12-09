@@ -83,6 +83,8 @@ impl Sort {
 #[derive(Debug, Clone, PartialEq)]
 struct Group {
     name: String,
+    /// The top process of the group (the first one, when several share the name).
+    root: u32,
     pids: Vec<u32>,
     cpu: f64,
     rss: u64,
@@ -103,6 +105,9 @@ pub struct ProcessesModule {
     /// Everyone's processes instead of only your own.
     all_users: AtomicBool,
     apps: Mutex<Option<AppLookup>>,
+    icon_cache: Mutex<HashMap<String, Option<String>>>,
+    /// Per app group: `(root pid, app name, icon)` once resolved.
+    group_apps: Mutex<HashMap<String, (u32, Option<AppMatch>)>>,
     live: Arc<Live>,
 }
 
@@ -111,6 +116,39 @@ impl Default for ProcessesModule {
         Self::new()
     }
 }
+
+/// An app found for a group: its name and icon.
+type AppMatch = (String, Option<String>);
+
+/// Command-line words that say nothing about which app it is.
+const IGNORED_WORDS: &[&str] = &[
+    "nix",
+    "store",
+    "bin",
+    "lib",
+    "usr",
+    "share",
+    "home",
+    "resources",
+    "wrapped",
+    "exec",
+    "java",
+    "python",
+    "python3",
+    "node",
+    "electron",
+    "jar",
+    "asar",
+    "true",
+    "false",
+    "enable",
+    "disable",
+    "type",
+    "renderer",
+    "zygote",
+    "utility",
+    "gpu-process",
+];
 
 /// Processes that start "applications": their direct children become separate apps.
 const SESSION_ROOTS: &[&str] = &[
@@ -169,13 +207,15 @@ fn group_processes(procs: &[&Proc]) -> Vec<Group> {
     let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, *p)).collect();
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for p in procs {
-        let name = if is_kernel_thread(p) {
-            "Kernel threads".to_string()
+        let (name, root) = if is_kernel_thread(p) {
+            ("Kernel threads".to_string(), 2)
         } else {
-            clean_name(&app_root(p, &by_pid).name)
+            let r = app_root(p, &by_pid);
+            (clean_name(&r.name), r.pid)
         };
         let g = groups.entry(name.clone()).or_insert_with(|| Group {
             name,
+            root,
             pids: Vec::new(),
             cpu: 0.0,
             rss: 0,
@@ -383,6 +423,8 @@ impl ProcessesModule {
             sort: Mutex::new(Sort::Cpu),
             all_users: AtomicBool::new(false),
             apps: Mutex::new(None),
+            icon_cache: Mutex::new(HashMap::new()),
+            group_apps: Mutex::new(HashMap::new()),
             live: Arc::new(Live {
                 interval_ms: AtomicU64::new(1500),
                 ..Live::default()
@@ -457,14 +499,123 @@ impl ProcessesModule {
         });
     }
 
+    /// Icon of the app called `name` (from its `.desktop` file), cached per name.
     fn app_icon(&self, name: &str) -> Option<String> {
-        let apps = self.apps.lock().ok()?;
-        apps.as_ref()?.find(name).and_then(|a| a.icon.clone())
+        if let Some(hit) = self.icon_cache.lock().ok()?.get(name) {
+            return hit.clone();
+        }
+        let icon = {
+            let apps = self.apps.lock().ok()?;
+            apps.as_ref()?.find_loose(name).and_then(|a| a.icon.clone())
+        };
+        if let Ok(mut cache) = self.icon_cache.lock() {
+            cache.insert(name.to_string(), icon.clone());
+        }
+        icon
     }
 
-    fn app_name(&self, name: &str) -> Option<String> {
-        let apps = self.apps.lock().ok()?;
-        apps.as_ref()?.find(name).map(|a| a.name.clone())
+    /// The application behind an app group, as `(name, icon)`: by the group's name, then by
+    /// words in its command line (`…/obsidian/resources/app.asar`), then by its largest
+    /// processes (an app started through `xdg-open` or a wrapper). Cached per group.
+    fn group_app(
+        &self,
+        g: &Group,
+        by_pid: &HashMap<u32, &Proc>,
+    ) -> Option<(String, Option<String>)> {
+        if let Some((root, hit)) = self.group_apps.lock().ok()?.get(&g.name) {
+            if *root == g.root {
+                return hit.clone();
+            }
+        }
+        let found = {
+            let apps = self.apps.lock().ok()?;
+            let apps = apps.as_ref()?;
+            let pick = |a: &crate::modules::windows::AppInfo| (a.name.clone(), a.icon.clone());
+            apps.find_loose(&g.name).map(pick).or_else(|| {
+                if g.root <= 2 {
+                    return None;
+                }
+                let cmdline =
+                    std::fs::read(format!("/proc/{}/cmdline", g.root)).unwrap_or_default();
+                let text = String::from_utf8_lossy(&cmdline).to_lowercase();
+                let from_cmd = text
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                    .filter(|w| w.len() >= 4 && !IGNORED_WORDS.contains(w))
+                    .find_map(|w| apps.find(w).map(pick));
+                from_cmd.or_else(|| {
+                    let mut members: Vec<&&Proc> =
+                        g.pids.iter().filter_map(|p| by_pid.get(p)).collect();
+                    members.sort_by_key(|p| std::cmp::Reverse(p.rss));
+                    members
+                        .iter()
+                        .take(3)
+                        .find_map(|p| apps.find_loose(&clean_name(&p.name)).map(pick))
+                })
+            })
+        };
+        if let Ok(mut m) = self.group_apps.lock() {
+            m.insert(g.name.clone(), (g.root, found.clone()));
+        }
+        found
+    }
+
+    /// App groups as shown in the Apps tab: named after the app they resolve to, and merged
+    /// when several resolve to the same one (IntelliJ's launcher and its java backend).
+    fn app_groups(&self, procs: &[&Proc]) -> Vec<(Group, Option<String>)> {
+        let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, *p)).collect();
+        let mut merged: BTreeMap<String, (Group, Option<String>)> = BTreeMap::new();
+        for g in group_processes(procs) {
+            let (name, icon) = match self.group_app(&g, &by_pid) {
+                Some((name, icon)) => (name, icon),
+                None => (g.name.clone(), None),
+            };
+            match merged.get_mut(&name) {
+                Some((m, m_icon)) => {
+                    m.pids.extend(g.pids);
+                    m.cpu += g.cpu;
+                    m.rss += g.rss;
+                    if m_icon.is_none() {
+                        *m_icon = icon;
+                    }
+                }
+                None => {
+                    merged.insert(name.clone(), (Group { name, ..g }, icon));
+                }
+            }
+        }
+        merged.into_values().collect()
+    }
+
+    /// Gives every process row an icon: its own app's if it is one (firefox started from a
+    /// terminal), else the icon of the app it belongs to (nvim inside kitty).
+    fn add_icons(&self, items: &mut [ModuleItem], procs: &[&Proc]) {
+        let procs_by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, *p)).collect();
+        let mut by_pid: HashMap<u32, String> = HashMap::new();
+        for g in group_processes(procs) {
+            let group_icon = self.group_app(&g, &procs_by_pid).and_then(|(_, icon)| icon);
+            for pid in g.pids {
+                let own = procs_by_pid
+                    .get(&pid)
+                    .filter(|p| !is_kernel_thread(p))
+                    .and_then(|p| self.app_icon(&clean_name(&p.name)));
+                if let Some(icon) = own.or_else(|| group_icon.clone()) {
+                    by_pid.insert(pid, icon);
+                }
+            }
+        }
+        for item in items.iter_mut() {
+            if item.icon_name.is_some() {
+                continue;
+            }
+            if let Some(icon) = item
+                .meta
+                .get("pid")
+                .and_then(|p| p.parse::<u32>().ok())
+                .and_then(|p| by_pid.get(&p))
+            {
+                item.icon_name = Some(icon.clone());
+            }
+        }
     }
 
     /// The two control rows every tab starts with.
@@ -494,12 +645,17 @@ impl ProcessesModule {
         let mut items = Vec::new();
 
         // Apps
-        let mut groups = group_processes(&procs);
+        let mut groups = self.app_groups(&procs);
+        let icons: HashMap<String, Option<String>> = groups
+            .iter()
+            .map(|(g, icon)| (g.name.clone(), icon.clone()))
+            .collect();
+        let mut groups: Vec<Group> = groups.drain(..).map(|(g, _)| g).collect();
         sort.groups(&mut groups);
         items.extend(self.controls(TAB_APPS, groups.len()));
         for g in &groups {
             let (badge, style) = usage_badge(g.cpu, g.rss);
-            let display = self.app_name(&g.name).unwrap_or_else(|| g.name.clone());
+            let display = g.name.clone();
             let n = g.pids.len();
             items.push(
                 ModuleItem::new(format!("app:{}", g.name), display.clone())
@@ -509,10 +665,10 @@ impl ProcessesModule {
                         g.user
                     ))
                     .with_icon("󰘔")
-                    .with_icon_name(self.app_icon(&g.name))
+                    .with_icon_name(icons.get(&g.name).cloned().flatten())
                     .with_badge(badge, style)
                     .with_section("Applications")
-                    .with_search(format!("{display} {} {}", g.name, g.user))
+                    .with_search(format!("{display} {}", g.user))
                     .with_meta("tab", TAB_APPS)
                     .with_meta("tab_icon", "󰀻")
                     .with_meta("group", g.name.clone()),
@@ -542,13 +698,14 @@ impl ProcessesModule {
                 .with_meta("tab_icon", "󰙅"),
             );
         }
+        self.add_icons(&mut items, &procs);
         items
     }
 
     fn group_items(&self, s: &Snapshot, name: &str) -> Vec<ModuleItem> {
         let procs = self.visible(s);
-        let groups = group_processes(&procs);
-        let Some(g) = groups.iter().find(|g| g.name == name) else {
+        let groups = self.app_groups(&procs);
+        let Some((g, _)) = groups.iter().find(|(g, _)| g.name == name) else {
             return vec![
                 ModuleItem::new("gone", format!("{name} is no longer running"))
                     .with_subtitle("Esc goes back")
@@ -576,6 +733,7 @@ impl ProcessesModule {
                 .iter()
                 .map(|p| proc_item(p, None, p.name.clone()).with_section("Processes")),
         );
+        self.add_icons(&mut items, &procs);
         items
     }
 
@@ -720,10 +878,11 @@ impl ProcessesModule {
 
     /// Asks to terminate every process of an app group.
     fn end_group(&self, group: &str, snap: &Snapshot) -> ModuleOutcome {
-        let pids = group_processes(&self.visible(snap))
+        let pids = self
+            .app_groups(&self.visible(snap))
             .into_iter()
-            .find(|g| g.name == group)
-            .map(|g| g.pids)
+            .find(|(g, _)| g.name == group)
+            .map(|(g, _)| g.pids)
             .unwrap_or_default();
         let n = pids.len();
         self.confirm_pids(
@@ -816,7 +975,7 @@ impl CommandModule for ProcessesModule {
             .skip(1)
             .map(|v| match v {
                 View::List => String::new(),
-                View::Group(name) => self.app_name(name).unwrap_or_else(|| name.clone()),
+                View::Group(name) => name.clone(),
                 View::Process(pid) => snap
                     .procs
                     .iter()

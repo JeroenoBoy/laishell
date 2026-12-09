@@ -75,6 +75,14 @@ wallpaper:
   hyprpaper_fit_mode: cover # cover | contain | tile | fill
   mpvpaper_options: "no-audio --loop-file=inf --panscan=1.0"
   ac_power_supply: "ACAD"
+  wallhaven:                 # online search (:wh <query>), see https://wallhaven.cc/help/api
+    api_key: null           # only needed for NSFW purity
+    categories: "111"       # general / anime / people
+    purity: "100"           # sfw / sketchy / nsfw
+    sorting: relevance      # relevance | date_added | views | favorites | toplist | random
+    atleast: "1920x1080"
+    ratios: ""              # e.g. "16x9,16x10"
+    download_dir: null      # default: <first directory>/wallhaven
 
 power:
   lock_cmd: "laishell lock"
@@ -232,6 +240,8 @@ github:
   repos: []                 # owner/name repositories whose open PRs and issues are listed too
   limit: 30
   cache_secs: 120
+  max_issue_age_days: 183   # issues not updated for this long are hidden (0 = show all)
+  hidden_repos: []          # owner/name repositories left out (d on a row hides one at runtime)
 
 # Define custom themes (in addition to built-in: laios, catppuccin-mocha,
 # tokyo-night, nord, rose-pine, gruvbox-dark, kanagawa):

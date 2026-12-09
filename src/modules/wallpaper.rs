@@ -1,55 +1,208 @@
+//! `p` — Wallpapers: your collection as a grid of previews (`Enter` applies, `t` switches
+//! static / animated playback), plus an online search on wallhaven.cc (`:wh <query>`): results
+//! come in as a grid too, `Enter` downloads one into the wallpaper folder and applies it,
+//! `Space` opens its page in the browser.
+//!
+//! Searches and preview downloads run on worker threads; the overlay polls
+//! [`CommandModule::live_generation`].
+
+use crate::config::WallpaperConfig;
 use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome, ModuleViewMode,
 };
-use crate::system::wallpaper;
+use crate::system::wallhaven::{self, Wallpaper as WhWallpaper};
+use crate::system::{spawn_detached, wallpaper};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-pub struct WallpaperModule;
+#[derive(Default)]
+struct Search {
+    query: String,
+    page: u32,
+    last_page: u32,
+    loading: bool,
+    results: Vec<WhWallpaper>,
+    error: Option<String>,
+}
 
-impl CommandModule for WallpaperModule {
-    fn id(&self) -> &str {
-        "wallpaper"
+#[derive(Default)]
+struct Shared {
+    search: Mutex<Search>,
+    generation: AtomicU64,
+    notices: Mutex<Vec<(String, bool)>>,
+}
+
+impl Shared {
+    fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+pub struct WallpaperModule {
+    /// Showing wallhaven.cc results instead of the collection.
+    online: AtomicBool,
+    shared: Arc<Shared>,
+}
+
+impl WallpaperModule {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn name(&self) -> &str {
-        "Wallpapers"
+    /// Starts a search (`page` 1) or fetches the next page, then the previews, in the background.
+    fn search(&self, query: &str, page: u32, cfg: &WallpaperConfig) -> ModuleOutcome {
+        let query = query.trim().to_string();
+        if query.is_empty() && page <= 1 {
+            return ModuleOutcome::Stay(None);
+        }
+        {
+            let Ok(mut s) = self.shared.search.lock() else {
+                return ModuleOutcome::Stay(None);
+            };
+            if page <= 1 {
+                *s = Search {
+                    query: query.clone(),
+                    ..Search::default()
+                };
+            }
+            s.loading = true;
+            s.error = None;
+        }
+        self.online.store(true, Ordering::SeqCst);
+        self.shared.bump();
+
+        let shared = Arc::clone(&self.shared);
+        let cfg = cfg.wallhaven.clone();
+        std::thread::spawn(move || {
+            let res = wallhaven::search(&query, &cfg, page);
+            let new = match res {
+                Ok((list, last)) => {
+                    if let Ok(mut s) = shared.search.lock() {
+                        // Another search started meanwhile: drop these.
+                        if s.query != query {
+                            return;
+                        }
+                        s.page = page.max(1);
+                        s.last_page = last;
+                        s.results.extend(list.iter().cloned());
+                        s.loading = false;
+                    }
+                    if let Ok(mut n) = shared.notices.lock() {
+                        n.push((
+                            if list.is_empty() {
+                                "Nothing found on wallhaven.cc".to_string()
+                            } else {
+                                format!("{} wallpapers from wallhaven.cc", list.len())
+                            },
+                            false,
+                        ));
+                    }
+                    list
+                }
+                Err(e) => {
+                    if let Ok(mut s) = shared.search.lock() {
+                        s.loading = false;
+                        s.error = Some(e.clone());
+                    }
+                    if let Ok(mut n) = shared.notices.lock() {
+                        n.push((e, true));
+                    }
+                    Vec::new()
+                }
+            };
+            shared.bump();
+            // Previews, a few at a time; each one redraws the grid.
+            for chunk in new.chunks(4) {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .filter(|w| !w.thumb_path().exists() && !w.thumbs.large.is_empty())
+                    .map(|w| {
+                        let w = w.clone();
+                        let key = cfg.api_key.clone();
+                        std::thread::spawn(move || {
+                            let _ = wallhaven::download(
+                                &w.thumbs.large,
+                                &w.thumb_path(),
+                                key.as_deref(),
+                            );
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    let _ = h.join();
+                }
+                shared.bump();
+            }
+        });
+        ModuleOutcome::Refresh(Some(format!(
+            "Searching wallhaven.cc{}…",
+            if page > 1 { " (more)" } else { "" }
+        )))
     }
 
-    fn description(&self) -> &str {
-        "Static & animated wallpaper picker with previews"
+    fn online_items(&self) -> Vec<ModuleItem> {
+        let Ok(s) = self.shared.search.lock() else {
+            return Vec::new();
+        };
+        let mut items = vec![ModuleItem::new("__search", format!("Search: {}", s.query))
+            .with_subtitle("Enter searches for something else")
+            .with_icon("󰍉")
+            .with_badge("wallhaven.cc", BadgeStyle::Accent)
+            .with_search("search wallhaven")
+            .with_meta("bar", "1")];
+        if s.loading && s.results.is_empty() {
+            items.push(
+                ModuleItem::new("__loading", "Searching…")
+                    .with_icon("󰔟")
+                    .with_meta("bar", "1"),
+            );
+        }
+        if let Some(e) = &s.error {
+            items.push(
+                ModuleItem::new("__error", e.clone())
+                    .with_icon("󰅚")
+                    .with_badge("Error", BadgeStyle::Danger)
+                    .with_meta("bar", "1"),
+            );
+        }
+        if !s.loading && s.error.is_none() && s.results.is_empty() {
+            items.push(
+                ModuleItem::new("__empty", "Nothing found")
+                    .with_subtitle("Try other words, or loosen wallpaper.wallhaven.atleast")
+                    .with_icon("󰋩")
+                    .with_meta("bar", "1"),
+            );
+        }
+        for w in &s.results {
+            let thumb = w.thumb_path();
+            let mut sub = vec![w.resolution.clone(), wallhaven::size_label(w.file_size)];
+            if !w.category.is_empty() {
+                sub.push(w.category.clone());
+            }
+            items.push(
+                ModuleItem::new(format!("wh:{}", w.id), w.id.clone())
+                    .with_subtitle(sub.join(" · "))
+                    .with_icon("󰋩")
+                    .with_preview(thumb.exists().then_some(thumb))
+                    .with_badge(format!("♥ {}", w.favorites), BadgeStyle::Normal)
+                    .with_search(format!("{} {} {}", w.id, w.resolution, w.category))
+                    .with_meta("wh_id", w.id.clone())
+                    .with_meta("url", w.url.clone()),
+            );
+        }
+        if s.page < s.last_page && !s.results.is_empty() {
+            items.push(
+                ModuleItem::new("__more", "More results")
+                    .with_subtitle(format!("Page {} of {}", s.page + 1, s.last_page))
+                    .with_icon("󰁅")
+                    .with_meta("bar", "1"),
+            );
+        }
+        items
     }
 
-    fn icon(&self) -> &str {
-        "󰸉"
-    }
-
-    fn key(&self) -> char {
-        'p'
-    }
-
-    fn aliases(&self) -> Vec<&str> {
-        vec!["wall", "wp", "bg", "background"]
-    }
-
-    fn view_mode(&self) -> ModuleViewMode {
-        ModuleViewMode::ThumbnailGrid
-    }
-
-    /// Three wide cards per row: previews are big enough to actually judge a wallpaper.
-    fn grid_columns(&self) -> Option<usize> {
-        Some(3)
-    }
-
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("h/j/k/l", "navigate"),
-            ("Enter", "apply"),
-            ("t", "playback: auto / animated / static"),
-            ("/", "filter"),
-            ("r", "rescan"),
-        ]
-    }
-
-    fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
+    fn local_items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
         let mode = wallpaper::effective_animation_mode(&ctx.config.wallpaper, ctx.state);
         let active_id = ctx.state.active_wallpaper.as_deref();
 
@@ -59,6 +212,12 @@ impl CommandModule for WallpaperModule {
                 .with_icon("󰒝")
                 .with_badge("Shuffle", BadgeStyle::Accent)
                 .with_search("random shuffle wallpaper")
+                .with_meta("bar", "1"),
+            ModuleItem::new("__wallhaven", "Search wallhaven.cc")
+                .with_subtitle("Find new wallpapers online (:wh <query>)")
+                .with_icon("󰍉")
+                .with_badge("Online", BadgeStyle::Accent)
+                .with_search("search wallhaven online download new")
                 .with_meta("bar", "1"),
             ModuleItem::new("__mode", format!("Playback: {}", mode.label()))
                 .with_subtitle("Press t to change")
@@ -96,12 +255,189 @@ impl CommandModule for WallpaperModule {
         items
     }
 
+    /// Downloads a wallhaven result into the wallpaper folder and applies it.
+    fn download_and_apply(&self, id: &str, ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        let found = self
+            .shared
+            .search
+            .lock()
+            .ok()
+            .and_then(|s| s.results.iter().find(|w| w.id == id).cloned());
+        let Some(w) = found else {
+            return ModuleOutcome::Stay(None);
+        };
+        let cfg = &ctx.config.wallpaper;
+        let dest =
+            wallhaven::download_dir(cfg).join(format!("wallhaven-{}.{}", w.id, w.extension()));
+        if !dest.exists() {
+            if let Err(e) = wallhaven::download(&w.path, &dest, cfg.wallhaven.api_key.as_deref()) {
+                return ModuleOutcome::Error(format!("Download failed: {e}"));
+            }
+        }
+        // Found by the picker when the folder is inside a wallpaper directory (the default).
+        let entry = wallpaper::discover_wallpapers(cfg)
+            .into_iter()
+            .find(|e| e.static_path.as_ref() == Some(&dest))
+            .unwrap_or_else(|| wallpaper::WallpaperEntry {
+                id: format!("wallhaven-{}", w.id),
+                name: format!("wallhaven-{}", w.id),
+                pack: "wallhaven".to_string(),
+                static_path: Some(dest.clone()),
+                video_path: None,
+            });
+        match wallpaper::apply_wallpaper(&entry, cfg, ctx.state) {
+            Ok(_) => ModuleOutcome::Refresh(Some(format!(
+                "Downloaded and applied · saved to {}",
+                dest.display()
+            ))),
+            Err(e) => ModuleOutcome::Error(e),
+        }
+    }
+
+    fn search_prompt() -> ModuleOutcome {
+        ModuleOutcome::Prompt {
+            prompt: "Search wallhaven.cc:".to_string(),
+            secret: false,
+            context_id: "wallhaven".to_string(),
+        }
+    }
+}
+
+impl CommandModule for WallpaperModule {
+    fn id(&self) -> &str {
+        "wallpaper"
+    }
+
+    fn name(&self) -> &str {
+        "Wallpapers"
+    }
+
+    fn description(&self) -> &str {
+        "Wallpaper picker with previews, plus wallhaven.cc search"
+    }
+
+    fn icon(&self) -> &str {
+        "󰸉"
+    }
+
+    fn key(&self) -> char {
+        'p'
+    }
+
+    fn aliases(&self) -> Vec<&str> {
+        vec!["wall", "wp", "bg", "background", "wallhaven", "wh"]
+    }
+
+    fn view_mode(&self) -> ModuleViewMode {
+        ModuleViewMode::ThumbnailGrid
+    }
+
+    /// Three wide cards per row: previews are big enough to actually judge a wallpaper.
+    fn grid_columns(&self) -> Option<usize> {
+        Some(3)
+    }
+
+    fn on_open(&self) {
+        self.online.store(false, Ordering::SeqCst);
+    }
+
+    fn go_back(&self) -> bool {
+        self.online.swap(false, Ordering::SeqCst)
+    }
+
+    fn breadcrumb_suffix(&self) -> Option<String> {
+        self.online
+            .load(Ordering::SeqCst)
+            .then(|| "wallhaven.cc".to_string())
+    }
+
+    fn live_generation(&self) -> Option<u64> {
+        Some(self.shared.generation.load(Ordering::SeqCst))
+    }
+
+    fn take_notice(&self) -> Option<(String, bool)> {
+        let mut n = self.shared.notices.lock().ok()?;
+        (!n.is_empty()).then(|| n.remove(0))
+    }
+
+    fn busy_message(&self, item: Option<&ModuleItem>, action: ItemAction) -> Option<String> {
+        (action == ItemAction::Select && item.is_some_and(|i| i.meta.contains_key("wh_id")))
+            .then(|| "Downloading from wallhaven.cc…".to_string())
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.online.load(Ordering::SeqCst) {
+            vec![
+                ("h/j/k/l", "navigate"),
+                ("Enter", "download & apply"),
+                ("Space", "open page"),
+                ("/", "filter"),
+                ("Esc", "back"),
+            ]
+        } else {
+            vec![
+                ("h/j/k/l", "navigate"),
+                ("Enter", "apply"),
+                ("t", "playback: auto / animated / static"),
+                ("/", "filter"),
+                ("r", "rescan"),
+            ]
+        }
+    }
+
+    fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
+        if self.online.load(Ordering::SeqCst) {
+            self.online_items()
+        } else {
+            self.local_items(ctx)
+        }
+    }
+
     fn activate(
         &self,
         item: Option<&ModuleItem>,
         action: ItemAction,
         ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome {
+        if self.online.load(Ordering::SeqCst) {
+            let Some(item) = item else {
+                return ModuleOutcome::Stay(None);
+            };
+            return match (action, item.id.as_str()) {
+                (ItemAction::Select, "__search") => Self::search_prompt(),
+                (ItemAction::Select, "__more") => {
+                    let (query, next) = self
+                        .shared
+                        .search
+                        .lock()
+                        .map(|s| (s.query.clone(), s.page + 1))
+                        .unwrap_or_default();
+                    self.search(&query, next, &ctx.config.wallpaper)
+                }
+                (ItemAction::Select, _) => match item.meta.get("wh_id") {
+                    Some(id) => self.download_and_apply(id, ctx),
+                    None => ModuleOutcome::Stay(None),
+                },
+                (ItemAction::Toggle, _) => match item.meta.get("url").filter(|u| !u.is_empty()) {
+                    Some(url) => match spawn_detached("xdg-open", [url]) {
+                        Ok(()) => ModuleOutcome::Close(None),
+                        Err(e) => ModuleOutcome::Error(e),
+                    },
+                    None => ModuleOutcome::Stay(None),
+                },
+                (ItemAction::Refresh, _) => {
+                    let query = self
+                        .shared
+                        .search
+                        .lock()
+                        .map(|s| s.query.clone())
+                        .unwrap_or_default();
+                    self.search(&query, 1, &ctx.config.wallpaper)
+                }
+                _ => ModuleOutcome::Stay(None),
+            };
+        }
+
         match action {
             ItemAction::Refresh => {
                 ModuleOutcome::Refresh(Some("Rescanned wallpaper directories".to_string()))
@@ -116,6 +452,9 @@ impl CommandModule for WallpaperModule {
                         Ok(msg) => ModuleOutcome::Refresh(Some(msg)),
                         Err(e) => ModuleOutcome::Error(e),
                     };
+                }
+                if item.id == "__wallhaven" {
+                    return Self::search_prompt();
                 }
                 if item.id == "__mode" {
                     // Informational chip: Enter no longer cycles; `t` or `:wall toggle` does.
@@ -138,6 +477,27 @@ impl CommandModule for WallpaperModule {
             }
             _ => ModuleOutcome::Stay(None),
         }
+    }
+
+    fn submit_prompt(
+        &self,
+        context_id: &str,
+        input: &str,
+        ctx: &mut ModuleContext<'_>,
+    ) -> ModuleOutcome {
+        if context_id != "wallhaven" {
+            return ModuleOutcome::Stay(None);
+        }
+        self.search(input, 1, &ctx.config.wallpaper)
+    }
+
+    /// `:wh <query>` / `:wall search <query>`.
+    fn run_command(&self, args: &str, ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        let query = args.trim().strip_prefix("search").unwrap_or(args).trim();
+        if query.is_empty() {
+            return Self::search_prompt();
+        }
+        self.search(query, 1, &ctx.config.wallpaper)
     }
 }
 

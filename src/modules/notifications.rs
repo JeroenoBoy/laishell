@@ -225,10 +225,6 @@ impl CommandModule for NotificationsModule {
         vec!["notify", "notif", "inbox", "dnd", "nc"]
     }
 
-    fn max_content_width(&self) -> Option<i32> {
-        Some(820)
-    }
-
     fn on_open(&self) {
         self.set_open(None);
         store::mark_all_read();

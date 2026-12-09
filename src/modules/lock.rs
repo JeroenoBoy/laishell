@@ -28,7 +28,7 @@ const BACKGROUNDS: &[LockBackground] = &[
 ];
 
 /// `90` → `1 min 30 s`, `0` → `Never`.
-fn duration(secs: u32) -> String {
+pub(crate) fn duration(secs: u32) -> String {
     match secs {
         0 => "Never".to_string(),
         s if s < 60 => format!("{s} s"),
@@ -145,10 +145,6 @@ impl CommandModule for LockModule {
 
     fn aliases(&self) -> Vec<&str> {
         vec!["lockscreen", "idle", "autolock", "caffeine"]
-    }
-
-    fn max_content_width(&self) -> Option<i32> {
-        Some(640)
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {

@@ -1,4 +1,3 @@
-use crate::config::Config;
 use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome, ModuleViewMode,
 };
@@ -45,14 +44,10 @@ impl CommandModule for WindowsModule {
         ModuleViewMode::List
     }
 
-    fn auto_filter(&self, _config: &Config) -> bool {
-        true
-    }
-
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
-            ("type", "search"),
-            ("↑↓", "move"),
+            ("j/k", "move"),
+            ("/", "search"),
             ("Enter", "go to window"),
             ("Esc", "back"),
         ]
@@ -257,6 +252,27 @@ impl AppLookup {
             });
         }
         Self { by_key, apps }
+    }
+
+    /// Like [`find`](Self::find), then a prefix match for names that are cut short or carry a
+    /// suffix (`idea` → `idea-ultimate`, `jetbrains-idea`), for process names.
+    pub fn find_loose(&self, name: &str) -> Option<&AppInfo> {
+        if let Some(app) = self.find(name) {
+            return Some(app);
+        }
+        let lower = name.to_lowercase();
+        if lower.chars().count() < 4 {
+            return None;
+        }
+        self.by_key
+            .iter()
+            .filter(|(k, _)| {
+                k.starts_with(&lower)
+                    || k.ends_with(&format!("-{lower}"))
+                    || (k.len() >= 4 && lower.starts_with(k.as_str()))
+            })
+            .min_by_key(|(k, _)| (k.len(), (*k).clone()))
+            .map(|(_, i)| &self.apps[*i])
     }
 
     pub fn find(&self, class: &str) -> Option<&AppInfo> {

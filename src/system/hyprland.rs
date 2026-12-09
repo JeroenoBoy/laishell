@@ -20,8 +20,35 @@ pub struct HyprWorkspace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSnapshot {
     pub workspaces: Vec<HyprWorkspace>,
-    /// Active normal workspace id (`> 0`), or `None` if unavailable or a special workspace.
+    /// Active normal workspace id (`> 0`) of the focused monitor, or `None` if unavailable or a
+    /// special workspace.
     pub active_id: Option<i32>,
+    /// Active normal workspace id per monitor connector name.
+    pub active_by_monitor: Vec<(String, i32)>,
+}
+
+/// The slice of `hyprctl monitors -j` needed to know each monitor's active workspace.
+#[derive(Debug, Clone, Deserialize)]
+struct HyprMonitorActiveWorkspace {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "activeWorkspace")]
+    active_workspace: Option<HyprWorkspace>,
+}
+
+/// Active normal workspace id for every monitor, keyed by connector name.
+fn active_workspaces_by_monitor() -> Vec<(String, i32)> {
+    let Some(out) = query_json("j/monitors", &["monitors", "-j"]) else {
+        return Vec::new();
+    };
+    let monitors: Vec<HyprMonitorActiveWorkspace> = serde_json::from_str(&out).unwrap_or_default();
+    monitors
+        .into_iter()
+        .filter_map(|m| {
+            let ws = m.active_workspace?;
+            (ws.id > 0 && !m.name.is_empty()).then_some((m.name, ws.id))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -32,6 +59,15 @@ pub struct HyprActiveWindow {
     pub class: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HyprHardwareDetails {
+    #[serde(default)]
+    pub hdr: bool,
+    #[serde(default)]
+    pub vrr_capable: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HyprMonitor {
@@ -39,8 +75,16 @@ pub struct HyprMonitor {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub make: String,
+    #[serde(default)]
+    pub model: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub physical_width: u32,
+    #[serde(default)]
+    pub physical_height: u32,
     pub refresh_rate: f64,
     pub x: i32,
     pub y: i32,
@@ -61,6 +105,8 @@ pub struct HyprMonitor {
     pub current_format: String,
     #[serde(default)]
     pub available_modes: Vec<String>,
+    #[serde(default)]
+    pub hardware_details: Option<HyprHardwareDetails>,
 }
 
 fn default_true() -> bool {
@@ -154,6 +200,7 @@ pub fn workspace_snapshot() -> Option<WorkspaceSnapshot> {
     Some(WorkspaceSnapshot {
         workspaces,
         active_id,
+        active_by_monitor: active_workspaces_by_monitor(),
     })
 }
 
@@ -293,9 +340,7 @@ impl HyprMonitor {
         let m = self.mirror_of.trim();
         !m.is_empty() && m != "none" && m != "-1"
     }
-}
 
-impl HyprMonitor {
     /// Name of the monitor this one mirrors. Hyprland reports the source's id (older versions:
     /// its name), so both are matched against `monitors`.
     pub fn mirror_source_name(&self, monitors: &[HyprMonitor]) -> Option<String> {
@@ -308,6 +353,59 @@ impl HyprMonitor {
             .find(|m| m.id.to_string() == key || m.name == key)
             .map(|m| m.name.clone())
             .or_else(|| Some(key.to_string()))
+    }
+
+    /// Logical desktop dimensions `(width, height)`, accounting for scale and 90°/270° rotation.
+    pub fn logical_size(&self) -> (f64, f64) {
+        let scale = if self.scale.is_finite() && self.scale > 0.1 {
+            self.scale
+        } else {
+            1.0
+        };
+        let w = (self.width.max(1) as f64) / scale;
+        let h = (self.height.max(1) as f64) / scale;
+        if self.transform % 2 == 1 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// Human-friendly monitor label: model/description when present, else connector name.
+    pub fn friendly_name(&self) -> String {
+        let desc = self.description.trim();
+        if !desc.is_empty() {
+            return desc.to_string();
+        }
+        let combined = format!("{} {}", self.make.trim(), self.model.trim());
+        let trimmed = combined.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// Physical screen diagonal in inches, when EDID reports physical dimensions in mm.
+    pub fn diagonal_inches(&self) -> Option<f64> {
+        if self.physical_width == 0 || self.physical_height == 0 {
+            return None;
+        }
+        let w = self.physical_width as f64;
+        let h = self.physical_height as f64;
+        Some((w * w + h * h).sqrt() / 25.4)
+    }
+
+    pub fn is_vrr_capable(&self) -> bool {
+        self.vrr
+            || self
+                .hardware_details
+                .as_ref()
+                .is_some_and(|d| d.vrr_capable)
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        self.hardware_details.as_ref().is_some_and(|d| d.hdr)
     }
 }
 
@@ -341,14 +439,24 @@ fn monitor_rule_to_lua(rule: &str) -> String {
         if let Some(scale) = parts.get(3) {
             fields.push(format!("scale = {}", lua_str(scale)));
         }
+        let mut has_mirror = false;
         let mut i = 4;
         while i + 1 < parts.len() {
             match parts[i] {
                 "transform" => fields.push(format!("transform = {}", parts[i + 1])),
-                "mirror" => fields.push(format!("mirror = {}", lua_str(parts[i + 1]))),
+                "mirror" => {
+                    has_mirror = true;
+                    fields.push(format!("mirror = {}", lua_str(parts[i + 1])));
+                }
                 _ => {}
             }
             i += 2;
+        }
+        // Hyprland's Lua `hl.monitor` merges into the existing rule for `output`, so
+        // omitting `mirror` leaves any active mirror intact. Always clear it explicitly
+        // when a non-mirror rule is applied.
+        if !has_mirror {
+            fields.push("mirror = \"\"".to_string());
         }
     }
     format!("hl.monitor({{ {} }})", fields.join(", "))
@@ -509,5 +617,21 @@ mod mirror_source_tests {
         // Older Hyprland: the source's name instead of its id.
         let old = vec![mk(0, "eDP-1", "none"), mk(1, "DP-3", "eDP-1")];
         assert_eq!(old[1].mirror_source_name(&old).as_deref(), Some("eDP-1"));
+    }
+
+    #[test]
+    fn monitor_rule_to_lua_clears_or_sets_mirror() {
+        assert_eq!(
+            monitor_rule_to_lua("DP-4,preferred,auto-right,1.25,transform,3"),
+            "hl.monitor({ output = \"DP-4\", disabled = false, mode = \"preferred\", position = \"auto-right\", scale = \"1.25\", transform = 3, mirror = \"\" })"
+        );
+        assert_eq!(
+            monitor_rule_to_lua("DP-4,preferred,auto,1.25,mirror,eDP-1"),
+            "hl.monitor({ output = \"DP-4\", disabled = false, mode = \"preferred\", position = \"auto\", scale = \"1.25\", mirror = \"eDP-1\" })"
+        );
+        assert_eq!(
+            monitor_rule_to_lua("DP-4,disable"),
+            "hl.monitor({ output = \"DP-4\", disabled = true })"
+        );
     }
 }

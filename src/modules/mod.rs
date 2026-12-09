@@ -71,6 +71,66 @@ pub struct ModuleItem {
     pub search_text: String,
     /// Arbitrary key-value payload passed back to `activate()`.
     pub meta: HashMap<String, String>,
+    /// Optional small chart drawn under the subtitle in list views (system monitor).
+    pub graph: Option<Graph>,
+}
+
+/// A chart on a list row: values over time, or one bar per value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Graph {
+    /// The first series is filled; the others are drawn as lines on top.
+    pub series: Vec<Vec<f64>>,
+    /// Top of the scale; `None` = the largest value shown.
+    pub max: Option<f64>,
+    /// Points across the full width (history length), so a young history grows from the right.
+    pub capacity: usize,
+    /// One bar per value (per-core load) instead of an area over time.
+    pub bars: bool,
+}
+
+impl Graph {
+    /// An area chart of `values` over time on a fixed `0..=max` scale (`None` = auto).
+    pub fn history(
+        values: impl IntoIterator<Item = f64>,
+        max: Option<f64>,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            series: vec![values.into_iter().collect()],
+            max,
+            capacity,
+            bars: false,
+        }
+    }
+
+    /// Adds a series drawn as a line (e.g. upload next to download).
+    pub fn with_line(mut self, values: impl IntoIterator<Item = f64>) -> Self {
+        self.series.push(values.into_iter().collect());
+        self
+    }
+
+    /// One bar per value.
+    pub fn bars(values: impl IntoIterator<Item = f64>, max: Option<f64>) -> Self {
+        let series: Vec<f64> = values.into_iter().collect();
+        Self {
+            capacity: series.len(),
+            series: vec![series],
+            max,
+            bars: true,
+        }
+    }
+
+    /// The scale's top: `max`, or the largest value (at least a tiny bit above 0).
+    pub fn top(&self) -> f64 {
+        self.max.unwrap_or_else(|| {
+            self.series
+                .iter()
+                .flatten()
+                .copied()
+                .fold(0.0_f64, f64::max)
+                .max(1e-9)
+        })
+    }
 }
 
 impl ModuleItem {
@@ -89,6 +149,7 @@ impl ModuleItem {
             progress: None,
             preview_image: None,
             meta: HashMap::new(),
+            graph: None,
         }
     }
 
@@ -134,6 +195,11 @@ impl ModuleItem {
         self.with_meta("section", name)
     }
 
+    pub fn with_graph(mut self, graph: Graph) -> Self {
+        self.graph = Some(graph);
+        self
+    }
+
     pub fn with_meta(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
         self.meta.insert(key.into(), val.into());
         self
@@ -158,6 +224,10 @@ pub enum ItemAction {
     MoveUp,
     /// `J`: move the item one place down.
     MoveDown,
+    /// `y` (`Ctrl-y` while searching in modules that opt in): copy what the item stands for.
+    Copy,
+    /// `s` (`Ctrl-s` while searching): open the item in a shell (Nix search: `nix-shell -p`).
+    Shell,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +260,8 @@ pub enum ModuleOutcome {
     LockSettingsChanged(Option<String>),
     /// `o` settings were saved: rebuild the bars, refit the overlay, re-apply power settings.
     SettingsChanged(Option<String>),
+    /// Briefly flash an identifying badge (number + connector) on every connected monitor.
+    IdentifyDisplays,
 }
 
 pub struct ModuleContext<'a> {
@@ -217,10 +289,6 @@ pub trait CommandModule: Send + Sync {
     fn grid_columns(&self) -> Option<usize> {
         None
     }
-    /// Caps the content column width for modules that read better narrow (e.g. a short menu).
-    fn max_content_width(&self) -> Option<i32> {
-        None
-    }
     fn auto_filter(&self, _config: &Config) -> bool {
         false
     }
@@ -239,6 +307,13 @@ pub trait CommandModule: Send + Sync {
     }
     /// Called when the module is freshly opened (resets any nested subview state).
     fn on_open(&self) {}
+    /// Called right after [`on_open`](Self::on_open) with the name the module was opened by
+    /// (its id or one of its aliases), so an alias can land on a sub-page.
+    fn opened_as(&self, _name: &str) {}
+    /// Name of the category tab selected when the module opens (matched against item `tab` meta).
+    fn initial_tab(&self) -> Option<String> {
+        None
+    }
     /// Id of the item selected when the module opens (asked after [`items`](Self::items));
     /// `None` = the first item.
     fn initial_selection(&self) -> Option<String> {
@@ -338,6 +413,23 @@ pub fn module_catalog() -> Vec<ModuleInfo> {
     CATALOG.lock().map(|c| c.clone()).unwrap_or_default()
 }
 
+/// Leader-menu sections and the modules in each, in order. Modules not listed (custom ones)
+/// go under "More".
+pub const LEADER_GROUPS: &[(&str, &[&str])] = &[
+    ("Find & launch", &["apps", "windows", "files", "emoji"]),
+    (
+        "Connections & devices",
+        &["wifi", "bluetooth", "audio", "display"],
+    ),
+    (
+        "System",
+        &["monitor", "processes", "notifications", "clock"],
+    ),
+    ("Development", &["github", "containers", "nix"]),
+    ("Look", &["wallpaper", "theme"]),
+    ("Session", &["settings", "power"]),
+];
+
 pub struct ModuleRegistry {
     modules: Vec<Box<dyn CommandModule>>,
     /// Leader keys replacing a module's own (`None` = the module has no key).
@@ -358,25 +450,25 @@ impl ModuleRegistry {
     /// Creates the default registry containing all built-in modules plus any custom modules from `config.yaml`.
     pub fn from_config(config: &Config) -> Self {
         let mut reg = Self::empty();
+        // Registered in leader-menu order (see LEADER_GROUPS).
         reg.register(Box::new(apps::AppsModule));
+        reg.register(Box::new(windows::WindowsModule::default()));
+        reg.register(Box::new(files::FilesModule::new(config)));
+        reg.register(Box::new(emoji::EmojiModule));
         reg.register(Box::new(wifi::WifiModule::default()));
         reg.register(Box::new(bluetooth::BluetoothModule));
         reg.register(Box::new(audio::AudioModule::new()));
         reg.register(Box::new(display::DisplayModule::new()));
-        reg.register(Box::new(wallpaper::WallpaperModule));
-        reg.register(Box::new(theme::ThemeModule));
-        reg.register(Box::new(emoji::EmojiModule));
-        reg.register(Box::new(files::FilesModule::new(config)));
-        reg.register(Box::new(windows::WindowsModule::default()));
-        reg.register(Box::new(docker::DockerModule::new()));
-        reg.register(Box::new(nix::NixModule::new()));
         reg.register(Box::new(monitor::MonitorModule::new()));
         reg.register(Box::new(processes::ProcessesModule::new()));
         reg.register(Box::new(notifications::NotificationsModule::new()));
-        reg.register(Box::new(github::GithubModule::new()));
-        reg.register(Box::new(settings::SettingsModule::new()));
         reg.register(Box::new(clock::ClockModule));
-        reg.register(Box::new(lock::LockModule));
+        reg.register(Box::new(github::GithubModule::new()));
+        reg.register(Box::new(docker::DockerModule::new()));
+        reg.register(Box::new(nix::NixModule::new()));
+        reg.register(Box::new(wallpaper::WallpaperModule::new()));
+        reg.register(Box::new(theme::ThemeModule));
+        reg.register(Box::new(settings::SettingsModule::new()));
         reg.register(Box::new(power::PowerModule));
 
         for custom_cfg in &config.custom_modules {
@@ -459,6 +551,30 @@ impl ModuleRegistry {
 
     pub fn all(&self) -> &[Box<dyn CommandModule>] {
         &self.modules
+    }
+
+    /// Modules grouped for the leader menu: the sections of [`LEADER_GROUPS`], then "More".
+    pub fn leader_groups(&self) -> Vec<(&str, Vec<&dyn CommandModule>)> {
+        let mut out: Vec<(&str, Vec<&dyn CommandModule>)> = LEADER_GROUPS
+            .iter()
+            .map(|(name, ids)| {
+                let list = ids
+                    .iter()
+                    .filter_map(|id| self.modules.iter().find(|m| m.id() == *id))
+                    .map(|m| m.as_ref())
+                    .collect();
+                (*name, list)
+            })
+            .collect();
+        let rest: Vec<&dyn CommandModule> = self
+            .modules
+            .iter()
+            .filter(|m| !LEADER_GROUPS.iter().any(|(_, ids)| ids.contains(&m.id())))
+            .map(|m| m.as_ref())
+            .collect();
+        out.push(("More", rest));
+        out.retain(|(_, list)| !list.is_empty());
+        out
     }
 
     pub fn by_id(&self, id: &str) -> Option<&dyn CommandModule> {
@@ -548,6 +664,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_built_in_module_has_a_leader_section() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let groups = reg.leader_groups();
+        assert!(groups.iter().all(|(name, _)| *name != "More"));
+        let listed: usize = groups.iter().map(|(_, l)| l.len()).sum();
+        assert_eq!(listed, reg.all().len());
     }
 
     #[test]

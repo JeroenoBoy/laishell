@@ -95,13 +95,13 @@ pub struct VimConfig {
     pub close_on_launch: bool,
     /// Require confirmation before running destructive power actions (shutdown/reboot/logout).
     pub confirm_destructive: bool,
-    /// Number of columns in the Leader (which-key) overview grid.
+    /// No longer used: the leader menu fits its tiles to the content width.
     pub leader_columns: u32,
     /// Show Vim-style hybrid line numbers in list menus: the selected row shows its position
     /// (for `12G`), the others their distance from it (for `5j` / `3k`).
     pub relative_numbers: bool,
     /// Width of the centered content column inside the full-screen overlay (clamped to the screen).
-    /// `0` (default) = automatic: at least 1120px, growing to 62% of wider monitors.
+    /// The same for every view; `0` (default) = 1120px.
     pub overlay_width: i32,
     /// Directories indexed by the file finder (`~` allowed). Empty means your home directory.
     pub file_roots: Vec<String>,
@@ -282,6 +282,8 @@ pub struct WallpaperConfig {
     pub mpvpaper_options: String,
     /// Optional power supply name in `/sys/class/power_supply/` (auto-detected if absent).
     pub ac_power_supply: Option<String>,
+    /// Online search on wallhaven.cc (`/` … `Search wallhaven.cc` in the picker, `:wh <query>`).
+    pub wallhaven: WallhavenConfig,
 }
 
 impl Default for WallpaperConfig {
@@ -293,6 +295,41 @@ impl Default for WallpaperConfig {
             hyprpaper_fit_mode: "cover".to_string(),
             mpvpaper_options: "no-audio --loop-file=inf --panscan=1.0".to_string(),
             ac_power_supply: Some("ACAD".to_string()),
+            wallhaven: WallhavenConfig::default(),
+        }
+    }
+}
+
+/// wallhaven.cc search (see https://wallhaven.cc/help/api).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallhavenConfig {
+    /// Optional API key (account settings on wallhaven.cc); needed for NSFW purity.
+    pub api_key: Option<String>,
+    /// General / anime / people as three 0/1 flags (`110` = general and anime).
+    pub categories: String,
+    /// SFW / sketchy / NSFW as three 0/1 flags (`100` = SFW only).
+    pub purity: String,
+    /// `relevance`, `date_added`, `views`, `favorites`, `toplist` or `random`.
+    pub sorting: String,
+    /// Smallest resolution, e.g. `1920x1080` (`""` = any).
+    pub atleast: String,
+    /// Aspect ratios, e.g. `16x9,16x10` (`""` = any).
+    pub ratios: String,
+    /// Where downloads go (default: a `wallhaven` folder in the first wallpaper directory).
+    pub download_dir: Option<String>,
+}
+
+impl Default for WallhavenConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            categories: "111".to_string(),
+            purity: "100".to_string(),
+            sorting: "relevance".to_string(),
+            atleast: "1920x1080".to_string(),
+            ratios: String::new(),
+            download_dir: None,
         }
     }
 }
@@ -1073,6 +1110,10 @@ pub struct GithubConfig {
     pub limit: usize,
     /// Lists older than this are fetched again when the module opens (seconds).
     pub cache_secs: u64,
+    /// Issues not updated for this many days are hidden (`0` = show all).
+    pub max_issue_age_days: u32,
+    /// Repositories (`owner/name`) left out of both lists. `d` on a row adds to this at runtime.
+    pub hidden_repos: Vec<String>,
 }
 
 impl Default for GithubConfig {
@@ -1081,6 +1122,8 @@ impl Default for GithubConfig {
             repos: Vec::new(),
             limit: 30,
             cache_secs: 120,
+            max_issue_age_days: 183,
+            hidden_repos: Vec::new(),
         }
     }
 }

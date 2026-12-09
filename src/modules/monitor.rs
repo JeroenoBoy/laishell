@@ -6,9 +6,9 @@
 //! stops when it is hidden; the overlay polls [`CommandModule::live_generation`] to redraw.
 
 use crate::modules::{
-    BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
+    BadgeStyle, CommandModule, Graph, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
-use crate::system::monitor::{self, bytes, duration, rate, sparkline, Proc, Sampler, Snapshot};
+use crate::system::monitor::{self, bytes, duration, rate, Proc, Sampler, Snapshot, HISTORY};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -252,23 +252,28 @@ impl MonitorModule {
                 } else {
                     s.cpu_model.clone()
                 },
-                format!("{avg_freq}{}", sparkline(&s.cpu_history, 100.0)),
+                avg_freq.trim_end_matches(" · ").to_string(),
                 "󰻠",
                 sec,
             )
             .with_badge(pct(s.cpu), load_style(s.cpu))
-            .with_progress(s.cpu / 100.0),
+            .with_graph(Graph::history(
+                s.cpu_history.iter().copied(),
+                Some(100.0),
+                HISTORY,
+            )),
         );
         let busiest = s.cores.iter().copied().fold(0.0, f64::max);
         items.push(
             row(
                 "cores",
                 format!("{} threads", s.cores.len()),
-                sparkline(&s.cores, 100.0),
+                "Load per thread · Enter for every core",
                 "󰍛",
                 sec,
             )
             .with_badge(format!("busiest {}", pct(busiest)), BadgeStyle::Normal)
+            .with_graph(Graph::bars(s.cores.iter().copied(), Some(100.0)))
             .with_meta("open", "cores"),
         );
         items.push(
@@ -291,16 +296,19 @@ impl MonitorModule {
                     "mem",
                     format!("RAM {} / {}", bytes(m.used as f64), bytes(m.total as f64)),
                     format!(
-                        "available {} · cache {} · {}",
+                        "available {} · cache {}",
                         bytes(m.available as f64),
                         bytes(m.cached as f64),
-                        sparkline(&s.mem_history, 100.0)
                     ),
                     "󰍛",
                     sec,
                 )
                 .with_badge(pct(used), load_style(used))
-                .with_progress(used / 100.0),
+                .with_graph(Graph::history(
+                    s.mem_history.iter().copied(),
+                    Some(100.0),
+                    HISTORY,
+                )),
             );
         }
         if m.swap_total > 0 {
@@ -371,13 +379,19 @@ impl MonitorModule {
                 .with_progress(used / 100.0),
             );
         }
-        items.push(row(
-            "disk-io",
-            format!("Read {} · Write {}", rate(s.disk_read), rate(s.disk_write)),
-            "Every physical disk together",
-            "󰓅",
-            sec,
-        ));
+        items.push(
+            row(
+                "disk-io",
+                format!("Read {} · Write {}", rate(s.disk_read), rate(s.disk_write)),
+                "Every physical disk together · filled = read, dashed = write",
+                "󰓅",
+                sec,
+            )
+            .with_graph(
+                Graph::history(s.disk_read_history.iter().copied(), None, HISTORY)
+                    .with_line(s.disk_write_history.iter().copied()),
+            ),
+        );
 
         let sec = "Network";
         for n in &s.net {
@@ -386,10 +400,9 @@ impl MonitorModule {
                     &format!("net:{}", n.name),
                     n.name.clone(),
                     format!(
-                        "↓ {}  ↑ {} since boot · {}",
+                        "↓ {}  ↑ {} since boot · filled = download, dashed = upload",
                         bytes(n.rx_total as f64),
                         bytes(n.tx_total as f64),
-                        sparkline(&n.rx_history, 0.0)
                     ),
                     if n.name.starts_with('w') {
                         "󰖩"
@@ -401,6 +414,10 @@ impl MonitorModule {
                 .with_badge(
                     format!("↓ {}  ↑ {}", rate(n.rx_rate), rate(n.tx_rate)),
                     BadgeStyle::Normal,
+                )
+                .with_graph(
+                    Graph::history(n.rx_history.iter().copied(), None, HISTORY)
+                        .with_line(n.tx_history.iter().copied()),
                 ),
             );
         }

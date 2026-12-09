@@ -32,6 +32,8 @@ pub struct Snapshot {
     /// Bytes per second over every physical disk.
     pub disk_read: f64,
     pub disk_write: f64,
+    pub disk_read_history: VecDeque<f64>,
+    pub disk_write_history: VecDeque<f64>,
     pub net: Vec<Iface>,
     pub sensors: Vec<Sensor>,
     pub battery: Option<Battery>,
@@ -257,6 +259,8 @@ impl Sampler {
         if let Some(s) = secs {
             snap.disk_read = io.0.saturating_sub(self.prev_disk.0) as f64 / s;
             snap.disk_write = io.1.saturating_sub(self.prev_disk.1) as f64 / s;
+            push(&mut snap.disk_read_history, snap.disk_read);
+            push(&mut snap.disk_write_history, snap.disk_write);
         }
         self.prev_disk = io;
 

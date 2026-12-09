@@ -38,7 +38,7 @@ pub struct FlakeRef {
     pub web: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Package {
     pub attr: String,
     pub pname: String,

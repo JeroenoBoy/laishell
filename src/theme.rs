@@ -809,22 +809,36 @@ window, .laishell-root {{
     font-size: 28px;
 }}
 
-/* Leader / Which-Key Grid */
-.leader-card {{
-    background-color: {bg_alt};
-    border: 1px solid {surface};
-    border-radius: {r_tile}px;
-    padding: 16px 18px;
-    transition: all 120ms ease;
+/* Leader menu: which-key columns of compact rows */
+flowboxchild {{
+    padding: 0;
+    background: transparent;
 }}
 
-.leader-card:hover {{
-    border-color: {fg_border};
-    background-color: {surface};
+.leader-section-title {{
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 1px;
+    color: {fg_muted};
+    padding: 0 10px 6px 10px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid {surface};
+}}
+
+.leader-row {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: {r_sm}px;
+    padding: 7px 10px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.leader-row:hover {{
+    background-color: alpha({fg}, 0.05);
 }}
 
 /* Same subtle accent highlight as list rows and app tiles, so "selected" reads the same everywhere */
-.leader-card.selected {{
+.leader-row.selected {{
     background-color: {fg_tile_sel};
     border-color: {sel_border};
 }}
@@ -835,18 +849,23 @@ window, .laishell-root {{
     color: {fg};
     border: 1px solid {fg_border};
     border-bottom-width: 3px;
-    border-radius: 8px;
-    padding: 2px 0;
+    border-radius: 7px;
     font-size: 14px;
     font-weight: 800;
-    min-width: 32px;
-    min-height: 28px;
+    min-width: 30px;
+    min-height: 26px;
 }}
 
-.leader-card.selected .leader-key {{
+.leader-row.selected .leader-key {{
     background-color: {fg};
     color: {bg};
     border-color: {fg};
+}}
+
+.leader-row-icon {{
+    font-size: 20px;
+    color: {fg};
+    min-width: 24px;
 }}
 
 .leader-title {{
@@ -857,7 +876,7 @@ window, .laishell-root {{
 
 .leader-desc {{
     color: {fg_muted};
-    font-size: 12px;
+    font-size: 11px;
 }}
 
 /* Module List Rows */
@@ -1031,6 +1050,239 @@ window, .laishell-root {{
     font-weight: 700;
     color: {fg_muted};
     padding: 2px 0 4px 0;
+}}
+
+/* Display Settings: interactive 2D monitor arrangement stage & switcher */
+.display-stage {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    margin: 6px 20px 4px 20px;
+    padding: 10px 12px;
+}}
+
+.display-stage-header {{
+    padding: 0 2px 8px 2px;
+}}
+
+.display-stage-index {{
+    background-color: {accent};
+    color: {bg};
+    border-radius: 6px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0 6px;
+    font-size: 12px;
+    font-weight: 800;
+}}
+
+.display-stage-title {{
+    font-size: 13px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.display-stage-connector {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.display-stage-pill {{
+    background-color: {surface};
+    color: {fg_muted};
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}}
+
+.display-stage-pill.accent {{
+    background-color: alpha({accent2}, 0.16);
+    color: {accent2};
+}}
+
+.display-stage-pill.active {{
+    background-color: alpha({success}, 0.20);
+    color: {success};
+}}
+
+.display-stage-pill.danger {{
+    background-color: alpha({danger}, 0.20);
+    color: {danger};
+}}
+
+.display-stage-hint {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.display-stage-hint.active {{
+    color: {accent2};
+    font-weight: 700;
+}}
+
+.display-stage-btn {{
+    background-color: {surface};
+    color: {fg};
+    border: 1px solid {border};
+    border-radius: 999px;
+    padding: 3px 11px;
+    min-height: 0;
+    font-size: 11px;
+    font-weight: 700;
+    transition: all 120ms ease;
+}}
+
+.display-stage-btn:hover {{
+    background-color: {fg_tile_sel};
+    border-color: {sel_border};
+}}
+
+.display-stage-canvas {{
+    border-radius: {r_sm}px;
+}}
+
+.display-stage-tabs {{
+    padding-top: 8px;
+}}
+
+.display-stage-tab {{
+    background-color: transparent;
+    border: 1px solid {surface};
+    border-radius: 999px;
+    padding: 4px 10px;
+    transition: all 120ms ease;
+}}
+
+.display-stage-tab:hover {{
+    background-color: {surface_tile};
+    border-color: {border};
+}}
+
+.display-stage-tab.selected {{
+    background-color: {fg_tile_sel};
+    border-color: {sel_border};
+}}
+
+.display-stage-tab.disabled {{
+    opacity: 0.65;
+}}
+
+.display-stage-tab-num {{
+    background-color: {surface};
+    color: {fg};
+    border-radius: 999px;
+    min-width: 18px;
+    min-height: 18px;
+    font-size: 10px;
+    font-weight: 800;
+}}
+
+.display-stage-tab.selected .display-stage-tab-num {{
+    background-color: {accent};
+    color: {bg};
+}}
+
+.display-stage-tab-name {{
+    font-size: 12px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.display-stage-tab-meta {{
+    font-size: 11px;
+    color: {fg_muted};
+}}
+
+/* Display Settings: grouped section cards */
+.display-section-card {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    margin: 2px 4px 6px 4px;
+    padding: 0;
+}}
+
+.display-section-card.compact {{
+    padding: 4px 6px;
+}}
+
+.display-card-header {{
+    padding: 9px 14px 7px 14px;
+    border-bottom: 1px solid alpha({surface}, 0.85);
+}}
+
+.display-card-icon {{
+    font-size: 13px;
+    color: {accent2};
+}}
+
+.display-card-title {{
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    color: {fg_muted};
+}}
+
+.display-card-rows {{
+    padding: 5px 6px;
+}}
+
+.display-section-card.compact .display-card-rows {{
+    padding: 0;
+}}
+
+.display-card-row {{
+    margin: 0;
+    padding: 8px 10px;
+}}
+
+.display-card-sep {{
+    background-color: alpha({surface}, 0.65);
+    min-height: 1px;
+    margin: 1px 10px;
+}}
+
+.display-section-card .item-bar-track {{
+    background-color: alpha({fg}, 0.09);
+    border-color: {surface};
+}}
+
+/* Multi-monitor Identify OSD badge */
+.display-identify-window {{
+    background: transparent;
+}}
+
+.display-identify-osd {{
+    background-color: {bar_bg};
+    border: 2px solid {accent};
+    border-radius: {r_tile}px;
+    padding: 16px 22px;
+    box-shadow: 0 8px 28px alpha(black, 0.45);
+}}
+
+.display-identify-num {{
+    background-color: {accent};
+    color: {bg};
+    border-radius: {r_sm}px;
+    min-width: 44px;
+    min-height: 44px;
+    font-size: 24px;
+    font-weight: 900;
+}}
+
+.display-identify-name {{
+    font-size: 20px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.display-identify-sub {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {fg_muted};
 }}
 
 /* Section headings (emoji board) */

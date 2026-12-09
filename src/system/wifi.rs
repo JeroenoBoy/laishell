@@ -9,24 +9,62 @@ pub struct WifiNetwork {
     pub ssid: String,
     pub signal: u8,
     pub security: String,
+    /// Centre frequency of the access point we see (or are connected to), in MHz.
+    pub freq_mhz: u32,
+    pub channel: u32,
+    /// Maximum bit rate the access point advertises (`"1170 Mbit/s"`).
+    pub rate: String,
+    pub bssid: String,
     pub active: bool,
     pub saved: bool,
 }
 
 impl WifiNetwork {
     pub fn signal_icon(&self) -> &'static str {
-        match self.signal {
-            80..=100 => "󰤨",
-            55..=79 => "󰤥",
-            30..=54 => "󰤢",
-            1..=29 => "󰤟",
-            _ => "󰤯",
-        }
+        signal_icon(self.signal)
     }
 
     pub fn is_secured(&self) -> bool {
         !self.security.is_empty() && self.security != "--"
     }
+
+    pub fn band(&self) -> &'static str {
+        band_for(self.freq_mhz)
+    }
+}
+
+pub fn signal_icon(signal: u8) -> &'static str {
+    match signal {
+        80..=100 => "󰤨",
+        55..=79 => "󰤥",
+        30..=54 => "󰤢",
+        1..=29 => "󰤟",
+        _ => "󰤯",
+    }
+}
+
+/// `5240` → `"5 GHz"`.
+pub fn band_for(freq_mhz: u32) -> &'static str {
+    match freq_mhz {
+        5925.. => "6 GHz",
+        4900.. => "5 GHz",
+        1.. => "2.4 GHz",
+        0 => "",
+    }
+}
+
+/// A saved NetworkManager Wi-Fi profile. One SSID can have several (`"Home"`, `"Home 1"`).
+#[derive(Debug, Clone)]
+pub struct SavedNetwork {
+    /// Profile name, usually the SSID.
+    pub name: String,
+    pub uuid: String,
+    pub ssid: String,
+    pub autoconnect: bool,
+    /// Active (or activating) on a device right now.
+    pub active: bool,
+    /// Unix time of the last successful connection (0 = never).
+    pub last_used: u64,
 }
 
 pub fn radio_enabled() -> bool {
@@ -41,30 +79,103 @@ pub fn set_radio(enabled: bool) -> Result<String, String> {
     Ok(format!("Wi-Fi turned {state}"))
 }
 
-pub fn saved_wifi_connections() -> Vec<String> {
-    let Ok(out) = run_cmd("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"]) else {
-        return Vec::new();
-    };
-    out.lines()
-        .filter_map(|line| {
-            let (name, kind) = split_nmcli_last(line)?;
-            if kind == "802-11-wireless" {
-                Some(unescape_nmcli(name))
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-pub fn list_networks() -> Vec<WifiNetwork> {
-    let saved_list = saved_wifi_connections();
+/// Every saved Wi-Fi profile: the active one first, then the most recently used.
+pub fn saved_networks() -> Vec<SavedNetwork> {
     let Ok(out) = run_cmd(
         "nmcli",
         &[
             "-t",
             "-f",
-            "IN-USE,SSID,SIGNAL,SECURITY",
+            "TYPE,UUID,AUTOCONNECT,TIMESTAMP,DEVICE,NAME",
+            "connection",
+            "show",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut list: Vec<SavedNetwork> = out
+        .lines()
+        .filter_map(|line| {
+            let f = split_nmcli_fields(line);
+            if f.len() < 6 || f[0] != "802-11-wireless" {
+                return None;
+            }
+            Some(SavedNetwork {
+                uuid: f[1].clone(),
+                autoconnect: f[2] == "yes",
+                last_used: f[3].parse().unwrap_or(0),
+                active: !f[4].is_empty(),
+                // Replaced by the real SSID below; the profile name usually is the SSID.
+                ssid: f[5].clone(),
+                name: f[5].clone(),
+            })
+        })
+        .collect();
+
+    // Profile names can differ from the SSID they join ("Home 1"): ask for every SSID at once.
+    if !list.is_empty() {
+        let mut args = vec![
+            "-t",
+            "-f",
+            "connection.uuid,802-11-wireless.ssid",
+            "connection",
+            "show",
+        ];
+        for n in &list {
+            args.push("uuid");
+            args.push(&n.uuid);
+        }
+        if let Ok(out) = run_cmd("nmcli", &args) {
+            let pairs = parse_ssid_blocks(&out);
+            for n in &mut list {
+                if let Some((_, ssid)) = pairs.iter().find(|(u, _)| *u == n.uuid) {
+                    n.ssid = ssid.clone();
+                }
+            }
+        }
+    }
+
+    list.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.last_used.cmp(&a.last_used))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    list
+}
+
+/// `connection.uuid:<u>` / `802-11-wireless.ssid:<s>` line pairs → `(uuid, ssid)`.
+fn parse_ssid_blocks(out: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut uuid: Option<String> = None;
+    for line in out.lines() {
+        if let Some(v) = line.strip_prefix("connection.uuid:") {
+            uuid = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("802-11-wireless.ssid:") {
+            if let Some(u) = uuid.take() {
+                if !v.is_empty() {
+                    pairs.push((u, v.to_string()));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// The profile to use for `ssid` (`saved` is sorted active first, then most recent).
+pub fn profile_for<'a>(saved: &'a [SavedNetwork], ssid: &str) -> Option<&'a SavedNetwork> {
+    saved.iter().find(|n| n.ssid == ssid)
+}
+
+/// Networks in range, one per SSID (the access point in use, else the strongest), sorted
+/// connected first, then saved, then by signal.
+pub fn list_networks(saved: &[SavedNetwork]) -> Vec<WifiNetwork> {
+    let Ok(out) = run_cmd(
+        "nmcli",
+        &[
+            "-t",
+            "-f",
+            "IN-USE,SSID,SIGNAL,SECURITY,FREQ,CHAN,RATE,BSSID",
             "dev",
             "wifi",
             "list",
@@ -78,24 +189,23 @@ pub fn list_networks() -> Vec<WifiNetwork> {
     let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
     for line in out.lines() {
         let fields = split_nmcli_fields(line);
-        if fields.len() < 4 {
+        if fields.len() < 8 {
             continue;
         }
-        let active = fields[0].trim() == "*";
         let ssid = fields[1].trim().to_string();
         if ssid.is_empty() {
             continue;
         }
-        let signal = fields[2].trim().parse::<u8>().unwrap_or(0);
-        let security = fields[3].trim().to_string();
-        let saved = saved_list.iter().any(|s| s == &ssid);
-
         let entry = WifiNetwork {
+            active: fields[0].trim() == "*",
+            signal: fields[2].trim().parse::<u8>().unwrap_or(0),
+            security: fields[3].trim().to_string(),
+            freq_mhz: leading_number(&fields[4]),
+            channel: leading_number(&fields[5]),
+            rate: fields[6].trim().to_string(),
+            bssid: fields[7].trim().to_string(),
+            saved: saved.iter().any(|s| s.ssid == ssid),
             ssid: ssid.clone(),
-            signal,
-            security,
-            active,
-            saved,
         };
 
         by_ssid
@@ -119,31 +229,144 @@ pub fn list_networks() -> Vec<WifiNetwork> {
     list
 }
 
+/// `"5240 MHz"` → `5240`.
+fn leading_number(s: &str) -> u32 {
+    s.split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Addresses of the connected Wi-Fi device.
+#[derive(Debug, Clone, Default)]
+pub struct LinkInfo {
+    pub device: String,
+    /// Without the prefix length.
+    pub ip4: Option<String>,
+    pub gateway: Option<String>,
+    pub dns: Vec<String>,
+    /// First global (not link-local) IPv6 address.
+    pub ip6: Option<String>,
+    pub mac: Option<String>,
+}
+
+pub fn link_info() -> Option<LinkInfo> {
+    let status = run_cmd("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE", "device", "status"]).ok()?;
+    let device = status.lines().find_map(|line| {
+        let f = split_nmcli_fields(line);
+        (f.len() >= 3 && f[1] == "wifi" && f[2] == "connected").then(|| f[0].clone())
+    })?;
+    let out = run_cmd(
+        "nmcli",
+        &[
+            "-t",
+            "-f",
+            "GENERAL.HWADDR,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS",
+            "device",
+            "show",
+            &device,
+        ],
+    )
+    .ok()?;
+    let mut info = parse_link_info(&out);
+    info.device = device;
+    Some(info)
+}
+
+fn parse_link_info(out: &str) -> LinkInfo {
+    let mut info = LinkInfo::default();
+    for line in out.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = val.trim();
+        if val.is_empty() || val == "--" {
+            continue;
+        }
+        let without_prefix = val.split('/').next().unwrap_or(val).to_string();
+        match key.split('[').next().unwrap_or(key) {
+            "GENERAL.HWADDR" => info.mac = Some(val.to_string()),
+            "IP4.ADDRESS" if info.ip4.is_none() => info.ip4 = Some(without_prefix),
+            "IP4.GATEWAY" => info.gateway = Some(val.to_string()),
+            "IP4.DNS" => info.dns.push(val.to_string()),
+            "IP6.ADDRESS" if info.ip6.is_none() && !val.starts_with("fe80") => {
+                info.ip6 = Some(without_prefix)
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
 pub fn rescan() -> Result<String, String> {
     run_cmd("nmcli", &["dev", "wifi", "rescan"])?;
     Ok("Wi-Fi rescan triggered".to_string())
 }
 
-pub fn connect(ssid: &str, password: Option<&str>) -> Result<String, String> {
-    if let Some(pw) = password {
-        run_cmd("nmcli", &["dev", "wifi", "connect", ssid, "password", pw])?;
-    } else {
-        // Prefer activating existing saved profile if present
-        if run_cmd("nmcli", &["connection", "up", ssid]).is_err() {
-            run_cmd("nmcli", &["dev", "wifi", "connect", ssid])?;
-        }
-    }
+/// Joins a network that has no saved profile yet.
+pub fn connect_new(ssid: &str, password: Option<&str>) -> Result<String, String> {
+    match password {
+        Some(pw) => run_cmd("nmcli", &["dev", "wifi", "connect", ssid, "password", pw])?,
+        None => run_cmd("nmcli", &["dev", "wifi", "connect", ssid])?,
+    };
     Ok(format!("Connected to {ssid}"))
 }
 
-pub fn disconnect(ssid: &str) -> Result<String, String> {
-    run_cmd("nmcli", &["connection", "down", ssid])?;
+/// Activates a saved profile.
+pub fn connect_saved(uuid: &str, ssid: &str) -> Result<String, String> {
+    run_cmd("nmcli", &["connection", "up", "uuid", uuid])?;
+    Ok(format!("Connected to {ssid}"))
+}
+
+pub fn disconnect(uuid: &str, ssid: &str) -> Result<String, String> {
+    run_cmd("nmcli", &["connection", "down", "uuid", uuid])?;
     Ok(format!("Disconnected from {ssid}"))
 }
 
-pub fn forget(ssid: &str) -> Result<String, String> {
-    run_cmd("nmcli", &["connection", "delete", ssid])?;
-    Ok(format!("Forgot network {ssid}"))
+/// Deletes saved profiles (one, or every profile of a network).
+pub fn forget(uuids: &[&str], ssid: &str) -> Result<String, String> {
+    for uuid in uuids {
+        run_cmd("nmcli", &["connection", "delete", "uuid", uuid])?;
+    }
+    Ok(format!("Forgot {ssid}"))
+}
+
+pub fn set_autoconnect(uuid: &str, ssid: &str, on: bool) -> Result<String, String> {
+    let val = if on { "yes" } else { "no" };
+    run_cmd(
+        "nmcli",
+        &[
+            "connection",
+            "modify",
+            "uuid",
+            uuid,
+            "connection.autoconnect",
+            val,
+        ],
+    )?;
+    Ok(if on {
+        format!("{ssid} will connect automatically")
+    } else {
+        format!("{ssid} will no longer connect automatically")
+    })
+}
+
+/// The saved WPA password of a profile (`None` for open and enterprise networks).
+pub fn saved_password(uuid: &str) -> Result<Option<String>, String> {
+    let out = run_cmd(
+        "nmcli",
+        &[
+            "-s",
+            "-g",
+            "802-11-wireless-security.psk",
+            "connection",
+            "show",
+            "uuid",
+            uuid,
+        ],
+    )?;
+    let pw = out.trim_end_matches('\n');
+    Ok((!pw.is_empty()).then(|| pw.to_string()))
 }
 
 pub fn active_network_summary() -> (String, String) {
@@ -413,17 +636,52 @@ fn split_nmcli_fields(line: &str) -> Vec<String> {
     fields
 }
 
-fn split_nmcli_last(line: &str) -> Option<(&str, &str)> {
-    line.rsplit_once(':')
-}
-
-fn unescape_nmcli(s: &str) -> String {
-    s.replace("\\:", ":")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bands_from_frequency() {
+        assert_eq!(band_for(2422), "2.4 GHz");
+        assert_eq!(band_for(5240), "5 GHz");
+        assert_eq!(band_for(5955), "6 GHz");
+        assert_eq!(band_for(0), "");
+    }
+
+    #[test]
+    fn ssids_are_read_per_profile() {
+        let out = "connection.uuid:a\n802-11-wireless.ssid:Home: Up\n\n\
+                   connection.uuid:b\n802-11-wireless.ssid:Cafe\n";
+        assert_eq!(
+            parse_ssid_blocks(out),
+            vec![
+                ("a".to_string(), "Home: Up".to_string()),
+                ("b".to_string(), "Cafe".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_fields_unescape_the_bssid() {
+        let f = split_nmcli_fields("*:Home:74:WPA2:5240 MHz:48:1170 Mbit/s:F0\\:2F\\:74");
+        assert_eq!(f.len(), 8);
+        assert_eq!(leading_number(&f[4]), 5240);
+        assert_eq!(f[7], "F0:2F:74");
+    }
+
+    #[test]
+    fn link_info_is_parsed() {
+        let info = parse_link_info(
+            "GENERAL.HWADDR:4C:77:CB:ED:92:61\nIP4.ADDRESS[1]:192.168.178.19/24\n\
+             IP4.GATEWAY:192.168.178.1\nIP4.DNS[1]:1.1.1.1\nIP4.DNS[2]:9.9.9.9\n\
+             IP6.ADDRESS[1]:fe80::1/64\nIP6.ADDRESS[2]:2001:db8::5/64\n",
+        );
+        assert_eq!(info.mac.as_deref(), Some("4C:77:CB:ED:92:61"));
+        assert_eq!(info.ip4.as_deref(), Some("192.168.178.19"));
+        assert_eq!(info.gateway.as_deref(), Some("192.168.178.1"));
+        assert_eq!(info.dns, vec!["1.1.1.1", "9.9.9.9"]);
+        assert_eq!(info.ip6.as_deref(), Some("2001:db8::5"));
+    }
 
     #[test]
     fn service_type_is_shortened() {

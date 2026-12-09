@@ -286,10 +286,6 @@ impl CommandModule for ClockModule {
         vec!["timer", "timers", "stopwatch", "sw", "time"]
     }
 
-    fn max_content_width(&self) -> Option<i32> {
-        Some(640)
-    }
-
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("Space", "start/pause"),

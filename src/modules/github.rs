@@ -79,6 +79,10 @@ impl Shared {
 pub struct GithubModule {
     /// The pull request or issue being shown (`None` = the lists).
     open: Mutex<Option<Target>>,
+    /// Showing the list of hidden repositories.
+    showing_hidden: std::sync::atomic::AtomicBool,
+    /// Repositories hidden with `d` (loaded from the cache on first use).
+    hidden: Mutex<Option<Vec<String>>>,
     shared: Arc<Shared>,
 }
 
@@ -154,11 +158,13 @@ fn review_decision(s: &str) -> Option<(&'static str, BadgeStyle)> {
     }
 }
 
-fn list_row(item: &Item, kind: Kind, tab: &str, section: &str) -> ModuleItem {
+fn list_row(item: &Item, kind: Kind, tab: &str, reason: &str) -> ModuleItem {
+    let repo = &item.repository.name_with_owner;
     let mut sub = vec![
-        format!("{}#{}", item.repository.name_with_owner, item.number),
+        format!("#{}", item.number),
         item.author.login.clone(),
         ago(&item.updated_at),
+        reason.to_string(),
     ];
     if item.comments_count > 0 {
         sub.push(format!("{} comments", item.comments_count));
@@ -168,12 +174,7 @@ fn list_row(item: &Item, kind: Kind, tab: &str, section: &str) -> ModuleItem {
         sub.push(labels.join(", "));
     }
     let mut row = ModuleItem::new(
-        format!(
-            "{}:{}#{}:{section}",
-            kind.id(),
-            item.repository.name_with_owner,
-            item.number
-        ),
+        format!("{}:{repo}#{}", kind.id(), item.number),
         item.title.clone(),
     )
     .with_subtitle(sub.join(" · "))
@@ -182,11 +183,10 @@ fn list_row(item: &Item, kind: Kind, tab: &str, section: &str) -> ModuleItem {
         Kind::Pr => PR_ICON,
         Kind::Issue => ISSUE_ICON,
     })
-    .with_section(section)
+    .with_section(repo.as_str())
     .with_search(format!(
-        "{} {} {} {}",
+        "{} {repo} {} {} {reason}",
         item.title,
-        item.repository.name_with_owner,
         item.author.login,
         labels.join(" ")
     ))
@@ -199,13 +199,79 @@ fn list_row(item: &Item, kind: Kind, tab: &str, section: &str) -> ModuleItem {
         },
     )
     .with_meta("kind", kind.id())
-    .with_meta("repo", item.repository.name_with_owner.clone())
+    .with_meta("repo", repo.clone())
     .with_meta("number", item.number.to_string())
     .with_meta("url", item.url.clone());
     if item.is_draft {
         row = row.with_badge("Draft", BadgeStyle::Normal);
+    } else if reason == "Review requested" {
+        row = row.with_badge("Review", BadgeStyle::Accent);
     }
     row
+}
+
+/// One tab's results as `(item, why it is listed)`: each listed once (first reason wins), hidden
+/// repositories and items older than `max_age` left out, sorted by repository then newest
+/// first. Also returns how many were too old and how many sat in hidden repositories.
+fn collect_rows<'a>(
+    sections: &'a [Section],
+    hidden: &[String],
+    max_age: Option<chrono::Duration>,
+) -> (Vec<(&'a Item, &'a str)>, usize, usize) {
+    let cutoff = max_age.map(|age| chrono::Utc::now() - age);
+    let mut seen = std::collections::HashSet::new();
+    let (mut too_old, mut in_hidden) = (0, 0);
+    let mut rows = Vec::new();
+    for (reason, res) in sections {
+        let Ok(list) = res else { continue };
+        for it in list {
+            if !seen.insert((it.repository.name_with_owner.to_lowercase(), it.number)) {
+                continue;
+            }
+            if hidden.contains(&it.repository.name_with_owner.to_lowercase()) {
+                in_hidden += 1;
+                continue;
+            }
+            let updated = chrono::DateTime::parse_from_rfc3339(&it.updated_at).ok();
+            if let (Some(cutoff), Some(t)) = (cutoff, updated) {
+                if t < cutoff {
+                    too_old += 1;
+                    continue;
+                }
+            }
+            rows.push((it, reason.as_str()));
+        }
+    }
+    rows.sort_by(|(a, _), (b, _)| {
+        a.repository
+            .name_with_owner
+            .to_lowercase()
+            .cmp(&b.repository.name_with_owner.to_lowercase())
+            .then(b.updated_at.cmp(&a.updated_at))
+    });
+    (rows, too_old, in_hidden)
+}
+
+fn hidden_path() -> std::path::PathBuf {
+    crate::config::cache_dir().join("github-hidden.yaml")
+}
+
+/// Repositories hidden with `d` (kept in the cache directory).
+fn load_hidden() -> Vec<String> {
+    std::fs::read_to_string(hidden_path())
+        .ok()
+        .and_then(|s| serde_yaml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_hidden(list: &[String]) {
+    let path = hidden_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(yaml) = serde_yaml::to_string(list) {
+        let _ = std::fs::write(path, yaml);
+    }
 }
 
 /// The searches behind each tab, as `(heading, qualifiers)`.
@@ -240,6 +306,8 @@ impl GithubModule {
     pub fn new() -> Self {
         Self {
             open: Mutex::new(None),
+            showing_hidden: std::sync::atomic::AtomicBool::new(false),
+            hidden: Mutex::new(None),
             shared: Arc::new(Shared::default()),
         }
     }
@@ -346,7 +414,8 @@ impl GithubModule {
         ModuleOutcome::Refresh(None)
     }
 
-    fn list_items(&self) -> Vec<ModuleItem> {
+    fn list_items(&self, cfg: &GithubConfig) -> Vec<ModuleItem> {
+        let hidden = self.hidden_repos(cfg);
         let Ok(lists) = self.shared.lists.lock() else {
             return Vec::new();
         };
@@ -360,53 +429,135 @@ impl GithubModule {
             } else {
                 ISSUE_ICON
             };
+            let tagged =
+                |item: ModuleItem| item.with_meta("tab", tab).with_meta("tab_icon", tab_icon);
             if lists.loading {
-                items.push(
+                items.push(tagged(
                     ModuleItem::new(format!("loading:{tab}"), "Fetching from GitHub…")
                         .with_subtitle("Through the gh CLI")
                         .with_icon("󰔟")
-                        .with_meta("tab", tab)
-                        .with_meta("tab_icon", tab_icon)
                         .with_section("GitHub"),
-                );
+                ));
             }
-            let mut any = false;
-            // Each one is listed once, under the first section it shows up in.
-            let mut seen = std::collections::HashSet::new();
             for (name, res) in sections {
-                match res {
-                    Ok(list) => {
-                        for it in list {
-                            if !seen.insert((it.repository.name_with_owner.clone(), it.number)) {
-                                continue;
-                            }
-                            any = true;
-                            items.push(list_row(it, kind, tab, name));
-                        }
-                    }
-                    Err(e) => items.push(
+                if let Err(e) = res {
+                    items.push(tagged(
                         ModuleItem::new(format!("err:{tab}:{name}"), e.clone())
-                            .with_subtitle("r tries again")
+                            .with_subtitle(format!("{name} · r tries again"))
                             .with_icon("󰅚")
                             .with_badge("Error", BadgeStyle::Danger)
-                            .with_meta("tab", tab)
-                            .with_meta("tab_icon", tab_icon)
-                            .with_section(name.as_str()),
-                    ),
+                            .with_section("GitHub"),
+                    ));
                 }
             }
-            if !any && !lists.loading && sections.iter().all(|(_, r)| r.is_ok()) {
-                items.push(
+
+            let max_age = (kind == Kind::Issue && cfg.max_issue_age_days > 0)
+                .then(|| chrono::Duration::days(i64::from(cfg.max_issue_age_days)));
+            let (rows, too_old, hidden_count) = collect_rows(sections, &hidden, max_age);
+            for (item, reason) in &rows {
+                items.push(list_row(item, kind, tab, reason));
+            }
+
+            if rows.is_empty() && !lists.loading && sections.iter().all(|(_, r)| r.is_ok()) {
+                items.push(tagged(
                     ModuleItem::new(format!("empty:{tab}"), "Nothing open")
                         .with_subtitle("Add repositories to watch under github.repos")
                         .with_icon("󰄬")
-                        .with_meta("tab", tab)
-                        .with_meta("tab_icon", tab_icon)
                         .with_section("GitHub"),
-                );
+                ));
+            }
+            if too_old > 0 {
+                items.push(tagged(
+                    ModuleItem::new(
+                        format!("old:{tab}"),
+                        format!(
+                            "{too_old} issue{} not updated in {} days",
+                            if too_old == 1 { "" } else { "s" },
+                            cfg.max_issue_age_days
+                        ),
+                    )
+                    .with_subtitle("Hidden · github.max_issue_age_days changes this")
+                    .with_icon("󰋺")
+                    .with_section("Hidden"),
+                ));
+            }
+            if !hidden.is_empty() {
+                items.push(tagged(
+                    ModuleItem::new(
+                        format!("hidden:{tab}"),
+                        format!(
+                            "{} hidden repositor{}",
+                            hidden.len(),
+                            if hidden.len() == 1 { "y" } else { "ies" }
+                        ),
+                    )
+                    .with_subtitle(format!(
+                        "{hidden_count} here · Enter lists them to show one again"
+                    ))
+                    .with_icon("󰘓")
+                    .with_section("Hidden")
+                    .with_meta("open-hidden", "1"),
+                ));
             }
         }
         items
+    }
+
+    /// The hidden repositories, each to show again with Enter.
+    fn hidden_items(&self, cfg: &GithubConfig) -> Vec<ModuleItem> {
+        let runtime = self.runtime_hidden();
+        let mut items: Vec<ModuleItem> = runtime
+            .iter()
+            .map(|r| {
+                ModuleItem::new(format!("unhide:{r}"), r.clone())
+                    .with_subtitle("Enter or d shows it again")
+                    .with_icon("󰘓")
+                    .with_section("Hidden here")
+                    .with_meta("unhide", r.clone())
+            })
+            .collect();
+        items.extend(cfg.hidden_repos.iter().map(|r| {
+            ModuleItem::new(format!("cfg:{r}"), r.clone())
+                .with_subtitle("Hidden in config.yaml (github.hidden_repos)")
+                .with_icon("󰘓")
+                .with_section("Hidden in config.yaml")
+        }));
+        if items.is_empty() {
+            items.push(
+                ModuleItem::new("none", "No hidden repositories")
+                    .with_subtitle("d on a pull request or issue hides its repository")
+                    .with_icon("󰄬"),
+            );
+        }
+        items
+    }
+
+    fn runtime_hidden(&self) -> Vec<String> {
+        let Ok(mut slot) = self.hidden.lock() else {
+            return Vec::new();
+        };
+        slot.get_or_insert_with(load_hidden).clone()
+    }
+
+    fn set_runtime_hidden(&self, list: Vec<String>) {
+        save_hidden(&list);
+        if let Ok(mut slot) = self.hidden.lock() {
+            *slot = Some(list);
+        }
+    }
+
+    /// Hidden in config.yaml or with `d`, lower-cased.
+    fn hidden_repos(&self, cfg: &GithubConfig) -> Vec<String> {
+        let mut all: Vec<String> = cfg
+            .hidden_repos
+            .iter()
+            .chain(self.runtime_hidden().iter())
+            .map(|r| r.trim().to_lowercase())
+            .filter(|r| !r.is_empty())
+            .collect();
+        all.sort();
+        all.dedup();
+        all
     }
 
     fn detail_items(&self, target: &Target) -> Vec<ModuleItem> {
@@ -705,17 +856,26 @@ impl CommandModule for GithubModule {
         if let Ok(mut o) = self.open.lock() {
             *o = None;
         }
+        self.showing_hidden.store(false, Ordering::SeqCst);
     }
 
     fn go_back(&self) -> bool {
-        let Ok(mut o) = self.open.lock() else {
-            return false;
-        };
-        o.take().is_some()
+        if let Ok(mut o) = self.open.lock() {
+            if o.take().is_some() {
+                return true;
+            }
+        }
+        self.showing_hidden.swap(false, Ordering::SeqCst)
     }
 
     fn breadcrumb_suffix(&self) -> Option<String> {
-        self.target().map(|t| format!("{}#{}", t.repo, t.number))
+        match self.target() {
+            Some(t) => Some(format!("{}#{}", t.repo, t.number)),
+            None => self
+                .showing_hidden
+                .load(Ordering::SeqCst)
+                .then(|| "Hidden repositories".to_string()),
+        }
     }
 
     fn live_generation(&self) -> Option<u64> {
@@ -742,6 +902,7 @@ impl CommandModule for GithubModule {
                 ("/", "filter"),
                 ("Enter", "open"),
                 ("Space", "browser"),
+                ("d", "hide repo"),
                 ("r", "refresh"),
                 ("Esc", "back"),
             ]
@@ -751,9 +912,12 @@ impl CommandModule for GithubModule {
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
         match self.target() {
             Some(t) => self.detail_items(&t),
+            None if self.showing_hidden.load(Ordering::SeqCst) => {
+                self.hidden_items(&ctx.config.github)
+            }
             None => {
                 self.fetch_lists(ctx.config, false);
-                self.list_items()
+                self.list_items(&ctx.config.github)
             }
         }
     }
@@ -776,10 +940,39 @@ impl CommandModule for GithubModule {
         };
         let url = item.meta.get("url").cloned().unwrap_or_default();
 
+        if self.target().is_none() && self.showing_hidden.load(Ordering::SeqCst) {
+            let Some(repo) = item.meta.get("unhide") else {
+                return ModuleOutcome::Stay(None);
+            };
+            if !matches!(action, ItemAction::Select | ItemAction::Delete) {
+                return ModuleOutcome::Stay(None);
+            }
+            let mut list = self.runtime_hidden();
+            list.retain(|r| r != repo);
+            self.set_runtime_hidden(list);
+            return ModuleOutcome::Refresh(Some(format!("Showing {repo} again")));
+        }
+
         let Some(target) = self.target() else {
+            if action == ItemAction::Select && item.meta.contains_key("open-hidden") {
+                self.showing_hidden.store(true, Ordering::SeqCst);
+                return ModuleOutcome::Refresh(None);
+            }
             return match (action, target_of(item)) {
                 (ItemAction::Select, Some(t)) => self.open_target(t),
                 (ItemAction::Toggle, Some(_)) => open_url(&url),
+                (ItemAction::Delete, Some(t)) => {
+                    let mut list = self.runtime_hidden();
+                    if !list.iter().any(|r| r.eq_ignore_ascii_case(&t.repo)) {
+                        list.push(t.repo.clone());
+                        list.sort();
+                    }
+                    self.set_runtime_hidden(list);
+                    ModuleOutcome::Refresh(Some(format!(
+                        "Hid {} · the Hidden row at the bottom shows it again",
+                        t.repo
+                    )))
+                }
                 _ => ModuleOutcome::Stay(None),
             };
         };
@@ -912,6 +1105,59 @@ mod tests {
         assert_eq!(c[0].1, "Passed");
         assert_eq!(c[1].1, "Running");
         assert_eq!((c[2].0.as_str(), c[2].1), ("ci/lint", "Failed"));
+    }
+
+    fn item(repo: &str, n: u64, days_ago: i64) -> Item {
+        Item {
+            number: n,
+            repository: github::Repo {
+                name_with_owner: repo.into(),
+            },
+            updated_at: (chrono::Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339(),
+            ..Item::default()
+        }
+    }
+
+    #[test]
+    fn rows_are_deduped_sorted_by_repo_and_filtered() {
+        let sections: Vec<Section> = vec![
+            (
+                "Yours".into(),
+                Ok(vec![
+                    item("b/two", 1, 1),
+                    item("A/one", 2, 5),
+                    item("c/old", 3, 400),
+                ]),
+            ),
+            (
+                "Assigned to you".into(),
+                Ok(vec![
+                    item("b/two", 1, 1),
+                    item("a/one", 4, 2),
+                    item("h/x", 5, 0),
+                ]),
+            ),
+        ];
+        let (rows, too_old, hidden) = collect_rows(
+            &sections,
+            &["h/x".to_string()],
+            Some(chrono::Duration::days(183)),
+        );
+        let got: Vec<(String, u64, &str)> = rows
+            .iter()
+            .map(|(i, r)| (i.repository.name_with_owner.clone(), i.number, *r))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a/one".to_string(), 4, "Assigned to you"),
+                ("A/one".to_string(), 2, "Yours"),
+                ("b/two".to_string(), 1, "Yours"),
+            ]
+        );
+        assert_eq!((too_old, hidden), (1, 1));
+        // Without an age limit the old one stays.
+        assert_eq!(collect_rows(&sections, &[], None).0.len(), 5);
     }
 
     #[test]

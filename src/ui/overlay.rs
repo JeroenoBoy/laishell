@@ -63,8 +63,8 @@ pub struct CommandOverlay {
     body: gtk4::Box,
     mode_badge: gtk4::Label,
     breadcrumb: gtk4::Box,
-    /// Item ids selected on the way into nested module views, popped when stepping back.
-    nav_stack: RefCell<Vec<String>>,
+    /// `(item_id, category_idx)` selected on the way into nested module views, popped when stepping back.
+    nav_stack: RefCell<Vec<(String, usize)>>,
     /// Module last opened from the leader menu (highlighted when you come back).
     last_module: RefCell<Option<String>>,
     /// True when the active module was opened directly (keybind / `laishell open`), so `Esc`
@@ -489,15 +489,8 @@ impl CommandOverlay {
         if refit {
             self.vim.grid_columns = self.app_grid_columns();
         }
-        // Short menus (power) ask for a narrower column; the top bar keeps the full width.
-        let module_cap = self
-            .vim
-            .active_module_id
-            .as_deref()
-            .and_then(|id| self.registry.by_id(id))
-            .and_then(|m| m.max_content_width());
-        self.body
-            .set_size_request(module_cap.map_or(w, |cap| w.min(cap.max(320))), -1);
+        // One width for every module, so the overlay never jumps between views.
+        self.body.set_size_request(w, -1);
         let pill_w = (w - 160).clamp(380, 620);
         self.search_pill.set_size_request(pill_w, -1);
         self.calc_slot.set_size_request(pill_w, -1);
@@ -564,6 +557,7 @@ impl CommandOverlay {
         self.state = RuntimeState::load();
         let Some(module_id) = self.registry.by_id(id).map(|m| {
             m.on_open();
+            m.opened_as(id);
             m.id().to_string()
         }) else {
             self.vim.reset_to_leader();
@@ -597,6 +591,16 @@ impl CommandOverlay {
         };
 
         self.reload_active_module_items();
+        if let Some(tab) = self
+            .registry
+            .by_id(&module_id)
+            .and_then(|m| m.initial_tab())
+        {
+            if let Some(idx) = self.vim.categories.iter().position(|(n, _)| n == &tab) {
+                self.vim.category_idx = idx;
+                self.vim.recompute_filter();
+            }
+        }
         if let Some(id) = self
             .registry
             .by_id(&module_id)
@@ -764,9 +768,7 @@ impl CommandOverlay {
                     self.vim.filter_query.clear();
                     self.vim.selected = 0;
                     self.reload_active_module_items();
-                    if let Some(id) = self.nav_stack.borrow_mut().pop() {
-                        self.vim.select_by_id(&id);
-                    }
+                    self.restore_nav_frame();
                     self.render(self_rc);
                 } else if is_escape && self.opened_directly {
                     // Opened via keybind: `Esc` dismisses instead of revealing the leader menu
@@ -822,11 +824,8 @@ impl CommandOverlay {
                         self.handle_outcome(outcome, self_rc);
                         // A confirmed action may leave a menu whose subject is gone
                         if self.view_depth(&mod_id) < depth_before {
-                            let back_to = self.nav_stack.borrow_mut().pop();
-                            if let Some(id) = back_to {
-                                self.vim.select_by_id(&id);
-                                self.render(self_rc);
-                            }
+                            self.restore_nav_frame();
+                            self.render(self_rc);
                         }
                         if mod_id == "display" {
                             self.notify_display_changed();
@@ -954,6 +953,7 @@ impl CommandOverlay {
         self_rc: &Rc<RefCell<Self>>,
     ) {
         let depth_before = self.view_depth(mod_id);
+        let category_before = self.vim.category_idx;
         let outcome = if let Some(module) = self.registry.by_id(mod_id) {
             let mut ctx = ModuleContext {
                 config: &self.config,
@@ -963,15 +963,16 @@ impl CommandOverlay {
         } else {
             return;
         };
+        let is_identify = matches!(outcome, ModuleOutcome::IdentifyDisplays);
         self.handle_outcome(outcome, self_rc);
-        if mod_id == "display" {
+        if mod_id == "display" && !is_identify {
             self.notify_display_changed();
         }
-        // Entering a nested view: remember which item we came from for the way back
+        // Entering a nested view: remember which item and tab we came from for the way back
         let depth_after = self.view_depth(mod_id);
         if depth_after > depth_before {
             if let Some(item) = selected_item {
-                self.nav_stack.borrow_mut().push(item.id);
+                self.nav_stack.borrow_mut().push((item.id, category_before));
             }
             // A new menu starts at its top (or at the newest line for a followed log), unfiltered.
             if !self.vim.filter_query.is_empty() {
@@ -992,7 +993,8 @@ impl CommandOverlay {
             };
             self.render(self_rc);
         } else if depth_after < depth_before {
-            self.nav_stack.borrow_mut().pop();
+            self.restore_nav_frame();
+            self.render(self_rc);
         }
     }
 
@@ -1042,6 +1044,35 @@ impl CommandOverlay {
             .and_then(|m| m.breadcrumb_suffix())
             .map(|s| s.split(" › ").count())
             .unwrap_or(0)
+    }
+
+    /// Pops one saved navigation frame and restores both its tab (if tabbed) and item selection.
+    fn restore_nav_frame(&mut self) {
+        if let Some((id, cat)) = self.nav_stack.borrow_mut().pop() {
+            if !self.vim.categories.is_empty() {
+                self.vim.category_idx = cat.min(self.vim.categories.len() - 1);
+                self.vim.recompute_filter();
+            }
+            self.vim.select_by_id(&id);
+        }
+    }
+
+    fn flash_identify_displays(&mut self) {
+        if let Some(app) = self.window.application() {
+            let n = super::display_stage::flash_identify_osd(&app);
+            if n > 0 {
+                self.vim.set_status(
+                    format!(
+                        "Identifying {n} display{}",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    false,
+                );
+            } else {
+                self.vim
+                    .set_status("No Wayland monitors available to identify", true);
+            }
+        }
     }
 
     fn handle_outcome(&mut self, outcome: ModuleOutcome, self_rc: &Rc<RefCell<Self>>) {
@@ -1120,6 +1151,10 @@ impl CommandOverlay {
                 if let Some(m) = msg {
                     self.vim.set_status(m, false);
                 }
+                self.render(self_rc);
+            }
+            ModuleOutcome::IdentifyDisplays => {
+                self.flash_identify_displays();
                 self.render(self_rc);
             }
             ModuleOutcome::ReloadConfig => {
@@ -1515,7 +1550,10 @@ impl CommandOverlay {
                 self.tab_slot.remove(&child);
             }
             self.tab_slot.set_visible(false);
-            if key.kind == BodyKind::Items && self.vim.has_tabs() {
+            if key.kind == BodyKind::Items && self.vim.active_module_id.as_deref() == Some("display")
+            {
+                self.render_display_stage(self_rc);
+            } else if key.kind == BodyKind::Items && self.vim.has_tabs() {
                 self.render_tab_bar(self_rc);
             }
             while let Some(child) = self.content_box.first_child() {
@@ -1566,7 +1604,13 @@ impl CommandOverlay {
                     ModuleViewMode::IconGrid => self.render_icon_grid(self_rc),
                     ModuleViewMode::CompactGrid => self.render_compact_grid(self_rc),
                     ModuleViewMode::ThumbnailGrid => self.render_thumbnail_grid(self_rc),
-                    ModuleViewMode::List => self.render_list_view(self_rc),
+                    ModuleViewMode::List => {
+                        if self.vim.active_module_id.as_deref() == Some("display") {
+                            self.render_display_cards(self_rc);
+                        } else {
+                            self.render_list_view(self_rc);
+                        }
+                    }
                 },
             }
 
@@ -1800,11 +1844,107 @@ impl CommandOverlay {
             self.vim.filter_query.clear();
             self.vim.selected = 0;
             self.reload_active_module_items();
-            if let Some(id) = self.nav_stack.borrow_mut().pop() {
-                self.vim.select_by_id(&id);
-            }
+            self.restore_nav_frame();
         }
         self.render(self_rc);
+    }
+
+    /// Interactive 2D monitor arrangement stage pinned above the Display Settings controls.
+    fn render_display_stage(&self, self_rc: &Rc<RefCell<Self>>) {
+        let monitors = display::list_monitors();
+        if monitors.is_empty() {
+            return;
+        }
+        let selected_name: Option<String> = self
+            .vim
+            .categories
+            .get(self.vim.category_idx)
+            .map(|(n, _)| n.clone())
+            .or_else(|| {
+                self.vim
+                    .visible_item(0)
+                    .and_then(|it| it.meta.get("stage_monitor"))
+                    .cloned()
+            });
+
+        let active_theme_name = self
+            .state
+            .active_theme
+            .as_deref()
+            .unwrap_or(&self.config.theme);
+        let palette = theme::resolve_theme(&self.config, active_theme_name).palette;
+
+        let ov_select = Rc::clone(self_rc);
+        let on_select: Rc<dyn Fn(String)> = Rc::new(move |mon_name: String| {
+            let Ok(mut borrow) = ov_select.try_borrow_mut() else {
+                return;
+            };
+            // If inside a sub-picker (e.g. Resolution), step back to Main first so we switch monitors cleanly.
+            while borrow.view_depth("display") > 0 {
+                let stepped = borrow
+                    .registry
+                    .by_id("display")
+                    .is_some_and(|m| m.go_back());
+                if !stepped {
+                    break;
+                }
+                borrow.nav_stack.borrow_mut().pop();
+                borrow.vim.filter_query.clear();
+                borrow.reload_active_module_items();
+            }
+            if let Some(idx) = borrow
+                .vim
+                .categories
+                .iter()
+                .position(|(n, _)| n == &mon_name)
+            {
+                borrow.vim.category_idx = idx;
+                borrow.vim.selected = 0;
+                borrow.vim.recompute_filter();
+                borrow.body_dirty.set(true);
+            }
+            borrow.render(&ov_select);
+        });
+
+        let ov_commit = Rc::clone(self_rc);
+        let on_commit_positions: Rc<dyn Fn(Vec<(String, i32, i32)>)> =
+            Rc::new(move |positions: Vec<(String, i32, i32)>| {
+                let Ok(mut borrow) = ov_commit.try_borrow_mut() else {
+                    return;
+                };
+                let mons = display::list_monitors();
+                match display::apply_stage_positions(&mons, &positions) {
+                    Ok(msg) => {
+                        borrow.reload_active_module_items();
+                        borrow.vim.set_status(msg, false);
+                        borrow.notify_display_changed();
+                    }
+                    Err(e) => borrow.vim.set_status(e, true),
+                }
+                borrow.render(&ov_commit);
+            });
+
+        let ov_identify = Rc::clone(self_rc);
+        let on_identify: Rc<dyn Fn()> = Rc::new(move || {
+            let Ok(mut borrow) = ov_identify.try_borrow_mut() else {
+                return;
+            };
+            borrow.flash_identify_displays();
+            borrow.render(&ov_identify);
+        });
+
+        let stage = super::display_stage::build_display_stage(
+            &monitors,
+            selected_name.as_deref(),
+            &palette,
+            super::display_stage::StageCallbacks {
+                on_select,
+                on_commit_positions,
+                on_identify,
+            },
+        );
+        self.tab_slot.append(&stage);
+        self.tab_slot.set_visible(true);
     }
 
     /// Category tabs (emoji board): icon chips, with the active category's name and count below.
@@ -2228,115 +2368,80 @@ impl CommandOverlay {
     }
 
     fn render_leader_grid(&self, self_rc: &Rc<RefCell<Self>>) {
-        let grid = gtk4::Grid::new();
-        grid.set_row_spacing(14);
-        grid.set_column_spacing(14);
-        grid.set_column_homogeneous(true);
-        grid.set_margin_top(10);
-        grid.set_margin_bottom(10);
-        grid.set_margin_start(6);
-        grid.set_margin_end(6);
-
         let cols = self.vim_config().leader_columns.max(1) as i32;
+        let last = self.last_module.borrow().clone();
 
-        let module_count = self.registry.all().len();
-        for (idx, module) in self.registry.all().iter().enumerate() {
-            let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
-            card.add_css_class("leader-card");
-            if self.last_module.borrow().as_deref() == Some(module.id()) {
-                card.add_css_class("selected");
+        // One titled grid per section (Find & launch, Connections & devices, …), shortcuts last.
+        let mut sections: Vec<(String, Vec<LeaderCard>)> = self
+            .registry
+            .leader_groups()
+            .into_iter()
+            .map(|(name, modules)| {
+                let cards = modules
+                    .into_iter()
+                    .map(|m| LeaderCard {
+                        key: self
+                            .registry
+                            .key_of(m)
+                            .map(|k| k.to_string())
+                            .unwrap_or_else(|| "·".to_string()),
+                        icon: m.icon().to_string(),
+                        title: m.name().to_string(),
+                        desc: m.description().to_string(),
+                        selected: last.as_deref() == Some(m.id()),
+                        target: LeaderTarget::Module(m.id().to_string()),
+                    })
+                    .collect();
+                (name.to_string(), cards)
+            })
+            .collect();
+        let shortcuts: Vec<LeaderCard> = self
+            .registry
+            .leader_shortcuts()
+            .map(|(key, s)| LeaderCard {
+                key: key.to_string(),
+                icon: "󰌌".to_string(),
+                title: s.label().to_string(),
+                desc: format!(":{}", s.command.trim()),
+                selected: false,
+                target: LeaderTarget::Command(s.command.clone()),
+            })
+            .collect();
+        if !shortcuts.is_empty() {
+            sections.push(("Shortcuts".to_string(), shortcuts));
+        }
+
+        // which-key style: sections flow top-to-bottom into balanced columns of compact rows
+        // (keycap · icon · name · description), so the whole menu fits on one screen.
+        let fit = ((self.content_width.get() + LEADER_GAP) / (LEADER_COL_MIN + LEADER_GAP)).max(1);
+        let cols = cols.min(fit).max(1) as usize;
+        let heights = sections.iter().map(|(_, c)| c.len() + 1).collect();
+        let panel = gtk4::Box::new(gtk4::Orientation::Horizontal, LEADER_GAP);
+        panel.add_css_class("leader-panel");
+        panel.set_homogeneous(true);
+        panel.set_valign(gtk4::Align::Start);
+        panel.set_margin_top(10);
+        panel.set_margin_start(6);
+        panel.set_margin_end(6);
+        let mut sections = sections.into_iter();
+        for count in balance_columns(heights, cols) {
+            let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            column.set_hexpand(true);
+            for (i, (name, cards)) in sections.by_ref().take(count).enumerate() {
+                let heading = gtk4::Label::new(Some(&name.to_uppercase()));
+                heading.add_css_class("leader-section-title");
+                heading.set_xalign(0.0);
+                if i > 0 {
+                    heading.set_margin_top(18);
+                }
+                column.append(&heading);
+                for card in cards {
+                    column.append(&build_leader_card(card, self_rc));
+                }
             }
-            card.set_hexpand(true);
-
-            let key_text = self
-                .registry
-                .key_of(module.as_ref())
-                .map(|k| k.to_string())
-                .unwrap_or_else(|| "·".to_string());
-            let key_lbl = gtk4::Label::new(Some(&key_text));
-            key_lbl.add_css_class("leader-key");
-            key_lbl.set_valign(gtk4::Align::Center);
-            key_lbl.set_halign(gtk4::Align::Center);
-
-            let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            text_col.set_hexpand(true);
-            text_col.set_valign(gtk4::Align::Center);
-            let icon_lbl = gtk4::Label::new(Some(module.icon()));
-            icon_lbl.add_css_class("item-icon");
-            icon_lbl.set_valign(gtk4::Align::Center);
-
-            let title_lbl = gtk4::Label::new(Some(module.name()));
-            title_lbl.add_css_class("leader-title");
-            title_lbl.set_xalign(0.0);
-
-            let desc_lbl = gtk4::Label::new(Some(module.description()));
-            desc_lbl.add_css_class("leader-desc");
-            desc_lbl.set_xalign(0.0);
-            desc_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-
-            text_col.append(&title_lbl);
-            text_col.append(&desc_lbl);
-
-            card.append(&key_lbl);
-            card.append(&icon_lbl);
-            card.append(&text_col);
-
-            let click = gtk4::GestureClick::new();
-            let mod_id = module.id().to_string();
-            let ov = Rc::clone(self_rc);
-            click.connect_released(move |_, _, _, _| {
-                ov.borrow_mut().open_module(&mod_id, false, &ov);
-            });
-            card.add_controller(click);
-
-            let col = (idx as i32) % cols;
-            let row = (idx as i32) / cols;
-            grid.attach(&card, col, row, 1, 1);
+            panel.append(&column);
         }
-
-        // Shortcuts with a leader key follow the modules.
-        for (n, (key, shortcut)) in self.registry.leader_shortcuts().enumerate() {
-            let idx = (module_count + n) as i32;
-            let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
-            card.add_css_class("leader-card");
-            card.set_hexpand(true);
-
-            let key_lbl = gtk4::Label::new(Some(&key.to_string()));
-            key_lbl.add_css_class("leader-key");
-            key_lbl.set_valign(gtk4::Align::Center);
-            key_lbl.set_halign(gtk4::Align::Center);
-            let icon_lbl = gtk4::Label::new(Some("󰌌"));
-            icon_lbl.add_css_class("item-icon");
-            icon_lbl.set_valign(gtk4::Align::Center);
-
-            let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            text_col.set_hexpand(true);
-            text_col.set_valign(gtk4::Align::Center);
-            let title_lbl = gtk4::Label::new(Some(shortcut.label()));
-            title_lbl.add_css_class("leader-title");
-            title_lbl.set_xalign(0.0);
-            let desc_lbl = gtk4::Label::new(Some(&format!(":{}", shortcut.command.trim())));
-            desc_lbl.add_css_class("leader-desc");
-            desc_lbl.set_xalign(0.0);
-            desc_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            text_col.append(&title_lbl);
-            text_col.append(&desc_lbl);
-
-            card.append(&key_lbl);
-            card.append(&icon_lbl);
-            card.append(&text_col);
-
-            let click = gtk4::GestureClick::new();
-            let command = shortcut.command.clone();
-            let ov = Rc::clone(self_rc);
-            click.connect_released(move |_, _, _, _| {
-                ov.borrow_mut().execute_ex_raw(&command, &ov);
-            });
-            card.add_controller(click);
-            grid.attach(&card, idx % cols, idx / cols, 1, 1);
-        }
-
-        self.content_box.append(&grid);
+        self.content_box.append(&panel);
     }
 
     fn render_icon_grid(&self, self_rc: &Rc<RefCell<Self>>) {
@@ -2423,6 +2528,9 @@ impl CommandOverlay {
                 tile.add_css_class("selected");
             }
             tile.set_hexpand(true);
+            // The name is pushed to the bottom with vexpand; stop that from stretching the grid row.
+            tile.set_vexpand(false);
+            tile.set_valign(gtk4::Align::Start);
             tile.set_halign(gtk4::Align::Fill);
             tile.set_valign(gtk4::Align::Fill);
 
@@ -2608,6 +2716,103 @@ impl CommandOverlay {
             });
             row.add_controller(click);
             self.content_box.append(&row);
+            self.item_widgets.borrow_mut().push(row.upcast());
+        }
+    }
+
+    /// Renders Display Settings with every section grouped into a framed card matching the
+    /// interactive Display Stage above, while preserving linear Vim list navigation.
+    fn render_display_cards(&self, self_rc: &Rc<RefCell<Self>>) {
+        let sectioned = self.vim.filter_query.trim().is_empty();
+        let numbered = self.vim_config().relative_numbers && !self.vim.auto_filter;
+        let selected = self
+            .vim
+            .selected
+            .min(self.vim.filtered_len().saturating_sub(1));
+
+        let mut active_card: Option<(Option<String>, gtk4::Box, usize)> = None;
+
+        for pos in 0..self.vim.filtered_len() {
+            let Some(item) = self.vim.visible_item(pos) else {
+                continue;
+            };
+            let is_selected = pos == self.vim.selected;
+
+            let section_key: Option<String> = if sectioned {
+                item.meta.get("section").cloned()
+            } else {
+                Some("Matching settings".to_string())
+            };
+
+            let need_new_card = match &active_card {
+                None => true,
+                Some((cur_key, _, _)) => cur_key != &section_key,
+            };
+
+            if need_new_card {
+                let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                card.add_css_class("display-section-card");
+                if section_key.is_none() {
+                    card.add_css_class("compact");
+                }
+                if pos == 0 {
+                    card.add_css_class("first");
+                }
+
+                if let Some(title) = &section_key {
+                    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                    header.add_css_class("display-card-header");
+
+                    let ico = gtk4::Label::new(Some(display_section_icon(title)));
+                    ico.add_css_class("display-card-icon");
+                    header.append(&ico);
+
+                    let heading = gtk4::Label::new(Some(title));
+                    heading.add_css_class("display-card-title");
+                    heading.set_xalign(0.0);
+                    heading.set_hexpand(true);
+                    header.append(&heading);
+
+                    card.append(&header);
+                }
+
+                let rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                rows_box.add_css_class("display-card-rows");
+                card.append(&rows_box);
+
+                self.content_box.append(&card);
+                active_card = Some((section_key, rows_box, 0));
+            }
+
+            let row = build_list_row(item, is_selected, true);
+            row.add_css_class("display-card-row");
+            if numbered {
+                let lbl = gtk4::Label::new(None);
+                lbl.add_css_class("line-number");
+                lbl.set_xalign(1.0);
+                lbl.set_valign(gtk4::Align::Center);
+                set_line_number(&lbl, pos, selected);
+                row.prepend(&lbl);
+                self.line_numbers.borrow_mut().push(lbl);
+            }
+            let click = gtk4::GestureClick::new();
+            let ov = Rc::clone(self_rc);
+            click.connect_released(move |_, _, _, _| {
+                let mut borrow = ov.borrow_mut();
+                borrow.vim.selected = pos;
+                borrow.trigger_module_action(ItemAction::Select, &ov);
+            });
+            row.add_controller(click);
+
+            if let Some((_, rows_box, count)) = active_card.as_mut() {
+                if *count > 0 {
+                    let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+                    sep.add_css_class("display-card-sep");
+                    rows_box.append(&sep);
+                }
+                rows_box.append(&row);
+                *count += 1;
+            }
             self.item_widgets.borrow_mut().push(row.upcast());
         }
     }
@@ -2855,12 +3060,8 @@ fn build_palette_preview(palette: &str) -> gtk4::DrawingArea {
     area
 }
 
-/// Width of the centered content column inside the full-screen overlay,
-/// clamped so it never overflows smaller monitors.
-/// Smallest automatic content width; also what small and laptop screens get.
+/// Default width of the content column (every view uses the same width).
 const AUTO_MIN_CONTENT_WIDTH: i32 = 1120;
-/// Share of a wide monitor the automatic content column grows into.
-const AUTO_CONTENT_FRACTION: f64 = 0.62;
 /// Target width of one launcher tile including its gap (1120px → 8 columns).
 const APP_TILE_SLOT: i32 = 140;
 
@@ -2872,13 +3073,14 @@ fn compute_content_width(configured: i32) -> i32 {
             AUTO_MIN_CONTENT_WIDTH
         };
     };
+    // One fixed width (`overlay_width`, else 1120px); only a narrower monitor shrinks it.
     let fit = (mon_w - 80).max(480);
-    if configured > 0 {
-        configured.max(480).min(fit)
+    let width = if configured > 0 {
+        configured.max(480)
     } else {
-        let auto = (mon_w as f64 * AUTO_CONTENT_FRACTION).round() as i32;
-        auto.max(AUTO_MIN_CONTENT_WIDTH).min(fit)
-    }
+        AUTO_MIN_CONTENT_WIDTH
+    };
+    width.min(fit)
 }
 
 /// Launcher columns that fit `content_w` (one per ~140px, 4–16).
@@ -3100,6 +3302,27 @@ fn set_line_number(lbl: &gtk4::Label, pos: usize, sel: usize) {
     }
 }
 
+/// Nerd Font glyph for each Display Settings section card header.
+fn display_section_icon(title: &str) -> &'static str {
+    if title.starts_with("Refresh") {
+        "󰓅"
+    } else if title.starts_with("Place relative") {
+        "󰍺"
+    } else {
+        match title {
+            "Picture" | "Resolutions" => "󰍹",
+            "Scale" => "󰍉",
+            "Arrangement" | "Multi-monitor presets" | "Mirror another screen" => "󰍺",
+            "Screen & sync" | "Backlight presets" => "󰃠",
+            "Power & actions" => "󰐥",
+            "Status" => "󰋼",
+            "Standard" | "Flipped" => "󰑵",
+            "Matching settings" => "󰍉",
+            _ => "󰒓",
+        }
+    }
+}
+
 /// `tint_icon` colours the icon chip from the badge state (on/connected = green, off/muted = red).
 /// Off for lists where badge colours mean categories rather than state (ex completions).
 fn build_list_row(item: &ModuleItem, selected: bool, tint_icon: bool) -> gtk4::Box {
@@ -3175,6 +3398,17 @@ fn build_list_row(item: &ModuleItem, selected: bool, tint_icon: bool) -> gtk4::B
         center.append(&track);
     }
 
+    if let Some(graph) = &item.graph {
+        let area = gtk4::DrawingArea::new();
+        area.add_css_class("item-graph");
+        area.set_hexpand(true);
+        area.set_content_height(if graph.bars { 24 } else { 36 });
+        area.set_margin_top(2);
+        let graph = graph.clone();
+        area.set_draw_func(move |area, cr, w, h| draw_graph(area, cr, w, h, &graph));
+        center.append(&area);
+    }
+
     row.append(&center);
 
     // Right status badge
@@ -3224,5 +3458,215 @@ fn translate_gdk_key(key: gdk::Key, mods: gdk::ModifierType) -> Option<KeyInput>
             .to_unicode()
             .filter(|c| !c.is_control())
             .map(KeyInput::Char),
+    }
+}
+
+/// What a leader-menu card opens.
+enum LeaderTarget {
+    Module(String),
+    /// A shortcut's `:` command.
+    Command(String),
+}
+
+struct LeaderCard {
+    key: String,
+    icon: String,
+    title: String,
+    desc: String,
+    selected: bool,
+    target: LeaderTarget,
+}
+
+/// Narrowest leader-menu column; fewer columns are shown when the overlay is too narrow.
+const LEADER_COL_MIN: i32 = 300;
+const LEADER_GAP: i32 = 28;
+
+/// One which-key row: the key as a keycap, the module icon, its name and a one-line
+/// description (the full text is the tooltip).
+fn build_leader_card(card: LeaderCard, self_rc: &Rc<RefCell<CommandOverlay>>) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    row.add_css_class("leader-row");
+    if card.selected {
+        row.add_css_class("selected");
+    }
+    row.set_tooltip_text(Some(&card.desc));
+
+    let key = gtk4::Label::new(Some(&card.key));
+    key.add_css_class("leader-key");
+    key.set_valign(gtk4::Align::Center);
+    row.append(&key);
+
+    let icon = gtk4::Label::new(Some(&card.icon));
+    icon.add_css_class("leader-row-icon");
+    icon.set_valign(gtk4::Align::Center);
+    row.append(&icon);
+
+    let text = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+    text.set_valign(gtk4::Align::Center);
+    text.set_hexpand(true);
+    let name = gtk4::Label::new(Some(&card.title));
+    name.add_css_class("leader-title");
+    name.set_xalign(0.0);
+    name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    name.set_max_width_chars(1);
+    text.append(&name);
+    let desc = gtk4::Label::new(Some(&card.desc));
+    desc.add_css_class("leader-desc");
+    desc.set_xalign(0.0);
+    desc.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    // Never wider than the column: long descriptions end in "…".
+    desc.set_max_width_chars(1);
+    text.append(&desc);
+    row.append(&text);
+
+    let click = gtk4::GestureClick::new();
+    let ov = Rc::clone(self_rc);
+    click.connect_released(move |_, _, _, _| match &card.target {
+        LeaderTarget::Module(id) => ov.borrow_mut().open_module(id, false, &ov),
+        LeaderTarget::Command(cmd) => ov.borrow_mut().execute_ex_raw(cmd, &ov),
+    });
+    row.add_controller(click);
+    row
+}
+
+/// Draws a row's chart in the row's text colour (so it follows the theme and the selection):
+/// a filled area over time with extra series as lines, or one bar per value.
+fn draw_graph(
+    area: &gtk4::DrawingArea,
+    cr: &gtk4::cairo::Context,
+    w: i32,
+    h: i32,
+    graph: &crate::modules::Graph,
+) {
+    let c = area.color();
+    let (r, g, b) = (
+        f64::from(c.red()),
+        f64::from(c.green()),
+        f64::from(c.blue()),
+    );
+    let (w, h) = (f64::from(w), f64::from(h));
+    let top = graph.top();
+    let y_of = |v: f64| h - 1.0 - (v / top).clamp(0.0, 1.0) * (h - 2.0);
+
+    if graph.bars {
+        let values = graph.series.first().map(Vec::as_slice).unwrap_or(&[]);
+        let n = values.len().max(1) as f64;
+        let gap = if n > 24.0 { 1.0 } else { 2.0 };
+        let bar_w = ((w - gap * (n - 1.0)) / n).max(1.0);
+        for (i, v) in values.iter().enumerate() {
+            let x = i as f64 * (bar_w + gap);
+            cr.set_source_rgba(r, g, b, 0.14);
+            cr.rectangle(x, 0.0, bar_w, h);
+            let _ = cr.fill();
+            let y = y_of(*v);
+            cr.set_source_rgba(r, g, b, 0.85);
+            cr.rectangle(x, y, bar_w, h - y);
+            let _ = cr.fill();
+        }
+        return;
+    }
+
+    // Baseline.
+    cr.set_source_rgba(r, g, b, 0.12);
+    cr.set_line_width(1.0);
+    cr.move_to(0.0, h - 0.5);
+    cr.line_to(w, h - 0.5);
+    let _ = cr.stroke();
+
+    let slots = graph.capacity.max(2) as f64 - 1.0;
+    for (si, series) in graph.series.iter().enumerate() {
+        if series.len() < 2 {
+            continue;
+        }
+        // The newest value sits at the right edge; a short history starts part-way in.
+        let offset = (graph.capacity.max(series.len()) - series.len()) as f64;
+        let point = |i: usize| ((offset + i as f64) / slots * w, y_of(series[i]));
+        cr.new_path();
+        let (x0, y0) = point(0);
+        cr.move_to(x0, y0);
+        for i in 1..series.len() {
+            let (x, y) = point(i);
+            cr.line_to(x, y);
+        }
+        if si == 0 {
+            let path = cr.copy_path();
+            let (xl, _) = point(series.len() - 1);
+            cr.line_to(xl, h);
+            cr.line_to(x0, h);
+            cr.close_path();
+            cr.set_source_rgba(r, g, b, 0.26);
+            let _ = cr.fill();
+            if let Ok(path) = path {
+                cr.append_path(&path);
+            }
+            cr.set_source_rgba(r, g, b, 0.95);
+            cr.set_line_width(1.5);
+            cr.set_dash(&[], 0.0);
+        } else {
+            cr.set_source_rgba(r, g, b, 0.55);
+            cr.set_line_width(1.2);
+            cr.set_dash(&[3.0, 3.0], 0.0);
+        }
+        let _ = cr.stroke();
+    }
+    cr.set_dash(&[], 0.0);
+}
+
+/// Splits sections (by height, in order) into at most `cols` contiguous columns so the
+/// tallest column is as short as possible. Returns how many sections go in each column.
+fn balance_columns(heights: Vec<usize>, cols: usize) -> Vec<usize> {
+    let cols = cols.clamp(1, heights.len().max(1));
+    let fits = |limit: usize| {
+        let (mut used, mut n) = (0, 1);
+        for &h in &heights {
+            if h > limit {
+                return false;
+            }
+            if used + h > limit {
+                n += 1;
+                used = 0;
+            }
+            used += h;
+        }
+        n <= cols
+    };
+    let mut limit = heights.iter().copied().max().unwrap_or(0);
+    while !fits(limit) {
+        limit += 1;
+    }
+    let mut out = Vec::new();
+    let (mut used, mut count) = (0, 0);
+    for (i, &h) in heights.iter().enumerate() {
+        // Start a new column when this one is full, or when every remaining section is
+        // needed to give each remaining column one.
+        let left_cols = cols - out.len() - 1;
+        let left_secs = heights.len() - i;
+        if count > 0 && (used + h > limit || left_secs <= left_cols) {
+            out.push(count);
+            used = 0;
+            count = 0;
+        }
+        used += h;
+        count += 1;
+    }
+    if count > 0 {
+        out.push(count);
+    }
+    out
+}
+
+#[cfg(test)]
+mod leader_tests {
+    use super::balance_columns;
+
+    #[test]
+    fn sections_balance_across_columns() {
+        // Find 4, Connections 4, System 4, Development 3, Look 2, Session 2 (+1 heading each)
+        assert_eq!(balance_columns(vec![5, 5, 5, 4, 3, 3], 3), vec![2, 2, 2]);
+        assert_eq!(balance_columns(vec![5, 5, 5, 4, 3, 3], 2), vec![3, 3]);
+        assert_eq!(balance_columns(vec![5, 5, 5, 4, 3, 3], 1), vec![6]);
+        // More columns than sections: one section each.
+        assert_eq!(balance_columns(vec![5, 3], 4), vec![1, 1]);
+        assert_eq!(balance_columns(vec![], 3), Vec::<usize>::new());
     }
 }

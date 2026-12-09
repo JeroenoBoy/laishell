@@ -446,6 +446,24 @@ impl NixModule {
             items.extend(text_rows("desc", &desc, "󰦨", "Description", 88));
         }
 
+        items.push(
+            action(
+                "nix-shell",
+                "Open nix-shell",
+                &format!("{} · s", Self::shell_command(p)),
+                "󱄅",
+            )
+            .with_meta("cmd", Self::shell_command(p)),
+        );
+        items.push(
+            action(
+                "copy-name",
+                "Copy package name",
+                &format!("{} · y", p.attr),
+                "󰆏",
+            )
+            .with_meta("copy", p.attr.clone()),
+        );
         let run_target = p
             .main_program
             .clone()
@@ -474,7 +492,7 @@ impl NixModule {
                 action(
                     "web",
                     "Open on search.nixos.org",
-                    "Full details in the browser",
+                    "Full details in the browser · Space",
                     "󰖟",
                 )
                 .with_meta(
@@ -613,6 +631,54 @@ impl NixModule {
             .with_meta("url", nix::web_url("flakes", &r.channel, &f.name, None)),
         );
         items
+    }
+
+    /// The package a key acts on: the selected result row, or the package page being shown.
+    fn package_for(&self, item: &ModuleItem) -> Option<Package> {
+        let (flake, idx) = match self.view() {
+            View::Package { flake, idx } => (flake, idx),
+            View::Results if item.meta.get("view").map(String::as_str) == Some("package") => (
+                item.meta.get("flake_item").map(String::as_str) == Some("1"),
+                item.meta.get("idx")?.parse().ok()?,
+            ),
+            _ => return None,
+        };
+        let r = self.shared.results.lock().ok()?;
+        let list = if flake {
+            &r.flake_packages
+        } else {
+            &r.packages
+        };
+        list.get(idx).cloned()
+    }
+
+    /// `nix-shell -p <attr>` for nixpkgs; `nix shell <flake>#<attr>` for flake packages.
+    fn shell_command(p: &Package) -> String {
+        match &p.flake {
+            Some(f) => format!(
+                "nix shell {}",
+                shell_quote(&format!("{}#{}", f.url, p.attr))
+            ),
+            None => format!("nix-shell -p {}", shell_quote(&p.attr)),
+        }
+    }
+
+    /// `s`: a terminal in a shell with the package.
+    fn open_shell(&self, p: &Package, config: &Config) -> ModuleOutcome {
+        let cmd = Self::shell_command(p);
+        match open_in_terminal(&config.terminal, &cmd, &cmd) {
+            Ok(()) => ModuleOutcome::Close(Some(format!("Opening {cmd}"))),
+            Err(e) => ModuleOutcome::Error(e),
+        }
+    }
+
+    /// The package's page on search.nixos.org (nixpkgs only).
+    fn package_url(&self, p: &Package) -> Option<String> {
+        if p.flake.is_some() {
+            return None;
+        }
+        let channel = self.shared.results.lock().ok()?.channel.clone();
+        Some(nix::web_url("packages", &channel, &p.attr, Some(&p.attr)))
     }
 
     fn open_url(url: &str) -> ModuleOutcome {
@@ -856,8 +922,16 @@ impl CommandModule for NixModule {
                 ("Tab", "packages / options / flakes"),
                 ("/", "filter"),
                 ("Enter", "details"),
-                ("Ctrl-y", "copy name"),
-                ("Space", "open in browser"),
+                ("y", "copy name"),
+                ("Space", "browser"),
+                ("s", "nix-shell"),
+                ("Esc", "back"),
+            ],
+            View::Package { .. } => vec![
+                ("Enter", "copy / open / run"),
+                ("y", "copy name"),
+                ("Space", "browser"),
+                ("s", "nix-shell"),
                 ("Esc", "back"),
             ],
             _ => vec![
@@ -918,6 +992,32 @@ impl CommandModule for NixModule {
                 }
                 _ => ModuleOutcome::Stay(None),
             };
+        }
+
+        // Package shortcuts on a result row and on a package's page:
+        // y copies the name, Space opens it in the browser, s opens a nix-shell with it.
+        if let Some(p) = self.package_for(item) {
+            match action {
+                ItemAction::Copy => {
+                    return ModuleOutcome::CopyToClipboard {
+                        message: format!("Copied {}", p.attr),
+                        text: p.attr,
+                    }
+                }
+                ItemAction::Shell => return self.open_shell(&p, ctx.config),
+                ItemAction::Toggle if matches!(self.view(), View::Package { .. }) => {
+                    return match self.package_url(&p) {
+                        Some(url) => Self::open_url(&url),
+                        None => ModuleOutcome::Stay(Some(
+                            "Flake packages have no search.nixos.org page".to_string(),
+                        )),
+                    };
+                }
+                _ => {}
+            }
+        } else if action == ItemAction::Copy {
+            // Options and flakes: y copies like Ctrl-y.
+            return self.activate(Some(item), ItemAction::Increment, ctx);
         }
 
         match action {
@@ -1027,6 +1127,29 @@ impl CommandModule for NixModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_uses_nix_shell_for_nixpkgs_and_nix_shell_for_flakes() {
+        let p = Package {
+            attr: "ripgrep".into(),
+            ..Package::default()
+        };
+        assert_eq!(NixModule::shell_command(&p), "nix-shell -p ripgrep");
+        let f = Package {
+            attr: "hyprland".into(),
+            flake: Some(nix::FlakeRef {
+                name: "hyprland".into(),
+                description: String::new(),
+                url: "github:hyprwm/hyprland".into(),
+                web: None,
+            }),
+            ..Package::default()
+        };
+        assert_eq!(
+            NixModule::shell_command(&f),
+            "nix shell 'github:hyprwm/hyprland#hyprland'"
+        );
+    }
 
     #[test]
     fn long_text_wraps_into_rows() {
