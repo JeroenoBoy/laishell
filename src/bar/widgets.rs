@@ -1,6 +1,6 @@
 use crate::config::{Config, CustomBarWidgetConfig, RuntimeState};
 use crate::ipc::IpcRequest;
-use crate::system::{audio, bluetooth, display, hyprland, stats, wifi};
+use crate::system::{audio, bluetooth, clock, display, hyprland, stats, wifi};
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -295,6 +295,7 @@ pub fn build_widget_by_name(
         "bluetooth" | "bt" => Some(build_bluetooth(ctx.action_tx.clone())),
         "audio" | "volume" => Some(build_audio(ctx.action_tx.clone())),
         "wallpaper" => Some(build_wallpaper(ctx.action_tx.clone())),
+        "timer" | "stopwatch" | "timers" => Some(build_timer(ctx)),
         "separator" | "sep" => {
             let lbl = gtk4::Label::new(Some("│"));
             lbl.add_css_class("bar-separator");
@@ -388,6 +389,91 @@ fn build_clock(format: String) -> gtk4::Widget {
     label.upcast()
 }
 
+/// Running timers and the stopwatch; hidden while neither is in use. Click opens the module.
+fn build_timer(ctx: &BarWidgetContext) -> gtk4::Widget {
+    clock::set_config(&ctx.config.clock);
+    let label = gtk4::Label::new(None);
+    label.add_css_class("bar-pill");
+    let btn = make_clickable_pill(
+        &label,
+        ctx.action_tx.clone(),
+        BarAction::OpenModule("clock".to_string()),
+    );
+
+    let update = {
+        let btn = btn.downgrade();
+        let label = label.downgrade();
+        move || {
+            let (Some(btn), Some(label)) = (btn.upgrade(), label.upgrade()) else {
+                return glib::ControlFlow::Break;
+            };
+            let (text, tooltip, alert) = timer_widget_text();
+            btn.set_visible(!text.is_empty());
+            label.set_text(&text);
+            label.set_tooltip_text(tooltip.as_deref());
+            set_css_class(&label, "timer-done", alert);
+            glib::ControlFlow::Continue
+        }
+    };
+    update();
+    glib::timeout_add_local(Duration::from_millis(500), update);
+    btn.upcast()
+}
+
+/// The soonest running timer (`+N` more), a rung timer, and/or the running stopwatch.
+fn timer_widget_text() -> (String, Option<String>, bool) {
+    let timers = clock::timers();
+    let mut parts = Vec::new();
+    let mut tips = Vec::new();
+    let mut alert = false;
+
+    let mut running: Vec<_> = timers
+        .iter()
+        .filter(|t| t.state() == clock::TimerState::Running)
+        .collect();
+    running.sort_by_key(|t| t.remaining());
+    if let Some(first) = running.first() {
+        let more = if running.len() > 1 {
+            format!(" +{}", running.len() - 1)
+        } else {
+            String::new()
+        };
+        parts.push(format!("󰔛 {}{more}", clock::format_hms(first.remaining())));
+    } else if let Some(done) = timers.iter().find(|t| t.done) {
+        parts.push(format!("󰀠 {}", done.name()));
+        alert = true;
+    } else if let Some(paused) = timers
+        .iter()
+        .find(|t| t.state() == clock::TimerState::Paused)
+    {
+        parts.push(format!("󰏤 {}", clock::format_hms(paused.remaining())));
+    }
+    for t in &timers {
+        let state = match t.state() {
+            clock::TimerState::Running => clock::format_hms(t.remaining()),
+            clock::TimerState::Paused => format!("{} (paused)", clock::format_hms(t.remaining())),
+            clock::TimerState::Done => "done".to_string(),
+        };
+        tips.push(format!("{}: {state}", t.name()));
+    }
+
+    let sw = clock::stopwatch();
+    if sw.running() {
+        parts.push(format!(
+            "󱎫 {}",
+            clock::format_stopwatch(sw.elapsed(), false)
+        ));
+    }
+    if !sw.elapsed().is_zero() {
+        tips.push(format!(
+            "Stopwatch: {}{}",
+            clock::format_stopwatch(sw.elapsed(), true),
+            if sw.running() { "" } else { " (paused)" }
+        ));
+    }
+    let tooltip = (!tips.is_empty()).then(|| tips.join("\n"));
+    (parts.join("  "), tooltip, alert)
+}
 fn build_cpu() -> gtk4::Widget {
     let label = gtk4::Label::new(Some("  --%"));
     label.add_css_class("bar-pill");

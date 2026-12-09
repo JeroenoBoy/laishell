@@ -35,6 +35,8 @@ pub struct Config {
     pub polkit: PolkitConfig,
     /// Auto lock, screen-off and suspend after inactivity (replaces hypridle).
     pub idle: IdleConfig,
+    /// Clock, timers & stopwatch module (`k`) and the `timer` bar widget.
+    pub clock: ClockConfig,
     /// User-defined or overridden theme palettes.
     pub themes: HashMap<String, ThemePalette>,
     /// User-defined extensible command-mode modules.
@@ -56,6 +58,7 @@ impl Default for Config {
             lock: LockConfig::default(),
             polkit: PolkitConfig::default(),
             idle: IdleConfig::default(),
+            clock: ClockConfig::default(),
             themes: HashMap::new(),
             custom_modules: Vec::new(),
         }
@@ -803,6 +806,35 @@ impl Default for PolkitConfig {
         Self {
             enabled: true,
             show_details: true,
+        }
+    }
+}
+
+/// Clock, timers & stopwatch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClockConfig {
+    /// `strftime` format of the big clock in the module (e.g. `"%I:%M:%S %p"` for 12-hour).
+    pub time_format: String,
+    /// Quick-start timers listed under "New timer" (`5m`, `1h30m`, `25m focus`, …).
+    pub timer_presets: Vec<String>,
+    /// Send a desktop notification (`notify-send`) when a timer is done.
+    pub notify: bool,
+    /// Sound played when a timer is done (`pw-play`, falling back to `paplay`).
+    /// Unset = the freedesktop alarm sound if installed; `""` = silent.
+    pub sound: Option<String>,
+    /// Shell command run when a timer is done; `{label}` is replaced by the timer's name (quoted).
+    pub on_timer_done: Option<String>,
+}
+
+impl Default for ClockConfig {
+    fn default() -> Self {
+        Self {
+            time_format: "%H:%M:%S".to_string(),
+            timer_presets: vec!["1m".into(), "5m".into(), "10m".into(), "25m".into()],
+            notify: true,
+            sound: None,
+            on_timer_done: None,
         }
     }
 }

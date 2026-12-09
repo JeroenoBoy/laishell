@@ -176,6 +176,14 @@ idle:
   respect_inhibitors: true  # don't count idle time while a video plays
   keep_awake: false         # pause all of the above
 
+# Clock, timers & stopwatch (`k`, `:timer 25m focus`, `:sw`) and the `timer` bar widget
+clock:
+  time_format: "%H:%M:%S"   # big clock in the module ("%I:%M:%S %p" for 12-hour)
+  timer_presets: ["1m", "5m", "10m", "25m"]
+  notify: true              # notify-send when a timer is done
+  # sound: "~/sounds/ding.oga"   # unset = freedesktop alarm sound, "" = silent
+  # on_timer_done: "hyprctl notify 1 5000 0 {label}"
+
 # Define custom themes (in addition to built-in: laios, catppuccin-mocha,
 # tokyo-night, nord, rose-pine, gruvbox-dark, kanagawa):
 themes:

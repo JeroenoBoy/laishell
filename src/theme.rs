@@ -464,6 +464,10 @@ window, .laishell-root {{
     background-color: {surface_soft};
 }}
 
+.bar-pill.timer-done {{
+    color: {warning};
+}}
+
 .bar-button,
 .bar-button:hover,
 .bar-button:active,

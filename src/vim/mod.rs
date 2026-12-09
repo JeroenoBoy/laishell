@@ -1280,6 +1280,14 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             module: "containers".to_string(),
             args: format!("{} {arg}", docker_tool(v).unwrap_or("docker")),
         },
+        "timer" | "countdown" if !arg.is_empty() => ExCommand::ModuleCommand {
+            module: "clock".to_string(),
+            args: format!("timer {arg}"),
+        },
+        "sw" | "stopwatch" if !arg.is_empty() => ExCommand::ModuleCommand {
+            module: "clock".to_string(),
+            args: format!("stopwatch {arg}"),
+        },
         "fw" | "windows" | "window" | "win" if !arg.is_empty() => {
             ExCommand::FindWindow(arg.to_string())
         }
@@ -1461,6 +1469,18 @@ pub fn ex_command_completions(
             ":wall <random | toggle | name>",
             "Set wallpaper, randomize, or toggle animation mode",
             "󰸉",
+        ),
+        (
+            "timer ",
+            ":timer <5m | 1h30m | 10:00> [name]",
+            "Start a countdown timer (rings with a notification)",
+            "󰔛",
+        ),
+        (
+            "sw ",
+            ":sw <start | stop | lap | reset>  (:stopwatch)",
+            "Control the stopwatch",
+            "󱎫",
         ),
         (
             "docker ",
@@ -1836,6 +1856,39 @@ fn complete_arguments(
                     description: "Apply color theme immediately".to_string(),
                     icon: "󰏘".to_string(),
                     category: "Theme".to_string(),
+                });
+            }
+        }
+        "timer" | "countdown" => {
+            for (val, desc) in [
+                ("5m", "Start a 5 minute timer"),
+                ("10m", "Start a 10 minute timer"),
+                ("25m focus", "Start a 25 minute timer named “focus”"),
+                ("1h", "Start a one hour timer"),
+                ("clear", "Remove finished timers"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰔛".to_string(),
+                    category: "Timer".to_string(),
+                });
+            }
+        }
+        "sw" | "stopwatch" => {
+            for (val, desc) in [
+                ("start", "Start or resume the stopwatch"),
+                ("stop", "Pause the stopwatch"),
+                ("lap", "Record a lap"),
+                ("reset", "Reset the stopwatch and its laps"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󱎫".to_string(),
+                    category: "Stopwatch".to_string(),
                 });
             }
         }
@@ -2434,6 +2487,33 @@ mod tests {
         let s2 = fuzzy_score("kit", "Toolkit Inspector").unwrap();
         assert!(s1 > s2);
         assert!(fuzzy_score("zzz", "Kitty").is_none());
+    }
+
+    #[test]
+    fn timer_and_stopwatch_commands_go_to_the_clock_module() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(
+            parse_ex_command(":timer 25m focus", &reg),
+            ExCommand::ModuleCommand {
+                module: "clock".into(),
+                args: "timer 25m focus".into()
+            }
+        );
+        assert_eq!(
+            parse_ex_command("sw lap", &reg),
+            ExCommand::ModuleCommand {
+                module: "clock".into(),
+                args: "stopwatch lap".into()
+            }
+        );
+        assert_eq!(
+            parse_ex_command("timer", &reg),
+            ExCommand::OpenModule("clock".into())
+        );
+        assert_eq!(
+            parse_ex_command("k", &reg),
+            ExCommand::OpenModule("clock".into())
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod apps;
 pub mod audio;
 pub mod bluetooth;
+pub mod clock;
 pub mod custom;
 pub mod display;
 pub mod docker;
@@ -325,7 +326,7 @@ impl ModuleRegistry {
     pub fn from_config(config: &Config) -> Self {
         let mut reg = Self::empty();
         reg.register(Box::new(apps::AppsModule));
-        reg.register(Box::new(wifi::WifiModule));
+        reg.register(Box::new(wifi::WifiModule::default()));
         reg.register(Box::new(bluetooth::BluetoothModule));
         reg.register(Box::new(audio::AudioModule::new()));
         reg.register(Box::new(display::DisplayModule::new()));
@@ -336,6 +337,7 @@ impl ModuleRegistry {
         reg.register(Box::new(windows::WindowsModule));
         reg.register(Box::new(docker::DockerModule::new()));
         reg.register(Box::new(layout::LayoutModule::new()));
+        reg.register(Box::new(clock::ClockModule));
         reg.register(Box::new(lock::LockModule));
         reg.register(Box::new(power::PowerModule));
 

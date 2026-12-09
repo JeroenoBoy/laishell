@@ -7,10 +7,10 @@
 //! privileged helper (setuid binary or, on polkit ≥ 126, the socket-activated service).
 
 use crate::config::PolkitConfig;
+use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib::{self, translate::from_glib_full};
 use gtk4::prelude::*;
-use gtk4::gdk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -50,8 +50,10 @@ mod ffi {
 
     #[link(name = "polkit-agent-1")]
     extern "C" {
-        pub fn polkit_agent_session_new(identity: *mut GObject, cookie: *const c_char)
-            -> *mut GObject;
+        pub fn polkit_agent_session_new(
+            identity: *mut GObject,
+            cookie: *const c_char,
+        ) -> *mut GObject;
         pub fn polkit_agent_session_initiate(session: *mut GObject);
         pub fn polkit_agent_session_response(session: *mut GObject, response: *const c_char);
         pub fn polkit_agent_session_cancel(session: *mut GObject);
@@ -90,12 +92,20 @@ impl Identity {
         let (name, gecos) = unsafe {
             (
                 cstr((*pw).pw_name),
-                cstr((*pw).pw_gecos).split(',').next().unwrap_or("").to_string(),
+                cstr((*pw).pw_gecos)
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .to_string(),
             )
         };
         Some(Self {
             uid,
-            display: if gecos.trim().is_empty() { name.clone() } else { gecos },
+            display: if gecos.trim().is_empty() {
+                name.clone()
+            } else {
+                gecos
+            },
             name,
         })
     }
@@ -359,7 +369,8 @@ impl PolkitAgent {
             return;
         };
         let session: glib::Object = unsafe {
-            let ident: glib::Object = from_glib_full(ffi::polkit_unix_user_new(identity.uid as c_int));
+            let ident: glib::Object =
+                from_glib_full(ffi::polkit_unix_user_new(identity.uid as c_int));
             from_glib_full(ffi::polkit_agent_session_new(
                 ident.as_ptr() as *mut _,
                 cookie.as_ptr(),
@@ -376,8 +387,14 @@ impl PolkitAgent {
         {
             let current = current.clone();
             session.connect_local("request", false, move |args| {
-                let prompt = args.get(1).and_then(|v| v.get::<String>().ok()).unwrap_or_default();
-                let echo = args.get(2).and_then(|v| v.get::<bool>().ok()).unwrap_or(false);
+                let prompt = args
+                    .get(1)
+                    .and_then(|v| v.get::<String>().ok())
+                    .unwrap_or_default();
+                let echo = args
+                    .get(2)
+                    .and_then(|v| v.get::<bool>().ok())
+                    .unwrap_or(false);
                 if let Some(agent) = current() {
                     agent.on_request(&prompt, echo);
                 }
@@ -387,9 +404,19 @@ impl PolkitAgent {
         for (signal, is_error) in [("show-error", true), ("show-info", false)] {
             let current = current.clone();
             session.connect_local(signal, false, move |args| {
-                let text = args.get(1).and_then(|v| v.get::<String>().ok()).unwrap_or_default();
+                let text = args
+                    .get(1)
+                    .and_then(|v| v.get::<String>().ok())
+                    .unwrap_or_default();
                 if let Some(agent) = current() {
-                    agent.set_status(&text, if is_error { "polkit-status-fail" } else { "polkit-status-info" });
+                    agent.set_status(
+                        &text,
+                        if is_error {
+                            "polkit-status-fail"
+                        } else {
+                            "polkit-status-info"
+                        },
+                    );
                 }
                 None
             });
@@ -397,7 +424,10 @@ impl PolkitAgent {
         {
             let current = current.clone();
             session.connect_local("completed", false, move |args| {
-                let gained = args.get(1).and_then(|v| v.get::<bool>().ok()).unwrap_or(false);
+                let gained = args
+                    .get(1)
+                    .and_then(|v| v.get::<bool>().ok())
+                    .unwrap_or(false);
                 if let Some(agent) = current() {
                     // Defer: the session must not be dropped inside its own signal.
                     glib::idle_add_local_once(move || agent.on_completed(gained));
@@ -424,8 +454,11 @@ impl PolkitAgent {
             return;
         };
         let prompt = prompt.trim().trim_end_matches(':').trim();
-        d.prompt
-            .set_text(if prompt.is_empty() { "Password" } else { prompt });
+        d.prompt.set_text(if prompt.is_empty() {
+            "Password"
+        } else {
+            prompt
+        });
         // There is no echo toggle on PasswordEntry; visible prompts (rare) still mask.
         let _ = echo;
         d.entry.set_sensitive(true);
@@ -498,7 +531,9 @@ impl PolkitAgent {
             d.entry.set_sensitive(false);
             d.auth_button.set_sensitive(false);
         }
-        unsafe { ffi::polkit_agent_session_response(session.as_ptr() as *mut _, response.as_ptr()) };
+        unsafe {
+            ffi::polkit_agent_session_response(session.as_ptr() as *mut _, response.as_ptr())
+        };
         let mut bytes = response.into_bytes_with_nul();
         bytes.fill(0);
     }
@@ -737,7 +772,9 @@ impl PolkitAgent {
 /// session for this user (laishell usually runs as a systemd user service, outside any
 /// session scope), else this process.
 async fn session_subject(conn: &gio::DBusConnection) -> (String, HashMap<String, glib::Variant>) {
-    let mut session_id = std::env::var("XDG_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let mut session_id = std::env::var("XDG_SESSION_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
     if session_id.is_none() {
         let reply = conn
             .call_future(
