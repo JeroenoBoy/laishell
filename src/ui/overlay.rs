@@ -34,8 +34,8 @@ pub enum OverlaySignal {
     DisplayChanged,
     /// Lock / idle settings changed in the overlay.
     LockSettingsChanged,
-    /// Layout settings changed (`o`): rebuild the bars.
-    LayoutChanged,
+    /// Settings changed (`o`): rebuild the bars, re-apply the lid switch setting.
+    SettingsChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1097,8 +1097,8 @@ impl CommandOverlay {
                 }
                 self.render(self_rc);
             }
-            ModuleOutcome::LayoutChanged(msg) => {
-                let _ = self.signal_tx.send_blocking(OverlaySignal::LayoutChanged);
+            ModuleOutcome::SettingsChanged(msg) => {
+                let _ = self.signal_tx.send_blocking(OverlaySignal::SettingsChanged);
                 self.apply_content_width();
                 self.reload_active_module_items();
                 if let Some(m) = msg {

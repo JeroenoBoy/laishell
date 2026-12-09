@@ -8,9 +8,9 @@ pub mod docker;
 pub mod emoji;
 pub mod emoji_data;
 pub mod files;
-pub mod layout;
 pub mod lock;
 pub mod power;
+pub mod settings;
 pub mod theme;
 pub mod wallpaper;
 pub mod wifi;
@@ -183,8 +183,8 @@ pub enum ModuleOutcome {
     ReloadConfig,
     /// Lock / idle settings were saved to the state file: apply them, refresh, show the message.
     LockSettingsChanged(Option<String>),
-    /// Layout settings were saved to the state file: rebuild the bars, refit the overlay.
-    LayoutChanged(Option<String>),
+    /// `o` settings were saved: rebuild the bars, refit the overlay, re-apply power settings.
+    SettingsChanged(Option<String>),
 }
 
 pub struct ModuleContext<'a> {
@@ -336,7 +336,7 @@ impl ModuleRegistry {
         reg.register(Box::new(files::FilesModule::new(config)));
         reg.register(Box::new(windows::WindowsModule));
         reg.register(Box::new(docker::DockerModule::new()));
-        reg.register(Box::new(layout::LayoutModule::new()));
+        reg.register(Box::new(settings::SettingsModule::new()));
         reg.register(Box::new(clock::ClockModule));
         reg.register(Box::new(lock::LockModule));
         reg.register(Box::new(power::PowerModule));

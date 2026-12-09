@@ -24,6 +24,8 @@ struct Inner {
     system_bus: RefCell<Option<gio::DBusConnection>>,
     /// logind "delay" sleep inhibitor: held while awake so we can lock before sleeping.
     sleep_inhibitor: RefCell<Option<gio::UnixFDList>>,
+    /// logind "block" lid switch inhibitor: held while "keep running with the lid closed" is on.
+    lid_inhibitor: RefCell<Option<gio::UnixFDList>>,
     screen_off: std::cell::Cell<bool>,
     /// logind signal subscriptions (dropping one unsubscribes).
     subscriptions: RefCell<Vec<gio::SignalSubscription>>,
@@ -58,6 +60,7 @@ impl IdleController {
                 last_timeouts: RefCell::new(None),
                 system_bus: RefCell::new(None),
                 sleep_inhibitor: RefCell::new(None),
+                lid_inhibitor: RefCell::new(None),
                 screen_off: std::cell::Cell::new(false),
                 subscriptions: RefCell::new(Vec::new()),
             }),
@@ -104,6 +107,7 @@ impl IdleController {
         *self.inner.settings.borrow_mut() = config.effective_idle(&state);
         self.push_timeouts();
         self.sync_sleep_inhibitor();
+        self.sync_lid_inhibitor();
     }
 
     fn push_timeouts(&self) {
@@ -244,6 +248,7 @@ impl IdleController {
 
         *self.inner.system_bus.borrow_mut() = Some(bus);
         self.sync_sleep_inhibitor();
+        self.sync_lid_inhibitor();
         Ok(())
     }
 
@@ -262,37 +267,74 @@ impl IdleController {
         };
         let weak = Rc::downgrade(&self.inner);
         glib::MainContext::default().spawn_local(async move {
-            let reply = bus
-                .call_with_unix_fd_list_future(
-                    Some(LOGIN1),
-                    LOGIN1_PATH,
-                    LOGIN1_MANAGER,
-                    "Inhibit",
-                    Some(
-                        &(
-                            "sleep",
-                            "laishell",
-                            "Lock the screen before sleeping",
-                            "delay",
-                        )
-                            .to_variant(),
-                    ),
-                    None,
-                    gio::DBusCallFlags::NONE,
-                    -1,
-                    None::<&gio::UnixFDList>,
-                )
-                .await;
-            match reply {
-                Ok((_, Some(fds))) => {
-                    if let Some(inner) = weak.upgrade() {
-                        *inner.sleep_inhibitor.borrow_mut() = Some(fds);
-                    }
+            let fds = inhibit(&bus, "sleep", "Lock the screen before sleeping", "delay").await;
+            if let (Some(inner), Some(fds)) = (weak.upgrade(), fds) {
+                if inner.settings.borrow().lock_before_sleep {
+                    inner.sleep_inhibitor.borrow_mut().get_or_insert(fds);
                 }
-                Ok((_, None)) => {}
-                Err(e) => eprintln!("laishell: sleep inhibitor: {e}"),
             }
         });
+    }
+
+    /// Holds a lid switch block inhibitor only while "keep running with the lid closed" is on,
+    /// so closing the lid doesn't suspend. Releasing it hands the lid back to logind.
+    fn sync_lid_inhibitor(&self) {
+        let want = self.inner.settings.borrow().ignore_lid;
+        if !want {
+            self.inner.lid_inhibitor.borrow_mut().take();
+            return;
+        }
+        if self.inner.lid_inhibitor.borrow().is_some() {
+            return;
+        }
+        let Some(bus) = self.inner.system_bus.borrow().clone() else {
+            return;
+        };
+        let weak = Rc::downgrade(&self.inner);
+        glib::MainContext::default().spawn_local(async move {
+            let fds = inhibit(
+                &bus,
+                "handle-lid-switch",
+                "Keep running with the lid closed",
+                "block",
+            )
+            .await;
+            // The setting may have been turned off while logind answered.
+            if let (Some(inner), Some(fds)) = (weak.upgrade(), fds) {
+                if inner.settings.borrow().ignore_lid {
+                    inner.lid_inhibitor.borrow_mut().get_or_insert(fds);
+                }
+            }
+        });
+    }
+}
+
+/// Takes a logind inhibitor lock; it lasts until the returned fd list is dropped.
+async fn inhibit(
+    bus: &gio::DBusConnection,
+    what: &str,
+    why: &str,
+    mode: &str,
+) -> Option<gio::UnixFDList> {
+    let reply = bus
+        .call_with_unix_fd_list_future(
+            Some(LOGIN1),
+            LOGIN1_PATH,
+            LOGIN1_MANAGER,
+            "Inhibit",
+            Some(&(what, "laishell", why, mode).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            -1,
+            None::<&gio::UnixFDList>,
+        )
+        .await;
+    match reply {
+        Ok((_, fds)) => fds,
+        Err(e) => {
+            eprintln!("laishell: {what} inhibitor: {e}");
+            None
+        }
     }
 }
 

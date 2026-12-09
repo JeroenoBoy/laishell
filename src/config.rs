@@ -420,6 +420,9 @@ pub struct CustomModuleItemConfig {
 
 /// Persisted runtime state (`~/.cache/laishell/state.yaml`) so interactive choices
 /// (theme selection, wallpaper, animation mode) survive restarts without mutating Nix-managed YAML.
+///
+/// Config options edited from the overlay (lock/idle settings, `o` settings) are not kept in that file
+/// but in the overrides file (`~/.config/laishell/overrides.yaml`, see [`overrides_path`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeState {
@@ -428,9 +431,29 @@ pub struct RuntimeState {
     pub animation_mode: Option<AnimationMode>,
     pub app_launches: HashMap<String, u32>,
     /// Lock & idle settings changed from the overlay (`l`); these win over config.yaml.
+    /// Only read from `state.yaml` to migrate older setups; saved in the overrides file.
+    #[serde(skip_serializing)]
     pub lock_settings: LockSettingsState,
-    /// Bar and overlay layout changed from the overlay (`o`); these win over config.yaml.
-    pub layout: LayoutState,
+    /// Settings changed from the overlay (`o`: bar, overlay, power); these win over config.yaml.
+    /// Only read from `state.yaml` to migrate older setups; saved in the overrides file.
+    #[serde(skip_serializing, alias = "layout")]
+    pub settings: SettingsState,
+}
+
+/// Config options changed from the overlay. They live next to `config.yaml` instead of in the
+/// cache, and win over `config.yaml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Overrides {
+    lock_settings: LockSettingsState,
+    /// Was `layout` before the layout page became the settings page.
+    #[serde(alias = "layout")]
+    settings: SettingsState,
+}
+
+/// `~/.config/laishell/overrides.yaml`: where options edited in the overlay are saved.
+pub fn overrides_path() -> PathBuf {
+    config_dir().join("overrides.yaml")
 }
 
 impl RuntimeState {
@@ -439,21 +462,43 @@ impl RuntimeState {
     }
 
     pub fn load() -> Self {
-        let path = Self::path();
-        match fs::read_to_string(&path) {
+        let mut state: Self = match fs::read_to_string(Self::path()) {
             Ok(content) => serde_yaml::from_str(&content).unwrap_or_default(),
             Err(_) => Self::default(),
+        };
+        // The overrides file wins; settings still in an older state.yaml are used until the
+        // first save moves them over.
+        if let Ok(content) = fs::read_to_string(overrides_path()) {
+            if let Ok(o) = serde_yaml::from_str::<Overrides>(&content) {
+                state.lock_settings = o.lock_settings;
+                state.settings = o.settings;
+            }
         }
+        state
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let overrides_file = overrides_path();
+        // No empty overrides file is created, but an existing one is rewritten so a reset sticks.
+        if !(self.lock_settings.is_empty() && self.settings.is_empty()) || overrides_file.exists() {
+            write_yaml(
+                &overrides_file,
+                &Overrides {
+                    lock_settings: self.lock_settings.clone(),
+                    settings: self.settings.clone(),
+                },
+            )?;
         }
-        let yaml = serde_yaml::to_string(self).map_err(|e| e.to_string())?;
-        fs::write(&path, yaml).map_err(|e| e.to_string())
+        write_yaml(&Self::path(), self)
     }
+}
+
+fn write_yaml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let yaml = serde_yaml::to_string(value).map_err(|e| e.to_string())?;
+    fs::write(path, yaml).map_err(|e| e.to_string())
 }
 
 /// Directory name used before the project was renamed to LaiShell.
@@ -506,13 +551,60 @@ pub fn default_config_path() -> PathBuf {
     config_dir().join("config.yaml")
 }
 
+/// `config.yaml` sits next to `config.local.yaml`, so settings can be tried out without
+/// touching a config that Home Manager (or anything else) generates.
+pub fn local_config_path(config_path: &Path) -> PathBuf {
+    let stem = config_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    config_path.with_file_name(format!("{stem}.local.yaml"))
+}
+
+fn read_yaml(path: &Path) -> Option<serde_yaml::Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    match serde_yaml::from_str::<serde_yaml::Value>(&raw) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            eprintln!("laishell: failed to parse {}: {err}", path.display());
+            None
+        }
+    }
+}
+
+/// Deep-merges `over` into `base`: maps are merged key by key, lists and scalars are replaced.
+fn merge_yaml(base: &mut serde_yaml::Value, over: serde_yaml::Value) {
+    match (base, over) {
+        (serde_yaml::Value::Mapping(base), serde_yaml::Value::Mapping(over)) => {
+            for (key, value) in over {
+                match base.get_mut(&key) {
+                    Some(existing) => merge_yaml(existing, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, over) => *base = over,
+    }
+}
+
 pub fn load_config(path: Option<&Path>) -> (Config, PathBuf) {
     let config_path = path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_config_path);
 
-    let config = match fs::read_to_string(&config_path) {
-        Ok(raw) => match serde_yaml::from_str::<Config>(&raw) {
+    let mut value = read_yaml(&config_path);
+    let local_path = local_config_path(&config_path);
+    if let Some(over) = read_yaml(&local_path) {
+        match &mut value {
+            Some(base) => merge_yaml(base, over),
+            None => value = Some(over),
+        }
+    }
+
+    let config = match value {
+        Some(value) if !value.is_null() => match serde_yaml::from_value::<Config>(value) {
             Ok(cfg) => cfg,
             Err(err) => {
                 eprintln!(
@@ -522,7 +614,7 @@ pub fn load_config(path: Option<&Path>) -> (Config, PathBuf) {
                 Config::default()
             }
         },
-        Err(_) => Config::default(),
+        _ => Config::default(),
     };
 
     (config, config_path)
@@ -568,6 +660,10 @@ pub struct LockLabel {
     pub font_family: String,
     /// Size in pixels.
     pub font_size: u32,
+    /// Width of the gap between words, as a fraction of the font size: `0.3` is a normal
+    /// space, and monospaced fonts use about `0.6`, which makes big text read as two blocks.
+    /// `0.0` keeps the font's own space.
+    pub word_spacing: f64,
     /// Theme colour name (`fg`, `fg_muted`, `accent`, …) or a hex colour.
     pub color: String,
     pub halign: LockAlign,
@@ -587,6 +683,7 @@ impl Default for LockLabel {
             text: String::new(),
             font_family: String::new(),
             font_size: 16,
+            word_spacing: 0.3,
             color: "fg".to_string(),
             halign: LockAlign::Center,
             valign: LockAlign::Center,
@@ -689,7 +786,7 @@ impl Default for LockInputConfig {
             halign: LockAlign::Center,
             valign: LockAlign::Center,
             x: 0,
-            y: -200,
+            y: -70,
             placeholder: "Papers Please!".to_string(),
             fail_text: "Wrong password".to_string(),
             font_family: String::new(),
@@ -769,22 +866,22 @@ impl Default for LockConfig {
                 LockLabel {
                     valign: LockAlign::Start,
                     update: 1,
-                    ..LockLabel::centered("{time}", "Sans", 25, -20)
+                    ..LockLabel::centered("{time}", "Sans", 22, -24)
                 },
                 LockLabel::centered(
                     "Hi, <span foreground=\"{accent}\">{user}</span> :)",
                     "Sans",
-                    50,
-                    350,
+                    34,
+                    157,
                 ),
                 LockLabel::centered(
                     "Are you not me?",
                     &format!("{cove} SemiBold Italic"),
-                    30,
-                    190,
+                    20,
+                    116,
                 ),
-                LockLabel::centered("Fuck off!", &format!("{cove} Black Italic"), 100, 25),
-                LockLabel::centered("Kindly.", &format!("{cove} Italic"), 15, -50),
+                LockLabel::centered("Fuck off!", &format!("{cove} Black Italic"), 64, 60),
+                LockLabel::centered("Kindly.", &format!("{cove} Italic"), 13, 6),
             ],
         }
     }
@@ -858,6 +955,8 @@ pub struct IdleConfig {
     pub respect_inhibitors: bool,
     /// Pause every timer above until turned off again ("caffeine").
     pub keep_awake: bool,
+    /// Keep the computer running when the lid is closed (logind would otherwise suspend it).
+    pub ignore_lid: bool,
 }
 
 impl Default for IdleConfig {
@@ -871,6 +970,7 @@ impl Default for IdleConfig {
             lock_before_sleep: true,
             respect_inhibitors: true,
             keep_awake: false,
+            ignore_lid: false,
         }
     }
 }
@@ -900,10 +1000,10 @@ impl LockSettingsState {
     }
 }
 
-/// Bar and overlay layout changed from the overlay. `None` = use config.yaml.
+/// Bar, overlay and power settings changed from the overlay (`o`). `None` = use config.yaml.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct LayoutState {
+pub struct SettingsState {
     pub bar_enabled: Option<bool>,
     pub position: Option<BarPosition>,
     pub floating_islands: Option<bool>,
@@ -923,9 +1023,11 @@ pub struct LayoutState {
     pub leader_columns: Option<u32>,
     pub relative_numbers: Option<bool>,
     pub overlay_width: Option<i32>,
+    /// Keep running with the lid closed (`idle.ignore_lid`).
+    pub ignore_lid: Option<bool>,
 }
 
-impl LayoutState {
+impl SettingsState {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -934,7 +1036,7 @@ impl LayoutState {
 impl Config {
     /// Bar settings with the overlay's layout changes applied.
     pub fn effective_bar(&self, state: &RuntimeState) -> BarConfig {
-        let s = &state.layout;
+        let s = &state.settings;
         let mut bar = self.bar.clone();
         bar.enabled = s.bar_enabled.unwrap_or(bar.enabled);
         bar.position = s.position.unwrap_or(bar.position);
@@ -977,7 +1079,7 @@ impl Config {
 
     /// Overlay settings with the overlay's layout changes applied.
     pub fn effective_vim(&self, state: &RuntimeState) -> VimConfig {
-        let s = &state.layout;
+        let s = &state.settings;
         let mut vim = self.vim.clone();
         vim.apps_grid = s.apps_grid.unwrap_or(vim.apps_grid);
         vim.app_grid_columns = s.app_grid_columns.unwrap_or(vim.app_grid_columns);
@@ -998,6 +1100,7 @@ impl Config {
         idle.lock_before_sleep = s.lock_before_sleep.unwrap_or(idle.lock_before_sleep);
         idle.respect_inhibitors = s.respect_inhibitors.unwrap_or(idle.respect_inhibitors);
         idle.keep_awake = s.keep_awake.unwrap_or(idle.keep_awake);
+        idle.ignore_lid = state.settings.ignore_lid.unwrap_or(idle.ignore_lid);
         idle
     }
 
@@ -1047,6 +1150,24 @@ mod tests {
             example.lock.fingerprint.ready_text,
             default.lock.fingerprint.ready_text
         );
+        assert_eq!(example.lock.input.y, default.lock.input.y);
+        // The lockscreen block is a layout, so sizes and offsets have to match one by one.
+        let sizes: Vec<u32> = example.lock.labels.iter().map(|l| l.font_size).collect();
+        let offsets: Vec<i32> = example.lock.labels.iter().map(|l| l.y).collect();
+        assert_eq!(
+            sizes,
+            default
+                .lock
+                .labels
+                .iter()
+                .map(|l| l.font_size)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            offsets,
+            default.lock.labels.iter().map(|l| l.y).collect::<Vec<_>>()
+        );
+        assert!(default.lock.labels.iter().all(|l| l.word_spacing > 0.0));
     }
 
     #[test]
@@ -1104,16 +1225,16 @@ lock:
     }
 
     #[test]
-    fn layout_state_overrides_bar_and_vim() {
+    fn settings_state_overrides_bar_vim_and_idle() {
         let cfg = Config::default();
         let mut state = RuntimeState::default();
         assert_eq!(cfg.effective_bar(&state).height, cfg.bar.height);
 
-        state.layout.position = Some(BarPosition::Bottom);
-        state.layout.edge_margin = Some(6);
-        state.layout.side_margin = Some(12);
-        state.layout.center = Some(vec!["clock".to_string()]);
-        state.layout.leader_columns = Some(4);
+        state.settings.position = Some(BarPosition::Bottom);
+        state.settings.edge_margin = Some(6);
+        state.settings.side_margin = Some(12);
+        state.settings.center = Some(vec!["clock".to_string()]);
+        state.settings.leader_columns = Some(4);
         let bar = cfg.effective_bar(&state);
         assert_eq!(bar.position, BarPosition::Bottom);
         assert_eq!((bar.margin_bottom, bar.margin_top), (6, 0));
@@ -1124,7 +1245,71 @@ lock:
 
         // State files from before the layout page still load.
         let old: RuntimeState = serde_yaml::from_str("active_theme: laios\n").unwrap();
-        assert!(old.layout.is_empty());
+        assert!(old.settings.is_empty());
+
+        // Overrides saved before the layout page became the settings page still load.
+        let o: Overrides = serde_yaml::from_str("layout:\n  height: 30\n").unwrap();
+        assert_eq!(o.settings.height, Some(30));
+
+        state.settings.ignore_lid = Some(true);
+        assert!(cfg.effective_idle(&state).ignore_lid);
+        assert!(!cfg.idle.ignore_lid);
+    }
+
+    #[test]
+    fn local_config_path_sits_next_to_the_config() {
+        assert_eq!(
+            local_config_path(Path::new("/home/x/.config/laishell/config.yaml")),
+            PathBuf::from("/home/x/.config/laishell/config.local.yaml")
+        );
+    }
+
+    #[test]
+    fn local_config_overrides_only_what_it_names() {
+        let dir = std::env::temp_dir().join(format!("laishell-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("config.yaml");
+        let local = dir.join("config.local.yaml");
+        fs::write(
+            &base,
+            "theme: tokyo-night\nlock:\n  blur: 8\n  labels:\n    - text: Wide\n      font_size: 100\n      y: 350\n",
+        )
+        .unwrap();
+        fs::write(
+            &local,
+            "lock:\n  labels:\n    - text: Tight\n      font_size: 56\n      y: 60\n",
+        )
+        .unwrap();
+
+        let (cfg, path) = load_config(Some(&base));
+        assert_eq!(path, base);
+        assert_eq!(cfg.theme, "tokyo-night");
+        // Untouched keys keep the generated config's values…
+        assert_eq!(cfg.lock.blur, 8);
+        // …and a list is replaced wholesale rather than merged entry by entry.
+        assert_eq!(cfg.lock.labels.len(), 1);
+        assert_eq!(cfg.lock.labels[0].text, "Tight");
+        assert_eq!(cfg.lock.labels[0].font_size, 56);
+        // Everything the local file doesn't mention still defaults.
+        assert_eq!(cfg.lock.input.width, LockInputConfig::default().width);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_local_config_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("laishell-nolocal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("config.yaml");
+        fs::write(&base, "theme: laios\nlock:\n  blur: 12\n").unwrap();
+
+        let (cfg, _) = load_config(Some(&base));
+        assert_eq!(cfg.theme, "laios");
+        assert_eq!(cfg.lock.blur, 12);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -264,9 +264,10 @@ pub fn run_daemon(
                         OverlaySignal::LockSettingsChanged => {
                             idle_ctl.reload(&cfg_ref.borrow());
                         }
-                        OverlaySignal::LayoutChanged => {
+                        OverlaySignal::SettingsChanged => {
                             let cfg = cfg_ref.borrow().clone();
                             bar_mgr.borrow_mut().rebuild(&app_ref, &cfg, &bar_tx);
+                            idle_ctl.reload(&cfg);
                         }
                         OverlaySignal::VisibilityChanged(open) => {
                             bar_mgr

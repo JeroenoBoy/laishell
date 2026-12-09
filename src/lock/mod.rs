@@ -627,7 +627,7 @@ impl LockScreen {
         status.set_size_request(-1, 20);
         // Long messages (e.g. "No PAM service: laishell") must not widen the field.
         status.set_ellipsize(pango::EllipsizeMode::End);
-        status.set_max_width_chars(30);
+        status.set_max_width_chars(34);
         input_box.append(&status);
 
         {
@@ -999,7 +999,6 @@ fn build_label(cfg: &LockLabel, session: &Session) -> gtk4::Label {
     } else {
         cfg.font_family.trim()
     };
-    label.set_attributes(Some(&font_attrs(family, cfg.font_size)));
 
     let render = {
         let text = cfg.text.clone();
@@ -1008,15 +1007,34 @@ fn build_label(cfg: &LockLabel, session: &Session) -> gtk4::Label {
         let user = session.user.clone();
         let time_format = session.config.lock.time_format.clone();
         let date_format = session.config.lock.date_format.clone();
+        let family = family.to_string();
+        let size = cfg.font_size;
+        let word_spacing = cfg.word_spacing;
         move |label: &gtk4::Label| {
             let body = expand_text(&text, &theme, &user, &time_format, &date_format);
             let markup = format!("<span foreground=\"{color}\">{body}</span>");
-            if pango::parse_markup(&markup, '\0').is_ok() {
-                label.set_markup(&markup);
-            } else {
+            // Parse here rather than with `set_markup`, because the word gaps are added as
+            // attributes over the parsed text (the spaces of the markup itself don't count).
+            let (attrs, plain) = match pango::parse_markup(&markup, '\0') {
+                Ok((attrs, plain, _)) => (attrs, plain.to_string()),
                 // Invalid markup in the config: show it as plain text rather than nothing.
-                label.set_text(&body);
+                Err(_) => (pango::AttrList::new(), body.clone()),
+            };
+            insert_font(&attrs, &family, size);
+            if word_spacing > 0.0 {
+                let gap = f64::from(size.max(1)) * word_spacing * f64::from(pango::SCALE);
+                for (start, end) in word_gaps(&plain) {
+                    let mut shape = pango::AttrShape::new(
+                        &pango::Rectangle::new(0, 0, 0, 0),
+                        &pango::Rectangle::new(0, 0, gap.round() as i32, 0),
+                    );
+                    shape.set_start_index(start as u32);
+                    shape.set_end_index(end as u32);
+                    attrs.insert(shape);
+                }
             }
+            label.set_text(&plain);
+            label.set_attributes(Some(&attrs));
         }
     };
     render(&label);
@@ -1034,13 +1052,17 @@ fn build_label(cfg: &LockLabel, session: &Session) -> gtk4::Label {
     label
 }
 
-/// Pango attributes for `family` (which may carry weight / style words) at `size` pixels.
-pub fn font_attrs(family: &str, size: u32) -> pango::AttrList {
+/// Byte ranges of the word gaps in `text`, so each one can be drawn narrower than the font's
+/// own space (a monospaced space is a full cell, which makes display text read as two blocks).
+fn word_gaps(text: &str) -> Vec<(usize, usize)> {
+    text.match_indices(' ').map(|(i, _)| (i, i + 1)).collect()
+}
+
+/// Sets `family` (which may carry weight / style words) at `size` pixels on `attrs`.
+fn insert_font(attrs: &pango::AttrList, family: &str, size: u32) {
     let mut desc = pango::FontDescription::from_string(family);
     desc.set_absolute_size(f64::from(size.max(1)) * f64::from(pango::SCALE));
-    let attrs = pango::AttrList::new();
     attrs.insert(pango::AttrFontDesc::new(&desc));
-    attrs
 }
 
 /// Fills `{user}`, `{time}`, `{date}` and theme colour placeholders.
@@ -1283,6 +1305,22 @@ mod tests {
         let theme = theme::resolve_theme(&Config::default(), "laios");
         assert_eq!(resolve_color("accent", &theme), theme.palette.accent);
         assert_eq!(resolve_color("#123456", &theme), "#123456");
+    }
+
+    #[test]
+    fn finds_every_word_gap() {
+        assert_eq!(word_gaps("Fuck off!"), vec![(4, 5)]);
+        assert_eq!(word_gaps("a b c"), vec![(1, 2), (3, 4)]);
+        assert_eq!(word_gaps("{time}"), Vec::new());
+        assert_eq!(word_gaps(""), Vec::new());
+    }
+
+    #[test]
+    fn word_gaps_point_at_utf8_bytes() {
+        // Pango attributes count bytes, so a multi-byte word must not shift the range.
+        let text = "héllo wörld";
+        let (start, end) = word_gaps(text)[0];
+        assert_eq!(&text[start..end], " ");
     }
 
     #[test]

@@ -1,61 +1,66 @@
-//! `o` — Layout settings, split into sub-menus:
+//! `o` — Settings, split into sub-menus:
 //! - **Bar**: on/off, position, islands or full width, reserve space, above/below windows
 //! - **Size & spacing**: height, widget spacing, edge and side gaps
 //! - **Widgets**: which widgets sit on the left, center or right, and in what order
 //! - **Overlay**: launcher grid/list and columns, leader columns, line numbers, content width
+//! - **Power**: keep running with the lid closed
 //!
 //! Changes are saved in the runtime state file (they win over config.yaml) and apply at once.
 
-use crate::config::{BarConfig, BarLayer, BarPosition, LayoutState, VimConfig};
+use crate::config::{BarConfig, BarLayer, BarPosition, IdleConfig, SettingsState, VimConfig};
 use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
 use std::sync::Mutex;
 
-/// Which page of the layout settings is showing.
+/// Which page of the settings is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LayoutView {
+enum SettingsView {
     Menu,
     Bar,
     Size,
     Widgets,
     Overlay,
+    Power,
 }
 
-impl LayoutView {
-    const PAGES: [LayoutView; 4] = [
-        LayoutView::Bar,
-        LayoutView::Size,
-        LayoutView::Widgets,
-        LayoutView::Overlay,
+impl SettingsView {
+    const PAGES: [SettingsView; 5] = [
+        SettingsView::Bar,
+        SettingsView::Size,
+        SettingsView::Widgets,
+        SettingsView::Overlay,
+        SettingsView::Power,
     ];
 
     fn id(self) -> &'static str {
         match self {
-            LayoutView::Menu => "menu",
-            LayoutView::Bar => "bar",
-            LayoutView::Size => "size",
-            LayoutView::Widgets => "widgets",
-            LayoutView::Overlay => "overlay",
+            SettingsView::Menu => "menu",
+            SettingsView::Bar => "bar",
+            SettingsView::Size => "size",
+            SettingsView::Widgets => "widgets",
+            SettingsView::Overlay => "overlay",
+            SettingsView::Power => "power",
         }
     }
 
     fn title(self) -> &'static str {
         match self {
-            LayoutView::Menu => "Layout",
-            LayoutView::Bar => "Bar",
-            LayoutView::Size => "Size & spacing",
-            LayoutView::Widgets => "Widgets",
-            LayoutView::Overlay => "Overlay",
+            SettingsView::Menu => "Settings",
+            SettingsView::Bar => "Bar",
+            SettingsView::Size => "Size & spacing",
+            SettingsView::Widgets => "Widgets",
+            SettingsView::Overlay => "Overlay",
+            SettingsView::Power => "Power",
         }
     }
 }
 
-pub struct LayoutModule {
-    view: Mutex<LayoutView>,
+pub struct SettingsModule {
+    view: Mutex<SettingsView>,
 }
 
-impl Default for LayoutModule {
+impl Default for SettingsModule {
     fn default() -> Self {
         Self::new()
     }
@@ -171,7 +176,7 @@ impl Zones {
         }
     }
 
-    fn save(self, s: &mut LayoutState) {
+    fn save(self, s: &mut SettingsState) {
         s.left = Some(self.left);
         s.center = Some(self.center);
         s.right = Some(self.right);
@@ -341,27 +346,28 @@ fn edge_margin(bar: &BarConfig) -> i32 {
     }
 }
 
-impl LayoutModule {
+impl SettingsModule {
     pub fn new() -> Self {
         Self {
-            view: Mutex::new(LayoutView::Menu),
+            view: Mutex::new(SettingsView::Menu),
         }
     }
 
-    fn view(&self) -> LayoutView {
-        self.view.lock().map(|v| *v).unwrap_or(LayoutView::Menu)
+    fn view(&self) -> SettingsView {
+        self.view.lock().map(|v| *v).unwrap_or(SettingsView::Menu)
     }
 
-    fn set_view(&self, next: LayoutView) {
+    fn set_view(&self, next: SettingsView) {
         if let Ok(mut v) = self.view.lock() {
             *v = next;
         }
     }
 
-    fn current(ctx: &ModuleContext<'_>) -> (BarConfig, VimConfig) {
+    fn current(ctx: &ModuleContext<'_>) -> (BarConfig, VimConfig, IdleConfig) {
         (
             ctx.config.effective_bar(ctx.state),
             ctx.config.effective_vim(ctx.state),
+            ctx.config.effective_idle(ctx.state),
         )
     }
 
@@ -370,11 +376,12 @@ impl LayoutModule {
         ctx: &ModuleContext<'_>,
         bar: &BarConfig,
         vim: &VimConfig,
+        idle: &IdleConfig,
         items: &mut Vec<ModuleItem>,
     ) {
-        for page in LayoutView::PAGES {
+        for page in SettingsView::PAGES {
             let (subtitle, icon, summary) = match page {
-                LayoutView::Bar => (
+                SettingsView::Bar => (
                     "Show or hide, position, style, reserve space, above windows",
                     "󰍹",
                     if !bar.enabled {
@@ -394,12 +401,12 @@ impl LayoutModule {
                         )
                     },
                 ),
-                LayoutView::Size => (
+                SettingsView::Size => (
                     "Height, widget spacing, edge and side gaps",
                     "󰡏",
                     format!("{} px", bar.height),
                 ),
-                LayoutView::Widgets => (
+                SettingsView::Widgets => (
                     "What the bar shows on the left, center and right",
                     "󰕰",
                     format!(
@@ -409,12 +416,22 @@ impl LayoutModule {
                         bar.right.len()
                     ),
                 ),
-                LayoutView::Overlay => (
+                SettingsView::Overlay => (
                     "App launcher grid, menu columns, line numbers, content width",
                     "󰀻",
                     if vim.apps_grid { "Grid" } else { "List" }.to_string(),
                 ),
-                LayoutView::Menu => continue,
+                SettingsView::Power => (
+                    "What closing the lid does",
+                    "󰌢",
+                    if idle.ignore_lid {
+                        "Lid: stay on"
+                    } else {
+                        "Lid: system default"
+                    }
+                    .to_string(),
+                ),
+                SettingsView::Menu => continue,
             };
             items.push(
                 ModuleItem::new(format!("page:{}", page.id()), page.title())
@@ -425,10 +442,10 @@ impl LayoutModule {
             );
         }
 
-        if !ctx.state.layout.is_empty() {
+        if !ctx.state.settings.is_empty() {
             items.push(
                 ModuleItem::new("reset", "Reset to config.yaml")
-                    .with_subtitle("Forget every layout change made here")
+                    .with_subtitle("Forget every change made here")
                     .with_icon("󰑓")
                     .with_section("Reset"),
             );
@@ -576,6 +593,17 @@ impl LayoutModule {
         ));
     }
 
+    fn power_items(idle: &IdleConfig, items: &mut Vec<ModuleItem>) {
+        items.push(toggle_item(
+            "ignore-lid",
+            "Keep running with the lid closed",
+            "Closing the lid leaves the laptop on instead of suspending",
+            "󰌢",
+            idle.ignore_lid,
+            "Power",
+        ));
+    }
+
     fn widget_items(bar: &BarConfig, items: &mut Vec<ModuleItem>) {
         let mut seen: Vec<String> = Vec::new();
         for zone in Zone::ALL {
@@ -640,7 +668,7 @@ impl LayoutModule {
         item: &ModuleItem,
         action: ItemAction,
         bar: &BarConfig,
-        s: &mut LayoutState,
+        s: &mut SettingsState,
     ) -> Result<String, ModuleOutcome> {
         let stay = |msg: &str| Err(ModuleOutcome::Stay(Some(msg.to_string())));
         let mut zones = Zones::from_bar(bar);
@@ -714,17 +742,17 @@ impl LayoutModule {
     }
 }
 
-impl CommandModule for LayoutModule {
+impl CommandModule for SettingsModule {
     fn id(&self) -> &str {
-        "layout"
+        "settings"
     }
 
     fn name(&self) -> &str {
-        "Layout"
+        "Settings"
     }
 
     fn description(&self) -> &str {
-        "Bar position, size & widgets, launcher grid & overlay width"
+        "Bar position, size & widgets, launcher grid & overlay width, lid close"
     }
 
     fn icon(&self) -> &str {
@@ -736,7 +764,7 @@ impl CommandModule for LayoutModule {
     }
 
     fn aliases(&self) -> Vec<&str> {
-        vec!["bar", "widgets", "panel"]
+        vec!["layout", "bar", "widgets", "panel", "lid"]
     }
 
     fn max_content_width(&self) -> Option<i32> {
@@ -744,28 +772,28 @@ impl CommandModule for LayoutModule {
     }
 
     fn on_open(&self) {
-        self.set_view(LayoutView::Menu);
+        self.set_view(SettingsView::Menu);
     }
 
     fn go_back(&self) -> bool {
-        if self.view() == LayoutView::Menu {
+        if self.view() == SettingsView::Menu {
             return false;
         }
-        self.set_view(LayoutView::Menu);
+        self.set_view(SettingsView::Menu);
         true
     }
 
     fn breadcrumb_suffix(&self) -> Option<String> {
         match self.view() {
-            LayoutView::Menu => None,
+            SettingsView::Menu => None,
             v => Some(v.title().to_string()),
         }
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.view() {
-            LayoutView::Menu => vec![("j/k", "move"), ("Enter/l", "open"), ("Esc", "back")],
-            LayoutView::Widgets => vec![
+            SettingsView::Menu => vec![("j/k", "move"), ("Enter/l", "open"), ("Esc", "back")],
+            SettingsView::Widgets => vec![
                 ("j/k", "move"),
                 ("h/l", "change side"),
                 ("J/K", "reorder"),
@@ -783,14 +811,15 @@ impl CommandModule for LayoutModule {
     }
 
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
-        let (bar, vim) = Self::current(ctx);
+        let (bar, vim, idle) = Self::current(ctx);
         let mut items = Vec::new();
         match self.view() {
-            LayoutView::Menu => Self::menu_items(ctx, &bar, &vim, &mut items),
-            LayoutView::Bar => Self::bar_items(&bar, &mut items),
-            LayoutView::Size => Self::size_items(&bar, &mut items),
-            LayoutView::Widgets => Self::widget_items(&bar, &mut items),
-            LayoutView::Overlay => Self::overlay_items(&vim, &mut items),
+            SettingsView::Menu => Self::menu_items(ctx, &bar, &vim, &idle, &mut items),
+            SettingsView::Bar => Self::bar_items(&bar, &mut items),
+            SettingsView::Size => Self::size_items(&bar, &mut items),
+            SettingsView::Widgets => Self::widget_items(&bar, &mut items),
+            SettingsView::Overlay => Self::overlay_items(&vim, &mut items),
+            SettingsView::Power => Self::power_items(&idle, &mut items),
         }
         items
     }
@@ -819,14 +848,14 @@ impl CommandModule for LayoutModule {
             if !matches!(action, ItemAction::Select | ItemAction::Increment) {
                 return ModuleOutcome::Stay(None);
             }
-            if let Some(v) = LayoutView::PAGES.into_iter().find(|v| v.id() == page) {
+            if let Some(v) = SettingsView::PAGES.into_iter().find(|v| v.id() == page) {
                 self.set_view(v);
             }
             return ModuleOutcome::Refresh(None);
         }
 
-        let (bar, vim) = Self::current(ctx);
-        let s: &mut LayoutState = &mut ctx.state.layout;
+        let (bar, vim, idle) = Self::current(ctx);
+        let s: &mut SettingsState = &mut ctx.state.settings;
 
         let message = if item.id.starts_with("w:") {
             match Self::widget_action(item, action, &bar, s) {
@@ -923,6 +952,16 @@ impl CommandModule for LayoutModule {
                     s.relative_numbers = Some(v);
                     format!("Relative line numbers {}", if v { "on" } else { "off" })
                 }
+                "ignore-lid" => {
+                    let v = !idle.ignore_lid;
+                    s.ignore_lid = Some(v);
+                    if v {
+                        "Closing the lid keeps the laptop on"
+                    } else {
+                        "Closing the lid does the system default again"
+                    }
+                    .to_string()
+                }
                 "overlay-width" => {
                     let v = step(OVERLAY_WIDTHS, vim.overlay_width.max(0), forward, wrap);
                     s.overlay_width = Some(v);
@@ -932,8 +971,8 @@ impl CommandModule for LayoutModule {
                     if action != ItemAction::Select {
                         return ModuleOutcome::Stay(None);
                     }
-                    *s = LayoutState::default();
-                    "Layout reset to config.yaml".to_string()
+                    *s = SettingsState::default();
+                    "Settings reset to config.yaml".to_string()
                 }
                 _ => return ModuleOutcome::Stay(None),
             }
@@ -942,7 +981,7 @@ impl CommandModule for LayoutModule {
         if let Err(e) = ctx.state.save() {
             return ModuleOutcome::Error(format!("Could not save settings: {e}"));
         }
-        ModuleOutcome::LayoutChanged(Some(message))
+        ModuleOutcome::SettingsChanged(Some(message))
     }
 }
 
@@ -980,16 +1019,16 @@ mod tests {
 
     #[test]
     fn pages_open_and_step_back_to_the_menu() {
-        let m = LayoutModule::new();
+        let m = SettingsModule::new();
         assert_eq!(m.breadcrumb_suffix(), None);
         assert!(!m.go_back());
-        m.set_view(LayoutView::Widgets);
+        m.set_view(SettingsView::Widgets);
         assert_eq!(m.breadcrumb_suffix().as_deref(), Some("Widgets"));
         assert!(m.go_back());
-        assert_eq!(m.view(), LayoutView::Menu);
-        m.set_view(LayoutView::Size);
+        assert_eq!(m.view(), SettingsView::Menu);
+        m.set_view(SettingsView::Size);
         m.on_open();
-        assert_eq!(m.view(), LayoutView::Menu);
+        assert_eq!(m.view(), SettingsView::Menu);
     }
 
     #[test]
