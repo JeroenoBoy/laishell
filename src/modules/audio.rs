@@ -114,7 +114,7 @@ impl CommandModule for AudioModule {
                 ("j/k", "move"),
                 ("Enter", "use this device"),
                 ("h/l", "volume -/+"),
-                ("m/Space", "mute"),
+                ("Space", "mute"),
                 ("Esc", "back"),
             ],
             AudioView::Cards | AudioView::CardProfiles(_) => {

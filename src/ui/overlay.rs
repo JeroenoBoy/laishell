@@ -89,6 +89,8 @@ pub struct CommandOverlay {
     live_polling: Cell<bool>,
     /// Dimmed layer with the y/N confirmation card, shown in CONFIRM mode.
     confirm_layer: gtk4::Box,
+    /// Holds the jump labels shown in JUMP mode, positioned over their items.
+    jump_layer: gtk4::Fixed,
     confirm_title: gtk4::Label,
     confirm_detail: gtk4::Label,
     hints_box: gtk4::Box,
@@ -318,8 +320,14 @@ impl CommandOverlay {
         confirm_card.append(&confirm_choices);
         confirm_layer.append(&confirm_card);
 
+        // Jump mode (`m`): EasyMotion-style labels drawn over the items on screen
+        let jump_layer = gtk4::Fixed::new();
+        jump_layer.set_can_target(false);
+        jump_layer.set_visible(false);
+
         let root = gtk4::Overlay::new();
         root.set_child(Some(&backdrop));
+        root.add_overlay(&jump_layer);
         root.add_overlay(&confirm_layer);
         window.set_child(Some(&root));
 
@@ -347,6 +355,7 @@ impl CommandOverlay {
             media_polling: Cell::new(false),
             live_polling: Cell::new(false),
             confirm_layer,
+            jump_layer,
             confirm_title,
             confirm_detail,
             hints_box,
@@ -814,7 +823,67 @@ impl CommandOverlay {
             VimEffect::ExecuteExCommand(cmd) => {
                 self.run_ex_command(cmd, self_rc);
             }
+            VimEffect::StartJump => {
+                let visible = self.on_screen_positions();
+                self.vim.start_jump(visible);
+                self.render(self_rc);
+            }
         }
+    }
+
+    /// Item positions whose widget is at least partly inside the scrolled viewport
+    /// (the calculator banner, outside the scroll area, always counts).
+    fn on_screen_positions(&self) -> Vec<usize> {
+        const EDGE: f32 = 6.0;
+        let adj = self.content_scroll.vadjustment();
+        let (top, bottom) = (adj.value() as f32, (adj.value() + adj.page_size()) as f32);
+        self.item_widgets
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                if !w.is_mapped() {
+                    return false;
+                }
+                if !w.is_ancestor(&self.content_box) {
+                    return true;
+                }
+                w.compute_bounds(&self.content_box)
+                    .is_some_and(|b| b.y() + b.height() > top + EDGE && b.y() < bottom - EDGE)
+            })
+            .map(|(pos, _)| pos)
+            .collect()
+    }
+
+    /// Draws a label at the top-left corner of every jump target still matching what was typed.
+    fn render_jump_labels(&self) {
+        while let Some(child) = self.jump_layer.first_child() {
+            self.jump_layer.remove(&child);
+        }
+        let VimMode::Jump { targets, typed } = &self.vim.mode else {
+            self.jump_layer.set_visible(false);
+            return;
+        };
+        let widgets = self.item_widgets.borrow();
+        for (label, pos) in targets {
+            let Some(rest) = label.strip_prefix(typed.as_str()) else {
+                continue;
+            };
+            let Some(bounds) = widgets
+                .get(*pos)
+                .and_then(|w| w.compute_bounds(&self.jump_layer))
+            else {
+                continue;
+            };
+            let lbl = gtk4::Label::new(Some(rest));
+            lbl.add_css_class("jump-label");
+            if !typed.is_empty() {
+                lbl.add_css_class("partial");
+            }
+            self.jump_layer
+                .put(&lbl, bounds.x() as f64 + 2.0, bounds.y() as f64 + 2.0);
+        }
+        self.jump_layer.set_visible(true);
     }
 
     /// Shows `msg` in the statusline, lets GTK paint it, then runs `job` (which may block, e.g.
@@ -1319,6 +1388,17 @@ impl CommandOverlay {
                     "Press a key to open a module, Space to search apps, or : for commands",
                 );
             }
+            VimMode::Jump { typed, .. } => {
+                self.search_pill.add_css_class("focused");
+                self.search_icon.set_text("󰆾");
+                if typed.is_empty() {
+                    self.search_text.add_css_class("placeholder");
+                    self.search_text
+                        .set_text("Type a label to jump to that item · Esc to cancel");
+                } else {
+                    self.search_text.set_text(&format!("{typed}▏"));
+                }
+            }
             VimMode::ModuleNormal => {
                 self.search_icon.set_text("󰍉");
                 if !self.vim.filter_query.is_empty() {
@@ -1482,6 +1562,7 @@ impl CommandOverlay {
             self.rendered_sel.set(sel);
         }
         self.reveal_selection(sel, self_rc);
+        self.render_jump_labels();
 
         // Media cards live at the bottom of the launcher only
         let apps_active = self.vim.active_module_id.as_deref() == Some("apps");
@@ -1526,7 +1607,16 @@ impl CommandOverlay {
                 vec![("Enter", "submit"), ("Ctrl-u", "clear"), ("Esc", "cancel")]
             }
             VimMode::Confirm { .. } => vec![("y", "yes"), ("N / Enter / Esc", "no")],
-            VimMode::ModuleNormal => active_mod.map(|m| m.hints()).unwrap_or_default(),
+            VimMode::ModuleNormal => {
+                let mut hints = active_mod.map(|m| m.hints()).unwrap_or_default();
+                hints.push(("m", "jump"));
+                hints
+            }
+            VimMode::Jump { .. } => vec![
+                ("a–z", "jump to label"),
+                ("Backspace", "undo key"),
+                ("Esc", "cancel"),
+            ],
         };
         if self.media_focus.get().is_some() {
             hints = vec![
@@ -1776,6 +1866,7 @@ impl CommandOverlay {
                     VimMode::PromptInput { .. }
                         | VimMode::Confirm { .. }
                         | VimMode::ExCommand { .. }
+                        | VimMode::Jump { .. }
                 )
             {
                 return glib::ControlFlow::Continue;

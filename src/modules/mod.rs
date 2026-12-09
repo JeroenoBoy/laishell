@@ -138,7 +138,7 @@ impl ModuleItem {
 pub enum ItemAction {
     /// `Enter`
     Select,
-    /// `Space` / `t` / `m`
+    /// `Space` / `t`
     Toggle,
     /// `l` / `Right`
     Increment,

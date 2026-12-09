@@ -39,6 +39,39 @@ pub enum VimMode {
     },
     /// Confirmation guard (e.g. Shutdown / Reboot / Logout).
     Confirm { prompt: String, action_id: String },
+    /// EasyMotion-style jump (`m`): every visible item shows a label; typing it selects it.
+    Jump {
+        /// `(label, item position)`; items nearest the selection get the shortest labels.
+        targets: Vec<(String, usize)>,
+        /// Label keys typed so far.
+        typed: String,
+    },
+}
+
+/// Label alphabet for jump mode, home row first.
+const JUMP_KEYS: &str = "asdfghjklqwertyuiopzxcvbnm";
+
+/// EasyMotion-style labels for `n` targets: single keys while they fit, otherwise the last
+/// keys of the alphabet become prefixes of two-key labels (no label is a prefix of another).
+pub fn jump_labels(n: usize) -> Vec<String> {
+    let keys: Vec<char> = JUMP_KEYS.chars().collect();
+    let k = keys.len();
+    let n = n.min(k * k);
+    if n <= k {
+        return keys[..n].iter().map(|c| c.to_string()).collect();
+    }
+    let prefixes = (n - k).div_ceil(k - 1);
+    let singles = k - prefixes;
+    let mut out: Vec<String> = keys[..singles].iter().map(|c| c.to_string()).collect();
+    for p in &keys[singles..] {
+        for c in &keys {
+            if out.len() == n {
+                return out;
+            }
+            out.push(format!("{p}{c}"));
+        }
+    }
+    out
 }
 
 impl VimMode {
@@ -50,13 +83,14 @@ impl VimMode {
             Self::ExCommand { .. } => "COMMAND",
             Self::PromptInput { .. } => "INPUT",
             Self::Confirm { .. } => "CONFIRM",
+            Self::Jump { .. } => "JUMP",
         }
     }
 
     pub fn css_class(&self) -> &'static str {
         match self {
             Self::Leader | Self::ModuleNormal => "mode-normal",
-            Self::Filter => "mode-filter",
+            Self::Filter | Self::Jump { .. } => "mode-filter",
             Self::ExCommand { .. } => "mode-command",
             Self::PromptInput { .. } => "mode-prompt",
             Self::Confirm { .. } => "mode-confirm",
@@ -85,12 +119,23 @@ pub enum VimEffect {
     None,
     Redraw,
     CloseOverlay,
-    OpenModule { id: String, start_filter: bool },
+    OpenModule {
+        id: String,
+        start_filter: bool,
+    },
     ReturnToLeader,
     TriggerAction(ItemAction),
-    SubmitPrompt { context_id: String, input: String },
-    ConfirmAction { action_id: String },
+    SubmitPrompt {
+        context_id: String,
+        input: String,
+    },
+    ConfirmAction {
+        action_id: String,
+    },
     ExecuteExCommand(ExCommand),
+    /// `m` in Normal mode: the overlay collects the on-screen items and calls
+    /// [`VimState::start_jump`].
+    StartJump,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -561,6 +606,53 @@ impl VimState {
                 }
                 _ => VimEffect::None,
             },
+            VimMode::Jump { targets, mut typed } => match key {
+                KeyInput::Backspace if !typed.is_empty() => {
+                    typed.pop();
+                    self.mode = VimMode::Jump { targets, typed };
+                    VimEffect::Redraw
+                }
+                KeyInput::Char(c) => {
+                    typed.push(c);
+                    if let Some((_, pos)) = targets.iter().find(|(l, _)| *l == typed) {
+                        self.selected = *pos;
+                        self.mode = VimMode::ModuleNormal;
+                    } else if targets.iter().any(|(l, _)| l.starts_with(&typed)) {
+                        self.mode = VimMode::Jump { targets, typed };
+                    } else {
+                        self.mode = VimMode::ModuleNormal;
+                        self.set_status(format!("No jump label `{typed}`"), true);
+                    }
+                    VimEffect::Redraw
+                }
+                // Esc, Backspace with nothing typed, or any other key cancels
+                _ => {
+                    self.mode = VimMode::ModuleNormal;
+                    VimEffect::Redraw
+                }
+            },
+        }
+    }
+
+    /// Enters jump mode over the item positions currently on screen. Items closest to the
+    /// selection get the shortest labels; a single target is selected right away.
+    pub fn start_jump(&mut self, mut visible: Vec<usize>) {
+        let len = self.filtered_len();
+        visible.retain(|&p| p < len);
+        visible.sort_unstable();
+        visible.dedup();
+        let sel = self.selected;
+        visible.sort_by_key(|&p| (p.abs_diff(sel), p));
+        match visible.len() {
+            0 => self.set_status("Nothing to jump to", true),
+            1 => self.selected = visible[0],
+            n => {
+                let targets = jump_labels(n).into_iter().zip(visible).collect();
+                self.mode = VimMode::Jump {
+                    targets,
+                    typed: String::new(),
+                };
+            }
         }
     }
 
@@ -673,9 +765,10 @@ impl VimState {
                 VimEffect::Redraw
             }
             KeyInput::Enter => VimEffect::TriggerAction(ItemAction::Select),
-            KeyInput::Char(' ') | KeyInput::Char('t') | KeyInput::Char('m') => {
+            KeyInput::Char(' ') | KeyInput::Char('t') => {
                 VimEffect::TriggerAction(ItemAction::Toggle)
             }
+            KeyInput::Char('m') => VimEffect::StartJump,
             KeyInput::Char('d') => VimEffect::TriggerAction(ItemAction::Delete),
             KeyInput::Char('r') => VimEffect::TriggerAction(ItemAction::Refresh),
             KeyInput::Char('K') => VimEffect::TriggerAction(ItemAction::MoveUp),
@@ -2388,6 +2481,58 @@ mod tests {
         assert!(comps
             .iter()
             .all(|c| c.insert_text.starts_with("compose do")));
+    }
+
+    #[test]
+    fn jump_labels_are_prefix_free() {
+        assert_eq!(jump_labels(3), vec!["a", "s", "d"]);
+        assert_eq!(jump_labels(26).len(), 26);
+        for n in [27, 60, 200, 676, 1000] {
+            let labels = jump_labels(n);
+            assert_eq!(labels.len(), n.min(676));
+            for a in &labels {
+                let prefixed = labels.iter().filter(|b| b.starts_with(a.as_str())).count();
+                assert_eq!(prefixed, 1, "{a} prefixes another label (n = {n})");
+            }
+        }
+    }
+
+    #[test]
+    fn m_jumps_to_labelled_item() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut vim = VimState {
+            mode: VimMode::ModuleNormal,
+            ..VimState::default()
+        };
+        vim.set_items(
+            (0..40)
+                .map(|i| ModuleItem::new(format!("i{i}"), format!("Item {i}")))
+                .collect(),
+            ModuleViewMode::List,
+        );
+        vim.selected = 10;
+        assert_eq!(
+            vim.handle_key(KeyInput::Char('m'), &reg, &[]),
+            VimEffect::StartJump
+        );
+        vim.start_jump((0..30).collect());
+        let VimMode::Jump { targets, .. } = vim.mode.clone() else {
+            panic!("not in jump mode");
+        };
+        // The selection itself gets the first label, its neighbours the next ones
+        assert_eq!(targets[0], ("a".to_string(), 10));
+        let (label, pos) = targets.iter().find(|(l, _)| l.len() == 2).unwrap().clone();
+        for c in label.chars() {
+            vim.handle_key(KeyInput::Char(c), &reg, &[]);
+        }
+        assert_eq!(vim.mode, VimMode::ModuleNormal);
+        assert_eq!(vim.selected, pos);
+
+        // Esc cancels without moving
+        vim.start_jump((0..30).collect());
+        vim.handle_key(KeyInput::Escape, &reg, &[]);
+        assert_eq!(vim.mode, VimMode::ModuleNormal);
+        assert_eq!(vim.selected, pos);
     }
 
     #[test]

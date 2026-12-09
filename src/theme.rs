@@ -1169,6 +1169,23 @@ window, .laishell-root {{
     min-width: 12px;
 }}
 
+/* Jump mode (`m`): EasyMotion-style label over each item on screen */
+.jump-label {{
+    background-color: {accent};
+    color: {bg};
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-family: monospace;
+    font-size: 13px;
+    font-weight: 800;
+    box-shadow: 0 2px 6px alpha(black, 0.35);
+}}
+
+/* A label whose first key was typed: its remaining key, in the second accent */
+.jump-label.partial {{
+    background-color: {accent2};
+}}
+
 .status-message {{
     color: {accent2};
     font-weight: 700;
