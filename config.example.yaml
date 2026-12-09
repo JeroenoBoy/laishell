@@ -43,7 +43,7 @@ bar:
 
   # Available built-in widgets:
   # mode_indicator, workspaces, active_window, clock, cpu, memory, storage, temp,
-  # battery, brightness, network, bluetooth, audio, wallpaper, separator, custom:<id>
+  # battery, brightness, refresh_rate, network, bluetooth, audio, wallpaper, separator, custom:<id>
   left:
     - battery
     - memory

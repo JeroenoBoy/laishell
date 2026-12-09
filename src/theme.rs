@@ -1057,33 +1057,33 @@ flowboxchild {{
     background-color: {bg_alt};
     border: 1px solid {surface};
     border-radius: {r_tile}px;
-    margin: 6px 20px 4px 20px;
-    padding: 10px 12px;
+    margin: 4px 20px 2px 20px;
+    padding: 7px 10px;
 }}
 
 .display-stage-header {{
-    padding: 0 2px 8px 2px;
+    padding: 0 2px 5px 2px;
 }}
 
 .display-stage-index {{
     background-color: {accent};
     color: {bg};
-    border-radius: 6px;
-    min-width: 22px;
-    min-height: 22px;
-    padding: 0 6px;
-    font-size: 12px;
+    border-radius: 5px;
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0 5px;
+    font-size: 11px;
     font-weight: 800;
 }}
 
 .display-stage-title {{
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 800;
     color: {fg};
 }}
 
 .display-stage-connector {{
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 600;
     color: {fg_muted};
 }}
@@ -1092,8 +1092,8 @@ flowboxchild {{
     background-color: {surface};
     color: {fg_muted};
     border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 11px;
+    padding: 1px 7px;
+    font-size: 10px;
     font-weight: 700;
 }}
 
@@ -1113,7 +1113,7 @@ flowboxchild {{
 }}
 
 .display-stage-hint {{
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 600;
     color: {fg_muted};
 }}
@@ -1128,9 +1128,9 @@ flowboxchild {{
     color: {fg};
     border: 1px solid {border};
     border-radius: 999px;
-    padding: 3px 11px;
+    padding: 2px 9px;
     min-height: 0;
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 700;
     transition: all 120ms ease;
 }}
@@ -1145,14 +1145,14 @@ flowboxchild {{
 }}
 
 .display-stage-tabs {{
-    padding-top: 8px;
+    padding-top: 5px;
 }}
 
 .display-stage-tab {{
     background-color: transparent;
     border: 1px solid {surface};
     border-radius: 999px;
-    padding: 4px 10px;
+    padding: 2px 8px;
     transition: all 120ms ease;
 }}
 
@@ -1174,8 +1174,8 @@ flowboxchild {{
     background-color: {surface};
     color: {fg};
     border-radius: 999px;
-    min-width: 18px;
-    min-height: 18px;
+    min-width: 16px;
+    min-height: 16px;
     font-size: 10px;
     font-weight: 800;
 }}
@@ -1186,13 +1186,13 @@ flowboxchild {{
 }}
 
 .display-stage-tab-name {{
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 700;
     color: {fg};
 }}
 
 .display-stage-tab-meta {{
-    font-size: 11px;
+    font-size: 10px;
     color: {fg_muted};
 }}
 
@@ -1201,33 +1201,33 @@ flowboxchild {{
     background-color: {bg_alt};
     border: 1px solid {surface};
     border-radius: {r_tile}px;
-    margin: 2px 4px 6px 4px;
+    margin: 0 4px 2px 4px;
     padding: 0;
 }}
 
 .display-section-card.compact {{
-    padding: 4px 6px;
+    padding: 3px 5px;
 }}
 
 .display-card-header {{
-    padding: 9px 14px 7px 14px;
+    padding: 6px 12px 5px 12px;
     border-bottom: 1px solid alpha({surface}, 0.85);
 }}
 
 .display-card-icon {{
-    font-size: 13px;
+    font-size: 12px;
     color: {accent2};
 }}
 
 .display-card-title {{
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 800;
     letter-spacing: 0.4px;
     color: {fg_muted};
 }}
 
 .display-card-rows {{
-    padding: 5px 6px;
+    padding: 3px 5px;
 }}
 
 .display-section-card.compact .display-card-rows {{
@@ -1236,13 +1236,33 @@ flowboxchild {{
 
 .display-card-row {{
     margin: 0;
-    padding: 8px 10px;
+    padding: 5px 9px;
+    min-height: 30px;
+}}
+
+.display-card-row .item-icon {{
+    min-width: 28px;
+    min-height: 28px;
+    font-size: 15px;
+}}
+
+.display-card-row .item-title {{
+    font-size: 13px;
+}}
+
+.display-card-row .item-subtitle {{
+    font-size: 11px;
+}}
+
+.display-card-row .item-badge {{
+    padding: 2px 8px;
+    font-size: 10px;
 }}
 
 .display-card-sep {{
     background-color: alpha({surface}, 0.65);
     min-height: 1px;
-    margin: 1px 10px;
+    margin: 0 10px;
 }}
 
 .display-section-card .item-bar-track {{

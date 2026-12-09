@@ -83,6 +83,7 @@ impl BarManager {
         }
 
         self.handles.refresh_workspaces();
+        self.handles.refresh_display_info();
     }
 
     /// Rebuilds only if the set of monitors that should have a bar changed (e.g. an output
@@ -104,6 +105,8 @@ impl BarManager {
         };
         if wanted != self.connectors {
             self.rebuild(app, config, action_tx);
+        } else {
+            self.handles.refresh_display_info();
         }
     }
 

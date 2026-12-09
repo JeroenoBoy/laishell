@@ -257,6 +257,7 @@ pub struct BuiltBarWidgets {
     workspaces_bars: Vec<Rc<WorkspaceBar>>,
     pub active_window_labels: Vec<gtk4::Label>,
     pub mode_labels: Vec<gtk4::Label>,
+    refresh_rate_labels: Vec<(String, gtk4::Label)>,
 }
 
 impl BuiltBarWidgets {
@@ -309,6 +310,18 @@ impl BuiltBarWidgets {
         }
     }
 
+    pub fn refresh_display_info(&self) {
+        if self.refresh_rate_labels.is_empty() {
+            return;
+        }
+        let monitors = display::list_monitors();
+        for (connector, label) in &self.refresh_rate_labels {
+            let (text, tooltip) = refresh_rate_summary(&monitors, connector);
+            label.set_text(&text);
+            label.set_tooltip_text(Some(&tooltip));
+        }
+    }
+
     pub fn set_active_window(&self, title: &str) {
         for label in &self.active_window_labels {
             label.set_text(title);
@@ -352,6 +365,7 @@ pub fn build_widget_by_name(
         "temp" | "temperature" => Some(opens_monitor(build_temp(), &ctx.action_tx)),
         "battery" => Some(build_battery()),
         "brightness" | "display" => Some(build_brightness(ctx.action_tx.clone())),
+        "refresh_rate" | "refresh" | "hz" => Some(build_refresh_rate(ctx, handles)),
         "network" | "wifi" => Some(build_network(ctx.action_tx.clone())),
         "bluetooth" | "bt" => Some(build_bluetooth(ctx.action_tx.clone())),
         "audio" | "volume" => Some(build_audio(ctx.action_tx.clone())),
@@ -811,6 +825,56 @@ fn build_brightness(action_tx: async_channel::Sender<BarAction>) -> gtk4::Widget
     .upcast()
 }
 
+fn refresh_rate_summary(monitors: &[hyprland::HyprMonitor], connector: &str) -> (String, String) {
+    let target = if !connector.is_empty() {
+        monitors.iter().find(|m| m.name == connector)
+    } else {
+        None
+    }
+    .or_else(|| monitors.iter().find(|m| m.focused && !m.disabled))
+    .or_else(|| monitors.iter().find(|m| !m.disabled))
+    .or_else(|| monitors.first());
+
+    if let Some(mon) = target {
+        let hz = mon.refresh_rate.round() as u32;
+        let vrr = if mon.vrr { " · VRR active" } else { "" };
+        (
+            format!("󰓅 {hz} Hz"),
+            format!(
+                "{} · {}×{} @ {:.2} Hz{vrr}\nClick to open Display Settings",
+                mon.name, mon.width, mon.height, mon.refresh_rate
+            ),
+        )
+    } else {
+        (
+            "󰓅 -- Hz".to_string(),
+            "Refresh rate unavailable\nClick to open Display Settings".to_string(),
+        )
+    }
+}
+
+fn build_refresh_rate(ctx: &BarWidgetContext, handles: &mut BuiltBarWidgets) -> gtk4::Widget {
+    let label = gtk4::Label::new(Some("󰓅 -- Hz"));
+    label.add_css_class("bar-pill");
+    let connector = ctx.connector.clone();
+    handles
+        .refresh_rate_labels
+        .push((connector.clone(), label.clone()));
+
+    spawn_polled_label(&label, Duration::from_secs(4), move || {
+        let monitors = display::list_monitors();
+        let (text, tooltip) = refresh_rate_summary(&monitors, &connector);
+        (text, Some(tooltip), None)
+    });
+
+    make_clickable_pill(
+        &label,
+        ctx.action_tx.clone(),
+        BarAction::OpenModule("display".to_string()),
+    )
+    .upcast()
+}
+
 fn build_audio(action_tx: async_channel::Sender<BarAction>) -> gtk4::Widget {
     let label = gtk4::Label::new(Some("󰕾 --"));
     label.add_css_class("bar-pill");
@@ -1064,5 +1128,39 @@ mod tests {
         assert_eq!(ids("HDMI-A-1"), vec![5]);
         // An unknown connector keeps the old behaviour and shows every workspace.
         assert_eq!(ids(""), vec![1, 2, 5]);
+    }
+
+    #[test]
+    fn refresh_rate_summary_matches_bar_monitor_and_falls_back() {
+        let mk = |id: i32, name: &str, hz: f64, focused: bool, vrr: bool| -> hyprland::HyprMonitor {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "name": name,
+                "width": 1920,
+                "height": 1080,
+                "refreshRate": hz,
+                "x": 0,
+                "y": 0,
+                "scale": 1.0,
+                "focused": focused,
+                "vrr": vrr,
+                "disabled": false
+            }))
+            .unwrap()
+        };
+        let mons = vec![
+            mk(0, "eDP-1", 120.0, true, false),
+            mk(1, "DP-4", 143.98, false, true),
+        ];
+
+        let (text, tip) = refresh_rate_summary(&mons, "DP-4");
+        assert_eq!(text, "󰓅 144 Hz");
+        assert!(tip.contains("DP-4") && tip.contains("VRR active"));
+
+        let (fallback_text, _) = refresh_rate_summary(&mons, "");
+        assert_eq!(fallback_text, "󰓅 120 Hz");
+
+        let (empty_text, _) = refresh_rate_summary(&[], "eDP-1");
+        assert_eq!(empty_text, "󰓅 -- Hz");
     }
 }

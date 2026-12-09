@@ -166,6 +166,8 @@ pub enum ExCommand {
     SetVrr(String),
     /// `:mirror off` / `:unmirror`: every mirroring screen gets its own picture again.
     StopMirroring,
+    /// `:identify` / `:display identify`: flash display numbers and names on every screen.
+    IdentifyDisplays,
     SetDpms {
         state: String,
         monitor: Option<String>,
@@ -1298,6 +1300,10 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
         {
             ExCommand::StopMirroring
         }
+        "identify" | "identify-displays" | "identify-screens" => ExCommand::IdentifyDisplays,
+        "display" | "disp" | "monitors" | "screen" if arg.eq_ignore_ascii_case("identify") => {
+            ExCommand::IdentifyDisplays
+        }
         "dpms" if !arg.is_empty() => {
             let mut sp = arg.split_whitespace();
             let state = sp.next().unwrap_or("").to_string();
@@ -1500,6 +1506,12 @@ pub fn ex_command_completions(
             ":mirror off  (:unmirror)",
             "Stop mirroring: every screen shows its own picture again",
             "󰍹",
+        ),
+        (
+            "identify",
+            ":identify  (:display identify)",
+            "Flash display numbers and connector names on every screen",
+            "󰋼",
         ),
         (
             "dpms ",
@@ -2311,6 +2323,24 @@ mod tests {
             parse_ex_command(":mirror DP-1", &reg),
             ExCommand::StopMirroring
         );
+    }
+
+    #[test]
+    fn command_line_identifies_displays() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        for cmd in [
+            ":identify",
+            ":identify-screens",
+            ":identify-displays",
+            ":display identify",
+            ":monitors identify",
+        ] {
+            assert_eq!(
+                parse_ex_command(cmd, &reg),
+                ExCommand::IdentifyDisplays,
+                "{cmd}"
+            );
+        }
     }
 
     #[test]

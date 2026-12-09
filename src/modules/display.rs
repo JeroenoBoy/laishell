@@ -363,12 +363,37 @@ impl CommandModule for DisplayModule {
                 },
                 "dpms" => {
                     if matches!(action, ItemAction::Select | ItemAction::Toggle) {
-                        return outcome(display::toggle_monitor_dpms(mon));
+                        if mon.dpms_status {
+                            return ModuleOutcome::Confirm {
+                                prompt: format!(
+                                    "Turn off {} screen? The panel will go blank until woken or turned back on.",
+                                    mon.name
+                                ),
+                                action_id: format!("dpms-off:{}", mon.name),
+                            };
+                        }
+                        return outcome(display::set_dpms_command("on", Some(&mon.name)));
                     }
                     return ModuleOutcome::Stay(None);
                 }
                 "enable" => {
                     if matches!(action, ItemAction::Select | ItemAction::Toggle) {
+                        if !mon.disabled {
+                            let enabled_count =
+                                monitors.iter().filter(|m| !m.disabled).count();
+                            if enabled_count <= 1 {
+                                return ModuleOutcome::Error(
+                                    "Can't turn off your only active monitor".to_string(),
+                                );
+                            }
+                            return ModuleOutcome::Confirm {
+                                prompt: format!(
+                                    "Disable {}? Open windows on this monitor will move to your other screens.",
+                                    mon.name
+                                ),
+                                action_id: format!("disable:{}", mon.name),
+                            };
+                        }
                         return outcome(display::toggle_monitor_enabled(mon));
                     }
                     return ModuleOutcome::Stay(None);
@@ -441,6 +466,21 @@ impl CommandModule for DisplayModule {
 
         ModuleOutcome::Stay(None)
     }
+
+    fn confirm(&self, action_id: &str, _ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        if let Some(mon_name) = action_id.strip_prefix("disable:") {
+            let monitors = display::list_monitors();
+            return match monitors.iter().find(|m| m.name == mon_name) {
+                Some(mon) if !mon.disabled => outcome(display::toggle_monitor_enabled(mon)),
+                Some(_) => ModuleOutcome::Refresh(Some(format!("{mon_name} is already disabled"))),
+                None => ModuleOutcome::Error(format!("Monitor `{mon_name}` no longer connected")),
+            };
+        }
+        if let Some(mon_name) = action_id.strip_prefix("dpms-off:") {
+            return outcome(display::set_dpms_command("off", Some(mon_name)));
+        }
+        ModuleOutcome::Stay(None)
+    }
 }
 
 fn outcome(res: Result<String, String>) -> ModuleOutcome {
@@ -460,7 +500,7 @@ fn copy_hyprland_config_outcome() -> ModuleOutcome {
     ModuleOutcome::CopyToClipboard {
         text,
         message: format!(
-            "Copied Hyprland config for {count} display{}",
+            "Copied Hyprland Lua config for {count} display{}",
             if count == 1 { "" } else { "s" }
         ),
     }
@@ -517,6 +557,9 @@ fn append_monitor_controls(
 ) {
     let id_suffix = &mon.name;
 
+    // 1. Screen & sync section (Brightness + VRR) at the top
+    append_screen_controls(items, Some(mon), tab, brightness, vrr);
+
     if mon.disabled {
         items.push(tag_tab(
             ModuleItem::new(
@@ -547,12 +590,10 @@ fn append_monitor_controls(
                 .with_meta("mon_setting", "reset"),
             tab,
         ));
-
-        append_screen_controls(items, Some(mon), tab, brightness, vrr);
         return;
     }
 
-    // 1. Picture section: Resolution, Refresh Rate, Scale, Orientation
+    // 2. Picture section: Resolution, Refresh Rate, Scale, Orientation
     let unique_res = display::unique_resolutions(mon);
     let native = display::native_resolution(mon);
     let is_native = native == Some((mon.width, mon.height));
@@ -726,9 +767,6 @@ fn append_monitor_controls(
         ));
     }
 
-    // 3. Screen & sync section (Brightness + VRR)
-    append_screen_controls(items, Some(mon), tab, brightness, vrr);
-
     // 4. Power & actions section
     if all_monitors.len() >= 2 {
         items.push(tag_tab(
@@ -764,12 +802,12 @@ fn append_monitor_controls(
     ));
 
     items.push(tag_tab(
-        ModuleItem::new(format!("copycfg:{id_suffix}"), "Copy Hyprland monitor rules")
-            .with_subtitle("Copy `monitor = ...` lines for your current setup (shortcut: y)")
+        ModuleItem::new(format!("copycfg:{id_suffix}"), "Copy Hyprland monitor config")
+            .with_subtitle("Copy hl.monitor({ ... }) Lua rules for your current setup (shortcut: y)")
             .with_icon("󰆏")
             .with_badge("Copy", BadgeStyle::Normal)
             .with_section("Power & actions")
-            .with_search("copy export config hyprland monitor rules clipboard")
+            .with_search("copy export config lua hyprland monitor rules clipboard")
             .with_meta("copy_config", "1"),
         tab,
     ));
@@ -1320,5 +1358,21 @@ mod tests {
             assert_eq!(module.current_view(), DisplayView::Main);
             assert!(module.breadcrumb_suffix().is_none());
         }
+    }
+
+    #[test]
+    fn screen_and_sync_section_appears_first() {
+        let mon: HyprMonitor = serde_json::from_value(serde_json::json!({
+            "id": 0, "name": "eDP-1", "width": 2880, "height": 1920,
+            "refreshRate": 120.0, "x": 0, "y": 0, "scale": 1.5,
+            "transform": 0, "focused": true, "dpmsStatus": true, "disabled": false
+        }))
+        .unwrap();
+        let mut items = Vec::new();
+        append_monitor_controls(&mut items, &mon, &[mon.clone()], None, Some(70), 1);
+        assert_eq!(
+            items.first().and_then(|it| it.meta.get("section")).map(String::as_str),
+            Some("Screen & sync")
+        );
     }
 }

@@ -144,7 +144,7 @@ pub fn build_display_stage(
         .unwrap_or(&monitors[0]);
 
     // 1. Top header strip: selected monitor specs + live drag coordinate readout + Identify button
-    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     header.add_css_class("display-stage-header");
 
     let num_pill = gtk4::Label::new(Some(&active_mon.index.to_string()));
@@ -165,9 +165,9 @@ pub fn build_display_stage(
         header.append(&conn_lbl);
     }
 
-    let pills = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let pills = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     pills.set_valign(gtk4::Align::Center);
-    pills.set_margin_start(4);
+    pills.set_margin_start(2);
 
     if active_mon.disabled {
         pills.append(&spec_pill("Disabled", Some("danger")));
@@ -225,7 +225,7 @@ pub fn build_display_stage(
     let area = gtk4::DrawingArea::new();
     area.add_css_class("display-stage-canvas");
     area.set_hexpand(true);
-    area.set_content_height(if multi { 176 } else { 132 });
+    area.set_content_height(if multi { 132 } else { 98 });
 
     let state = Rc::new(RefCell::new(StageState {
         monitors: monitors.clone(),
@@ -545,11 +545,11 @@ fn draw_stage(
 
         let box_w = (max_x - min_x).max(320.0);
         let box_h = (max_y - min_y).max(200.0);
-        let pad_x = if multi_active { 54.0 } else { 40.0 };
-        let pad_y = if disabled.is_empty() { 24.0 } else { 30.0 };
+        let pad_x = if multi_active { 42.0 } else { 32.0 };
+        let pad_y = if disabled.is_empty() { 14.0 } else { 22.0 };
         let avail_w = (w - pad_x * 2.0).max(80.0);
-        let avail_h = (h - pad_y * 2.0 - 8.0).max(56.0);
-        let max_scale = if multi_active { 0.14 } else { 0.075 };
+        let avail_h = (h - pad_y * 2.0 - 6.0).max(48.0);
+        let max_scale = if multi_active { 0.12 } else { 0.062 };
         let scale = (avail_w / box_w).min(avail_h / box_h).min(max_scale);
 
         let drawn_w = box_w * scale;

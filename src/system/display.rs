@@ -980,33 +980,38 @@ pub fn short_position_badge(mon: &HyprMonitor, monitors: &[HyprMonitor]) -> Stri
     }
 }
 
-/// Generates copy-ready Hyprland `monitor = ...` lines for all connected displays.
+/// Generates copy-ready Hyprland Lua `hl.monitor({ ... })` rules for all connected displays.
 pub fn export_hyprland_config(monitors: &[HyprMonitor]) -> String {
-    let mut lines = Vec::new();
+    let mut blocks = Vec::new();
     for m in monitors {
+        let mut fields = vec![format!("    output = {},", hyprland::lua_str(&m.name))];
         if m.disabled {
-            lines.push(format!("monitor = {}, disable", m.name));
+            fields.push("    disabled = true,".to_string());
         } else if let Some(src) = m.mirror_source_name(monitors) {
-            lines.push(format!(
-                "monitor = {}, preferred, auto, {}, mirror, {src}",
-                m.name,
-                format_scale(m.scale)
+            fields.push("    mode = \"preferred\",".to_string());
+            fields.push("    position = \"auto\",".to_string());
+            fields.push(format!(
+                "    scale = {},",
+                hyprland::lua_str(&format_scale(m.scale))
             ));
+            fields.push(format!("    mirror = {},", hyprland::lua_str(&src)));
+            if m.transform != 0 {
+                fields.push(format!("    transform = {},", m.transform));
+            }
         } else {
             let mode = format!("{}x{}@{:.2}", m.width, m.height, m.refresh_rate);
             let pos = format!("{}x{}", m.x, m.y);
             let scale = format_scale(m.scale);
-            if m.transform == 0 {
-                lines.push(format!("monitor = {}, {mode}, {pos}, {scale}", m.name));
-            } else {
-                lines.push(format!(
-                    "monitor = {}, {mode}, {pos}, {scale}, transform, {}",
-                    m.name, m.transform
-                ));
+            fields.push(format!("    mode = {},", hyprland::lua_str(&mode)));
+            fields.push(format!("    position = {},", hyprland::lua_str(&pos)));
+            fields.push(format!("    scale = {},", hyprland::lua_str(&scale)));
+            if m.transform != 0 {
+                fields.push(format!("    transform = {},", m.transform));
             }
         }
+        blocks.push(format!("hl.monitor({{\n{}\n}})", fields.join("\n")));
     }
-    lines.join("\n")
+    blocks.join("\n\n")
 }
 
 pub fn apply_multi_monitor_layout(layout: &str) -> Result<String, String> {
@@ -1274,10 +1279,40 @@ mod tests {
     fn export_hyprland_config_formats_rules() {
         let a = mk_mon(0, "eDP-1", 2880, 1920, 120.0, 0, 0, 1.5, 0);
         let b = mk_mon(1, "DP-1", 2560, 1440, 144.0, 1920, 0, 1.0, 1);
-        let cfg = export_hyprland_config(&[a, b]);
-        assert_eq!(
-            cfg,
-            "monitor = eDP-1, 2880x1920@120.00, 0x0, 1.5\nmonitor = DP-1, 2560x1440@144.00, 1920x0, 1, transform, 1"
-        );
+        let mut c = mk_mon(2, "HDMI-A-1", 1920, 1080, 60.0, 0, 0, 1.0, 0);
+        c.mirror_of = "0".to_string();
+        let mut d = mk_mon(3, "DP-2", 1920, 1080, 60.0, 0, 0, 1.0, 0);
+        d.disabled = true;
+
+        let cfg = export_hyprland_config(&[a, b, c, d]);
+        let expected = "\
+hl.monitor({
+    output = \"eDP-1\",
+    mode = \"2880x1920@120.00\",
+    position = \"0x0\",
+    scale = \"1.5\",
+})
+
+hl.monitor({
+    output = \"DP-1\",
+    mode = \"2560x1440@144.00\",
+    position = \"1920x0\",
+    scale = \"1\",
+    transform = 1,
+})
+
+hl.monitor({
+    output = \"HDMI-A-1\",
+    mode = \"preferred\",
+    position = \"auto\",
+    scale = \"1\",
+    mirror = \"eDP-1\",
+})
+
+hl.monitor({
+    output = \"DP-2\",
+    disabled = true,
+})";
+        assert_eq!(cfg, expected);
     }
 }

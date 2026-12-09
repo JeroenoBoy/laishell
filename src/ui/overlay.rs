@@ -1301,6 +1301,12 @@ impl CommandOverlay {
                 let res = display::stop_all_mirroring();
                 self.finish_ex_result(res, Some("display"), self_rc);
             }
+            ExCommand::IdentifyDisplays => {
+                self.flash_identify_displays();
+                if self.visible {
+                    self.render(self_rc);
+                }
+            }
             ExCommand::SetDpms { state, monitor } => {
                 let res = display::set_dpms_command(&state, monitor.as_deref());
                 self.finish_ex_result(res, Some("display"), self_rc);
@@ -2776,7 +2782,7 @@ impl CommandOverlay {
                     card.append(&header);
                 }
 
-                let rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                let rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
                 rows_box.add_css_class("display-card-rows");
                 card.append(&rows_box);
 
