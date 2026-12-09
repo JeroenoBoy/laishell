@@ -668,6 +668,12 @@ impl VimState {
                 start_filter: true,
             },
             KeyInput::Char(ch) => {
+                if let Some(shortcut) = registry.shortcut_by_key(ch) {
+                    return VimEffect::ExecuteExCommand(parse_ex_command(
+                        &shortcut.command,
+                        registry,
+                    ));
+                }
                 if let Some(module) = registry.by_key(ch) {
                     VimEffect::OpenModule {
                         id: module.id().to_string(),
@@ -1002,6 +1008,20 @@ impl VimState {
                 return true;
             }
         }
+        // In a tabbed list the item may sit in another tab (coming back from a detail page
+        // resets the tabs): switch to its tab and look again.
+        let tab = self
+            .all_items
+            .iter()
+            .find(|it| it.id == id)
+            .and_then(|it| it.meta.get("tab").cloned());
+        if let Some(idx) = tab.and_then(|t| self.categories.iter().position(|(n, _)| *n == t)) {
+            if idx != self.category_idx {
+                self.category_idx = idx;
+                self.recompute_filter();
+                return self.select_by_id(id);
+            }
+        }
         false
     }
 
@@ -1199,6 +1219,27 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
         "reload" => ExCommand::Reload,
         "source" if arg.is_empty() => ExCommand::Reload,
         "leader" | "menu" | "hub" => ExCommand::OpenLeader,
+        "open" | "o" if !arg.is_empty() => match registry.by_id(arg) {
+            Some(module) => ExCommand::OpenModule(module.id().to_string()),
+            None if matches!(arg, "leader" | "menu" | "hub") => ExCommand::OpenLeader,
+            None => ExCommand::Unknown(trimmed.to_string()),
+        },
+        "dnd" => ExCommand::ModuleCommand {
+            module: "notifications".to_string(),
+            args: format!("dnd {arg}").trim().to_string(),
+        },
+        "notify" | "notifications" | "notif" if !arg.is_empty() => ExCommand::ModuleCommand {
+            module: "notifications".to_string(),
+            args: arg.to_string(),
+        },
+        "gh" | "github" if !arg.is_empty() => ExCommand::ModuleCommand {
+            module: "github".to_string(),
+            args: arg.to_string(),
+        },
+        "kill" | "pkill" | "ps" if !arg.is_empty() => ExCommand::ModuleCommand {
+            module: "processes".to_string(),
+            args: format!("{verb} {arg}"),
+        },
         "lock" | "sleep" | "suspend" | "hibernate" | "logout" | "reboot" | "restart"
         | "shutdown" | "poweroff" => ExCommand::Power(verb),
         "mute" => ExCommand::ToggleMute,
@@ -1288,6 +1329,10 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             module: "clock".to_string(),
             args: format!("stopwatch {arg}"),
         },
+        "nix" | "ns" | "nixpkgs" | "nixos" if !arg.is_empty() => ExCommand::ModuleCommand {
+            module: "nix".to_string(),
+            args: arg.to_string(),
+        },
         "fw" | "windows" | "window" | "win" if !arg.is_empty() => {
             ExCommand::FindWindow(arg.to_string())
         }
@@ -1356,7 +1401,10 @@ pub fn ex_command_completions(
     for m in registry.all() {
         all.push(CommandCompletion {
             insert_text: m.id().to_string(),
-            label: format!(":{}  (:{})", m.id(), m.key()),
+            label: match registry.key_of(m.as_ref()) {
+                Some(k) => format!(":{}  (:{k})", m.id()),
+                None => format!(":{}", m.id()),
+            },
             description: m.description().to_string(),
             icon: m.icon().to_string(),
             category: "Module".to_string(),
@@ -1481,6 +1529,42 @@ pub fn ex_command_completions(
             ":sw <start | stop | lap | reset>  (:stopwatch)",
             "Control the stopwatch",
             "󱎫",
+        ),
+        (
+            "nix ",
+            ":nix <query>  (:ns)",
+            "Search nixpkgs packages, NixOS options and flakes",
+            "󱄅",
+        ),
+        (
+            "open ",
+            ":open <module>",
+            "Open a module (handy for shortcuts and hotkeys)",
+            "󰏌",
+        ),
+        (
+            "dnd",
+            ":dnd [on|off]",
+            "Toggle do not disturb (notification pop-ups)",
+            "󰂛",
+        ),
+        (
+            "notify ",
+            ":notify <clear|dnd>",
+            "Clear the notification center or toggle do not disturb",
+            "󰂚",
+        ),
+        (
+            "kill ",
+            ":kill <name|pid>  (:pkill)",
+            "Terminate processes by name or PID (asks first)",
+            "󰅙",
+        ),
+        (
+            "gh ",
+            ":gh <refresh|repo owner/name|#123>",
+            "GitHub pull requests and issues",
+            "󰊤",
         ),
         (
             "docker ",

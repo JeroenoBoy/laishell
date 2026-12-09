@@ -98,9 +98,14 @@ pub fn run_daemon(
 
         let current_config = Rc::new(RefCell::new(config.clone()));
 
+        // Shortcut hotkeys (`keybinds.shortcuts[].global`) are registered with Hyprland.
+        apply_global_hotkeys(&config);
+
         // Built-in lockscreen (`laishell lock`) and polkit password pop-up.
         let lock_screen = crate::lock::LockScreen::new();
         let polkit_agent = crate::polkit::PolkitAgent::start(&config.polkit);
+        // Notification pop-ups and history (`org.freedesktop.Notifications`).
+        let notify_daemon = crate::notify::NotificationDaemon::start(&config.notifications);
         // Auto lock / screen off / suspend timers, lock before sleep, `loginctl lock-session`.
         let idle_ctl = crate::lock::idle::IdleController::start(lock_screen.clone(), &config);
 
@@ -198,6 +203,7 @@ pub fn run_daemon(
         {
             let bar_mgr = Rc::clone(&bar_manager);
             let schedule_bar_rebuild = Rc::clone(&schedule_bar_rebuild);
+            let cfg_for_hotkeys = Rc::clone(&current_config);
             let schedule_workspaces_refresh = Rc::clone(&schedule_workspaces_refresh);
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(ev) = hypr_rx.recv().await {
@@ -207,7 +213,11 @@ pub fn run_daemon(
                             bar_mgr.borrow().set_active_window(&title);
                         }
                         hyprland::HyprEvent::MonitorsChanged => schedule_bar_rebuild(true),
-                        hyprland::HyprEvent::ConfigReloaded => schedule_bar_rebuild(false),
+                        hyprland::HyprEvent::ConfigReloaded => {
+                            schedule_bar_rebuild(false);
+                            // A Hyprland config reload drops binds added at runtime.
+                            apply_global_hotkeys(&cfg_for_hotkeys.borrow());
+                        }
                     }
                 }
             });
@@ -255,6 +265,7 @@ pub fn run_daemon(
                             ov_ref
                                 .borrow_mut()
                                 .update_config(new_cfg.clone(), new_state, new_reg);
+                            apply_global_hotkeys(&new_cfg);
                             idle_ctl.reload(&new_cfg);
                             *cfg_ref.borrow_mut() = new_cfg;
                         }
@@ -266,6 +277,7 @@ pub fn run_daemon(
                         }
                         OverlaySignal::SettingsChanged => {
                             let cfg = cfg_ref.borrow().clone();
+                            apply_global_hotkeys(&cfg);
                             bar_mgr.borrow_mut().rebuild(&app_ref, &cfg, &bar_tx);
                             idle_ctl.reload(&cfg);
                         }
@@ -291,6 +303,7 @@ pub fn run_daemon(
             let custom_reg_ref = Rc::clone(&custom_register);
             let lock_screen = lock_screen.clone();
             let polkit_agent = polkit_agent.clone();
+            let notify_daemon = notify_daemon.clone();
             let idle_ctl = idle_ctl.clone();
 
             glib::MainContext::default().spawn_local(async move {
@@ -335,6 +348,10 @@ pub fn run_daemon(
                             if let Some(agent) = polkit_agent.as_ref() {
                                 agent.update_config(&new_cfg.polkit);
                             }
+                            if let Some(d) = notify_daemon.as_ref() {
+                                d.update_config(&new_cfg.notifications);
+                            }
+                            apply_global_hotkeys(&new_cfg);
                             idle_ctl.reload(&new_cfg);
                             *cfg_ref.borrow_mut() = new_cfg;
                         }
@@ -383,4 +400,14 @@ pub fn run_daemon(
     let empty_args: Vec<String> = Vec::new();
     app.run_with_args(&empty_args);
     Ok(())
+}
+
+/// Registers the shortcut hotkeys with Hyprland on a worker thread (`hyprctl` round trips).
+fn apply_global_hotkeys(config: &crate::config::Config) {
+    let shortcuts = config.effective_keybinds(&RuntimeState::load()).shortcuts;
+    std::thread::spawn(move || {
+        for err in crate::system::keybinds::apply(&shortcuts) {
+            eprintln!("laishell: shortcut hotkeys: {err}");
+        }
+    });
 }

@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::modules::emoji_data::{KAOMOJI, SYMBOL_SECTIONS};
+use crate::modules::emoji_data::{KAOMOJI_SECTIONS, SYMBOL_SECTIONS};
 use crate::modules::{
     CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome, ModuleViewMode,
 };
@@ -107,18 +107,21 @@ impl CommandModule for EmojiModule {
         }
 
         // 3. Text emoticons (kaomoji): wide, so they get fewer columns and smaller text
-        for (text, name) in KAOMOJI {
-            items.push(
-                ModuleItem::new(*text, *name)
-                    .with_subtitle("Text emoticon")
-                    .with_icon(*text)
-                    .with_search(format!("{name} kaomoji"))
-                    .with_meta("rank", "-10")
-                    .with_meta("tab", "Text emoticons")
-                    .with_meta("tab_icon", "ツ")
-                    .with_meta("cols", "3")
-                    .with_meta("text", "1"),
-            );
+        for (section, list) in KAOMOJI_SECTIONS {
+            for (text, name) in *list {
+                items.push(
+                    ModuleItem::new(*text, *name)
+                        .with_subtitle(*section)
+                        .with_icon(*text)
+                        .with_search(format!("{name} {section} kaomoji"))
+                        .with_meta("rank", "-10")
+                        .with_meta("tab", "Text emoticons")
+                        .with_meta("tab_icon", "ツ")
+                        .with_meta("section", *section)
+                        .with_meta("cols", "3")
+                        .with_meta("text", "1"),
+                );
+            }
         }
 
         items

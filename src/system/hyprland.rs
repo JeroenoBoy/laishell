@@ -184,13 +184,13 @@ fn hypr_ok(args: &[&str]) -> Result<(), String> {
 }
 
 /// Escapes a string for use inside a double-quoted Lua literal.
-fn lua_str(s: &str) -> String {
+pub(crate) fn lua_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Hyprland >= 0.55 with a Lua config rejects `hyprctl keyword`, so every mutation first tries the
 /// Lua API (`hyprctl eval` / `hyprctl dispatch hl.dsp...`) and falls back to the legacy command.
-fn lua_then_legacy(lua: &[&str], legacy: &[&str]) -> Result<(), String> {
+pub(crate) fn lua_then_legacy(lua: &[&str], legacy: &[&str]) -> Result<(), String> {
     match hypr_ok(lua) {
         Ok(()) => Ok(()),
         Err(lua_err) => hypr_ok(legacy).map_err(|legacy_err| {
@@ -243,7 +243,7 @@ pub struct HyprClient {
     #[serde(default)]
     pub fullscreen: u8,
     /// 0 = the focused window, 1 = the one before it, and so on (-1 = never focused).
-    #[serde(default = "default_history")]
+    #[serde(default = "default_history", rename = "focusHistoryID")]
     pub focus_history_id: i32,
 }
 

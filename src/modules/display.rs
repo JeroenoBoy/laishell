@@ -67,7 +67,7 @@ impl CommandModule for DisplayModule {
     }
 
     fn aliases(&self) -> Vec<&str> {
-        vec!["disp", "monitor", "monitors", "screen", "brightness"]
+        vec!["disp", "monitors", "screen", "brightness"]
     }
 
     fn on_open(&self) {

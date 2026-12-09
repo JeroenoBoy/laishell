@@ -1295,6 +1295,7 @@ window, .laishell-root {{
     );
 
     css.push_str(&lock_and_polkit_css(config, theme));
+    css.push_str(&notification_css(theme));
 
     let custom_css_path = config_dir().join("custom.css");
     if let Ok(extra) = fs::read_to_string(custom_css_path) {
@@ -1622,6 +1623,107 @@ window.polkit-fail .polkit-card {{
         backdrop = hex_to_rgba(&p.bg, 0.55),
         radius = p.radius,
         radius_lg = p.radius + 4,
+    )
+}
+
+/// Notification pop-ups (`notif-*`): the overlay's card look, theme colours only.
+fn notification_css(theme: &NamedTheme) -> String {
+    let p = &theme.palette;
+    format!(
+        r#"
+/* ================= NOTIFICATIONS ================= */
+window.notif-window {{
+    background: transparent;
+}}
+
+.notif-card {{
+    background: {card_bg};
+    border: 1px solid {border};
+    border-radius: {radius}px;
+    padding: 10px 12px 12px 12px;
+}}
+
+.notif-card.notif-critical {{
+    border-color: {danger};
+}}
+
+.notif-app {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.notif-time {{
+    font-size: 11px;
+    color: {fg_muted};
+}}
+
+.notif-glyph {{
+    color: {fg_muted};
+    font-size: 13px;
+}}
+
+.notif-close {{
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: {fg_muted};
+    min-height: 0;
+    min-width: 0;
+    padding: 0 2px;
+}}
+
+.notif-close:hover {{
+    color: {fg};
+}}
+
+.notif-summary {{
+    font-size: 13px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.notif-body {{
+    font-size: 12px;
+    color: {fg};
+}}
+
+.notif-image {{
+    border-radius: {radius_sm}px;
+}}
+
+.notif-actions {{
+    margin-top: 4px;
+}}
+
+.notif-action {{
+    background: {bg_alt};
+    color: {fg};
+    border: 1px solid {surface};
+    border-radius: {radius_sm}px;
+    box-shadow: none;
+    min-height: 26px;
+    padding: 0 10px;
+}}
+
+.notif-action:hover {{
+    border-color: {accent};
+}}
+
+.bar-pill.notif-unread {{
+    color: {accent};
+}}
+"#,
+        card_bg = hex_to_rgba(&p.bg, p.overlay_opacity.max(0.9)),
+        border = p.border,
+        bg_alt = p.bg_alt,
+        surface = p.surface,
+        fg = p.fg,
+        fg_muted = p.fg_muted,
+        accent = p.accent,
+        danger = p.danger,
+        radius = p.radius + 2,
+        radius_sm = (p.radius * 3 / 4).max(4),
     )
 }
 

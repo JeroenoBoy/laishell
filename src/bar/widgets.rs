@@ -285,10 +285,10 @@ pub fn build_widget_by_name(
         "workspaces" => Some(build_workspaces(handles)),
         "active_window" => Some(build_active_window(handles)),
         "clock" => Some(build_clock(ctx.config.bar.clock_format.clone())),
-        "cpu" => Some(build_cpu()),
-        "memory" | "ram" => Some(build_memory()),
-        "storage" | "disk" => Some(build_storage()),
-        "temp" | "temperature" => Some(build_temp()),
+        "cpu" => Some(opens_monitor(build_cpu(), &ctx.action_tx)),
+        "memory" | "ram" => Some(opens_monitor(build_memory(), &ctx.action_tx)),
+        "storage" | "disk" => Some(opens_monitor(build_storage(), &ctx.action_tx)),
+        "temp" | "temperature" => Some(opens_monitor(build_temp(), &ctx.action_tx)),
         "battery" => Some(build_battery()),
         "brightness" | "display" => Some(build_brightness(ctx.action_tx.clone())),
         "network" | "wifi" => Some(build_network(ctx.action_tx.clone())),
@@ -296,6 +296,7 @@ pub fn build_widget_by_name(
         "audio" | "volume" => Some(build_audio(ctx.action_tx.clone())),
         "wallpaper" => Some(build_wallpaper(ctx.action_tx.clone())),
         "timer" | "stopwatch" | "timers" => Some(build_timer(ctx)),
+        "notifications" | "notification" | "notif" => Some(build_notifications(ctx)),
         "separator" | "sep" => {
             let lbl = gtk4::Label::new(Some("│"));
             lbl.add_css_class("bar-separator");
@@ -331,6 +332,22 @@ fn make_clickable_pill(
         let _ = action_tx.send_blocking(action.clone());
     });
     btn
+}
+
+/// Makes a stats pill (CPU, memory, disk, temperature) open the system monitor when clicked.
+fn opens_monitor(
+    widget: gtk4::Widget,
+    action_tx: &async_channel::Sender<BarAction>,
+) -> gtk4::Widget {
+    match widget.downcast::<gtk4::Label>() {
+        Ok(label) => make_clickable_pill(
+            &label,
+            action_tx.clone(),
+            BarAction::OpenModule("monitor".to_string()),
+        )
+        .upcast(),
+        Err(widget) => widget,
+    }
 }
 
 fn build_mode_indicator(
@@ -412,6 +429,51 @@ fn build_timer(ctx: &BarWidgetContext) -> gtk4::Widget {
             label.set_text(&text);
             label.set_tooltip_text(tooltip.as_deref());
             set_css_class(&label, "timer-done", alert);
+            glib::ControlFlow::Continue
+        }
+    };
+    update();
+    glib::timeout_add_local(Duration::from_millis(500), update);
+    btn.upcast()
+}
+
+/// Bell with the number of unread notifications (a crossed-out bell in do not disturb).
+/// Click opens the notification center.
+fn build_notifications(ctx: &BarWidgetContext) -> gtk4::Widget {
+    use crate::system::notifications as store;
+    let label = gtk4::Label::new(None);
+    label.add_css_class("bar-pill");
+    let btn = make_clickable_pill(
+        &label,
+        ctx.action_tx.clone(),
+        BarAction::OpenModule("notifications".to_string()),
+    );
+    let last = std::cell::Cell::new(u64::MAX);
+    let update = {
+        let label = label.downgrade();
+        move || {
+            let Some(label) = label.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let generation = store::generation();
+            if last.replace(generation) == generation {
+                return glib::ControlFlow::Continue;
+            }
+            let unread = store::unread();
+            let dnd = store::dnd();
+            let text = match (dnd, unread) {
+                (true, 0) => "󰂛".to_string(),
+                (true, n) => format!("󰂛 {n}"),
+                (false, 0) => "󰂚".to_string(),
+                (false, n) => format!("󰂞 {n}"),
+            };
+            label.set_text(&text);
+            label.set_tooltip_text(Some(&match (dnd, unread) {
+                (true, _) => format!("Do not disturb · {unread} unread"),
+                (false, 0) => "No new notifications".to_string(),
+                (false, n) => format!("{n} new notification{}", if n == 1 { "" } else { "s" }),
+            }));
+            set_css_class(&label, "notif-unread", unread > 0 && !dnd);
             glib::ControlFlow::Continue
         }
     };

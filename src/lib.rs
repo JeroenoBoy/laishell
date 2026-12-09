@@ -4,6 +4,7 @@ pub mod config;
 pub mod ipc;
 pub mod lock;
 pub mod modules;
+pub mod notify;
 pub mod polkit;
 pub mod system;
 pub mod theme;

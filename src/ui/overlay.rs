@@ -126,9 +126,10 @@ impl CommandOverlay {
         app: &gtk4::Application,
         config: Config,
         state: RuntimeState,
-        registry: ModuleRegistry,
+        mut registry: ModuleRegistry,
         signal_tx: async_channel::Sender<OverlaySignal>,
     ) -> Rc<RefCell<Self>> {
+        registry.set_keybinds(&config.effective_keybinds(&state));
         let window = gtk4::ApplicationWindow::new(app);
         window.set_decorated(false);
         window.set_visible(false);
@@ -502,7 +503,13 @@ impl CommandOverlay {
         self.calc_slot.set_size_request(pill_w, -1);
     }
 
-    pub fn update_config(&mut self, config: Config, state: RuntimeState, registry: ModuleRegistry) {
+    pub fn update_config(
+        &mut self,
+        config: Config,
+        state: RuntimeState,
+        mut registry: ModuleRegistry,
+    ) {
+        registry.set_keybinds(&config.effective_keybinds(&state));
         self.config = config;
         self.state = state;
         self.registry = registry;
@@ -590,6 +597,13 @@ impl CommandOverlay {
         };
 
         self.reload_active_module_items();
+        if let Some(id) = self
+            .registry
+            .by_id(&module_id)
+            .and_then(|m| m.initial_selection())
+        {
+            self.vim.select_by_id(&id);
+        }
         self.show();
         self.render(self_rc);
     }
@@ -1098,6 +1112,8 @@ impl CommandOverlay {
                 self.render(self_rc);
             }
             ModuleOutcome::SettingsChanged(msg) => {
+                self.registry
+                    .set_keybinds(&self.config.effective_keybinds(&self.state));
                 let _ = self.signal_tx.send_blocking(OverlaySignal::SettingsChanged);
                 self.apply_content_width();
                 self.reload_active_module_items();
@@ -1857,6 +1873,18 @@ impl CommandOverlay {
                 if let Some(m) = ov.registry.by_id(&mod_id) {
                     m.on_hidden();
                 }
+                // Switched straight to another live module: its render found this loop still
+                // running and didn't start its own, so hand over.
+                let next_is_live = ov.visible
+                    && ov
+                        .vim
+                        .active_module_id
+                        .as_deref()
+                        .and_then(|id| ov.registry.by_id(id))
+                        .is_some_and(|m| m.live_generation().is_some());
+                if next_is_live {
+                    ov.start_live_polling(&rc);
+                }
                 return glib::ControlFlow::Break;
             }
             // Wait while the user types a prompt or answers a confirmation.
@@ -2211,6 +2239,7 @@ impl CommandOverlay {
 
         let cols = self.vim_config().leader_columns.max(1) as i32;
 
+        let module_count = self.registry.all().len();
         for (idx, module) in self.registry.all().iter().enumerate() {
             let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
             card.add_css_class("leader-card");
@@ -2219,7 +2248,12 @@ impl CommandOverlay {
             }
             card.set_hexpand(true);
 
-            let key_lbl = gtk4::Label::new(Some(&module.key().to_string()));
+            let key_text = self
+                .registry
+                .key_of(module.as_ref())
+                .map(|k| k.to_string())
+                .unwrap_or_else(|| "·".to_string());
+            let key_lbl = gtk4::Label::new(Some(&key_text));
             key_lbl.add_css_class("leader-key");
             key_lbl.set_valign(gtk4::Align::Center);
             key_lbl.set_halign(gtk4::Align::Center);
@@ -2258,6 +2292,48 @@ impl CommandOverlay {
             let col = (idx as i32) % cols;
             let row = (idx as i32) / cols;
             grid.attach(&card, col, row, 1, 1);
+        }
+
+        // Shortcuts with a leader key follow the modules.
+        for (n, (key, shortcut)) in self.registry.leader_shortcuts().enumerate() {
+            let idx = (module_count + n) as i32;
+            let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+            card.add_css_class("leader-card");
+            card.set_hexpand(true);
+
+            let key_lbl = gtk4::Label::new(Some(&key.to_string()));
+            key_lbl.add_css_class("leader-key");
+            key_lbl.set_valign(gtk4::Align::Center);
+            key_lbl.set_halign(gtk4::Align::Center);
+            let icon_lbl = gtk4::Label::new(Some("󰌌"));
+            icon_lbl.add_css_class("item-icon");
+            icon_lbl.set_valign(gtk4::Align::Center);
+
+            let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+            text_col.set_hexpand(true);
+            text_col.set_valign(gtk4::Align::Center);
+            let title_lbl = gtk4::Label::new(Some(shortcut.label()));
+            title_lbl.add_css_class("leader-title");
+            title_lbl.set_xalign(0.0);
+            let desc_lbl = gtk4::Label::new(Some(&format!(":{}", shortcut.command.trim())));
+            desc_lbl.add_css_class("leader-desc");
+            desc_lbl.set_xalign(0.0);
+            desc_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            text_col.append(&title_lbl);
+            text_col.append(&desc_lbl);
+
+            card.append(&key_lbl);
+            card.append(&icon_lbl);
+            card.append(&text_col);
+
+            let click = gtk4::GestureClick::new();
+            let command = shortcut.command.clone();
+            let ov = Rc::clone(self_rc);
+            click.connect_released(move |_, _, _, _| {
+                ov.borrow_mut().execute_ex_raw(&command, &ov);
+            });
+            card.add_controller(click);
+            grid.attach(&card, idx % cols, idx / cols, 1, 1);
         }
 
         self.content_box.append(&grid);

@@ -192,6 +192,47 @@ clock:
   # sound: "~/sounds/ding.oga"   # unset = freedesktop alarm sound, "" = silent
   # on_timer_done: "hyprctl notify 1 5000 0 {label}"
 
+# Nix search (`n`, `:nix <query>`): nixpkgs packages, NixOS options and flakes from search.nixos.org
+nix:
+  channel: unstable         # or a release, e.g. "26.05" (h / l on the first page switches)
+  results: 50               # per kind
+
+# System monitor (`m`): CPU, memory, disks, network, sensors, battery, processes
+monitor:
+  interval_ms: 1000
+  top_processes: 8          # shown on the overview
+
+# Leader keys and shortcuts (also editable under `o` › Keybinds; changes there go to overrides.yaml)
+keybinds:
+  modules: {}               # e.g. { wifi: "W", bluetooth: "" }  ("" = no leader key)
+  shortcuts: []
+  # shortcuts:
+  #   - name: "Half volume"
+  #     command: "vol 50"      # any : command (vol 50, open windows, theme nord, dnd, wall random…)
+  #     leader: "z"            # key in the leader menu
+  #     global: "SUPER + SHIFT + V"  # Hyprland hotkey, registered at runtime
+
+# Built-in notification daemon (pop-ups, history in `i`, do not disturb).
+# If swaync / mako / dunst already runs, laishell leaves it alone unless `replace` is set.
+notifications:
+  enabled: true
+  replace: false
+  position: top-right       # top-right | top-left | top-center | bottom-right | bottom-left | bottom-center
+  timeout_ms: 5000          # when the app doesn't say
+  critical_timeout_ms: 0    # 0 = critical pop-ups stay until dismissed
+  max_popups: 4
+  history: 100
+  width: 380
+  margin: 12
+  show_images: true
+  do_not_disturb: false
+
+# GitHub (`h`), through the gh CLI (run `gh auth login` once)
+github:
+  repos: []                 # owner/name repositories whose open PRs and issues are listed too
+  limit: 30
+  cache_secs: 120
+
 # Define custom themes (in addition to built-in: laios, catppuccin-mocha,
 # tokyo-night, nord, rose-pine, gruvbox-dark, kanagawa):
 themes:

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +37,16 @@ pub struct Config {
     pub idle: IdleConfig,
     /// Clock, timers & stopwatch module (`k`) and the `timer` bar widget.
     pub clock: ClockConfig,
+    /// Nix search module (`n`).
+    pub nix: NixConfig,
+    /// System monitor module (`m`).
+    pub monitor: MonitorConfig,
+    /// Leader keys of modules and user shortcuts (leader keys and global Hyprland hotkeys).
+    pub keybinds: KeybindsConfig,
+    /// Built-in notification daemon (pop-ups, history, do not disturb).
+    pub notifications: NotificationsConfig,
+    /// GitHub module (`h`): pull requests and issues through the `gh` CLI.
+    pub github: GithubConfig,
     /// User-defined or overridden theme palettes.
     pub themes: HashMap<String, ThemePalette>,
     /// User-defined extensible command-mode modules.
@@ -59,6 +69,11 @@ impl Default for Config {
             polkit: PolkitConfig::default(),
             idle: IdleConfig::default(),
             clock: ClockConfig::default(),
+            nix: NixConfig::default(),
+            monitor: MonitorConfig::default(),
+            keybinds: KeybindsConfig::default(),
+            notifications: NotificationsConfig::default(),
+            github: GithubConfig::default(),
             themes: HashMap::new(),
             custom_modules: Vec::new(),
         }
@@ -907,6 +922,169 @@ impl Default for PolkitConfig {
     }
 }
 
+/// Nix search (`n`, `:nix <query>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NixConfig {
+    /// Channel searched first: `unstable` or a release like `26.05` (h / l on the module's
+    /// first page switches for the session).
+    pub channel: String,
+    /// Results fetched per kind (packages, options, flake packages, flake options).
+    pub results: usize,
+}
+
+impl Default for NixConfig {
+    fn default() -> Self {
+        Self {
+            channel: "unstable".to_string(),
+            results: 50,
+        }
+    }
+}
+
+/// System monitor (`m`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfig {
+    /// Time between readings, in milliseconds (250 at least).
+    pub interval_ms: u64,
+    /// Processes listed under "Top processes" on the overview.
+    pub top_processes: usize,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: 1000,
+            top_processes: 8,
+        }
+    }
+}
+
+/// Leader keys and shortcuts (`o` › Keybinds edits them; changes go to the overrides file).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeybindsConfig {
+    /// Leader key per module id, replacing the built-in one (`wifi: "W"`). `""` = no key.
+    pub modules: BTreeMap<String, String>,
+    /// Commands bound to a leader key and/or a global Hyprland hotkey.
+    pub shortcuts: Vec<ShortcutConfig>,
+}
+
+/// A shortcut runs any `:` command (`vol 50`, `wifi`, `theme nord`, `open windows`…).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutConfig {
+    /// Shown in the leader menu and the settings page (defaults to the command).
+    pub name: String,
+    /// The `:` command, without the colon.
+    pub command: String,
+    /// One character pressed in the leader menu (`""` = none).
+    pub leader: String,
+    /// Hyprland hotkey such as `"SUPER + SHIFT + V"`, active even while the overlay is closed
+    /// (`""` = none). laishell registers it with Hyprland at runtime.
+    pub global: String,
+}
+
+impl ShortcutConfig {
+    pub fn label(&self) -> &str {
+        if self.name.trim().is_empty() {
+            &self.command
+        } else {
+            &self.name
+        }
+    }
+
+    pub fn leader_key(&self) -> Option<char> {
+        let mut chars = self.leader.trim().chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        }
+    }
+}
+
+/// Corner the notification pop-ups stack in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationPosition {
+    #[default]
+    TopRight,
+    TopLeft,
+    TopCenter,
+    BottomRight,
+    BottomLeft,
+    BottomCenter,
+}
+
+/// Built-in notification daemon (`org.freedesktop.Notifications`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    /// Run the notification daemon. If another one (swaync, mako, dunst) already runs, laishell
+    /// leaves it alone unless `replace` is set.
+    pub enabled: bool,
+    /// Take the notification service over from a running daemon.
+    pub replace: bool,
+    pub position: NotificationPosition,
+    /// How long a pop-up stays when the app doesn't say (milliseconds).
+    pub timeout_ms: u32,
+    /// How long critical pop-ups stay; `0` = until dismissed.
+    pub critical_timeout_ms: u32,
+    /// Pop-ups shown at once; older ones wait in the notification center.
+    pub max_popups: usize,
+    /// Notifications kept in the notification center (`i`).
+    pub history: usize,
+    /// Pop-up width in pixels.
+    pub width: i32,
+    /// Gap between the pop-ups and the screen edge.
+    pub margin: i32,
+    /// Show app images (album art, avatars) in pop-ups.
+    pub show_images: bool,
+    /// Start in do-not-disturb mode (only critical pop-ups; everything still lands in history).
+    pub do_not_disturb: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            replace: false,
+            position: NotificationPosition::TopRight,
+            timeout_ms: 5000,
+            critical_timeout_ms: 0,
+            max_popups: 4,
+            history: 100,
+            width: 380,
+            margin: 12,
+            show_images: true,
+            do_not_disturb: false,
+        }
+    }
+}
+
+/// GitHub module (`h`), backed by the `gh` CLI (run `gh auth login` once).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GithubConfig {
+    /// Repositories (`owner/name`) whose open pull requests and issues are listed as well.
+    pub repos: Vec<String>,
+    /// Results fetched per list.
+    pub limit: usize,
+    /// Lists older than this are fetched again when the module opens (seconds).
+    pub cache_secs: u64,
+}
+
+impl Default for GithubConfig {
+    fn default() -> Self {
+        Self {
+            repos: Vec::new(),
+            limit: 30,
+            cache_secs: 120,
+        }
+    }
+}
+
 /// Clock, timers & stopwatch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1025,6 +1203,10 @@ pub struct SettingsState {
     pub overlay_width: Option<i32>,
     /// Keep running with the lid closed (`idle.ignore_lid`).
     pub ignore_lid: Option<bool>,
+    /// Leader keys changed on the Keybinds page, merged over `keybinds.modules`.
+    pub module_keys: Option<BTreeMap<String, String>>,
+    /// Shortcuts edited on the Keybinds page; replace `keybinds.shortcuts` as a whole.
+    pub shortcuts: Option<Vec<ShortcutConfig>>,
 }
 
 impl SettingsState {
@@ -1087,6 +1269,21 @@ impl Config {
         vim.relative_numbers = s.relative_numbers.unwrap_or(vim.relative_numbers);
         vim.overlay_width = s.overlay_width.unwrap_or(vim.overlay_width);
         vim
+    }
+
+    /// Keybinds with the Keybinds page's changes applied.
+    pub fn effective_keybinds(&self, state: &RuntimeState) -> KeybindsConfig {
+        let s = &state.settings;
+        let mut kb = self.keybinds.clone();
+        if let Some(keys) = &s.module_keys {
+            for (id, key) in keys {
+                kb.modules.insert(id.clone(), key.clone());
+            }
+        }
+        if let Some(list) = &s.shortcuts {
+            kb.shortcuts.clone_from(list);
+        }
+        kb
     }
 
     /// Idle settings with the overlay's changes applied.

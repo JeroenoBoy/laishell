@@ -4,13 +4,20 @@
 //! - **Widgets**: which widgets sit on the left, center or right, and in what order
 //! - **Overlay**: launcher grid/list and columns, leader columns, line numbers, content width
 //! - **Power**: keep running with the lid closed
+//! - **Keybinds**: leader keys of modules, and shortcuts that run a `:` command from a leader key
+//!   and/or a global Hyprland hotkey
 //!
 //! Changes are saved in the runtime state file (they win over config.yaml) and apply at once.
 
-use crate::config::{BarConfig, BarLayer, BarPosition, IdleConfig, SettingsState, VimConfig};
-use crate::modules::{
-    BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
+use crate::config::{
+    BarConfig, BarLayer, BarPosition, IdleConfig, KeybindsConfig, SettingsState, ShortcutConfig,
+    VimConfig,
 };
+use crate::modules::{
+    module_catalog, BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleInfo, ModuleItem,
+    ModuleOutcome,
+};
+use crate::system::keybinds::{self, Combo};
 use std::sync::Mutex;
 
 /// Which page of the settings is showing.
@@ -22,15 +29,19 @@ enum SettingsView {
     Widgets,
     Overlay,
     Power,
+    Keybinds,
+    /// One shortcut of the Keybinds page, by index.
+    Shortcut(usize),
 }
 
 impl SettingsView {
-    const PAGES: [SettingsView; 5] = [
+    const PAGES: [SettingsView; 6] = [
         SettingsView::Bar,
         SettingsView::Size,
         SettingsView::Widgets,
         SettingsView::Overlay,
         SettingsView::Power,
+        SettingsView::Keybinds,
     ];
 
     fn id(self) -> &'static str {
@@ -41,6 +52,8 @@ impl SettingsView {
             SettingsView::Widgets => "widgets",
             SettingsView::Overlay => "overlay",
             SettingsView::Power => "power",
+            SettingsView::Keybinds => "keybinds",
+            SettingsView::Shortcut(_) => "shortcut",
         }
     }
 
@@ -52,12 +65,15 @@ impl SettingsView {
             SettingsView::Widgets => "Widgets",
             SettingsView::Overlay => "Overlay",
             SettingsView::Power => "Power",
+            SettingsView::Keybinds | SettingsView::Shortcut(_) => "Keybinds",
         }
     }
 }
 
 pub struct SettingsModule {
     view: Mutex<SettingsView>,
+    /// Name of the shortcut being edited, for the breadcrumb.
+    shortcut_label: Mutex<String>,
 }
 
 impl Default for SettingsModule {
@@ -90,6 +106,7 @@ const WIDGETS: &[(&str, &str, &str)] = &[
     ("audio", "Volume", "󰕾"),
     ("wallpaper", "Wallpaper", "󰸉"),
     ("timer", "Timers & stopwatch", "󰔛"),
+    ("notifications", "Notifications", "󰂚"),
     ("mode_indicator", "Mode indicator", "󰌌"),
     ("separator", "Separator", "│"),
 ];
@@ -232,6 +249,7 @@ fn canonical(name: &str, bar: &BarConfig) -> String {
         "bt" => "bluetooth",
         "volume" => "audio",
         "sep" => "separator",
+        "notif" | "notification" => "notifications",
         other => other,
     };
     if !n.starts_with("custom:")
@@ -350,6 +368,7 @@ impl SettingsModule {
     pub fn new() -> Self {
         Self {
             view: Mutex::new(SettingsView::Menu),
+            shortcut_label: Mutex::new(String::new()),
         }
     }
 
@@ -431,7 +450,16 @@ impl SettingsModule {
                     }
                     .to_string(),
                 ),
-                SettingsView::Menu => continue,
+                SettingsView::Keybinds => {
+                    let kb = ctx.config.effective_keybinds(ctx.state);
+                    let n = kb.shortcuts.len();
+                    (
+                        "Leader keys of modules, shortcuts and global hotkeys",
+                        "󰌌",
+                        format!("{n} shortcut{}", if n == 1 { "" } else { "s" }),
+                    )
+                }
+                SettingsView::Menu | SettingsView::Shortcut(_) => continue,
             };
             items.push(
                 ModuleItem::new(format!("page:{}", page.id()), page.title())
@@ -742,6 +770,496 @@ impl SettingsModule {
     }
 }
 
+/// Keys the leader menu uses itself, so they can't open a module.
+const RESERVED_KEYS: [char; 4] = [':', '/', ' ', 'q'];
+
+fn single_char(s: &str) -> Option<char> {
+    let mut chars = s.trim().chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+/// The leader key a module answers to after `keybinds.modules` and the page's changes.
+fn module_key(info: &ModuleInfo, kb: &KeybindsConfig) -> Option<char> {
+    match kb.modules.get(&info.id) {
+        Some(k) => single_char(k),
+        None => Some(info.default_key),
+    }
+}
+
+/// Who answers to `key` in the leader menu, ignoring one module and/or one shortcut.
+fn key_owner(
+    key: char,
+    kb: &KeybindsConfig,
+    catalog: &[ModuleInfo],
+    except_module: Option<&str>,
+    except_shortcut: Option<usize>,
+) -> Option<String> {
+    let module = catalog
+        .iter()
+        .filter(|m| Some(m.id.as_str()) != except_module)
+        .find(|m| module_key(m, kb) == Some(key))
+        .map(|m| m.name.clone());
+    module.or_else(|| {
+        kb.shortcuts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != except_shortcut)
+            .find(|(_, s)| s.leader_key() == Some(key))
+            .map(|(_, s)| format!("shortcut “{}”", s.label()))
+    })
+}
+
+fn check_leader_key(input: &str) -> Result<Option<char>, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let Some(key) = single_char(input) else {
+        return Err("A leader key is one character".to_string());
+    };
+    if RESERVED_KEYS.contains(&key) {
+        return Err(format!("`{key}` is used by the leader menu itself"));
+    }
+    Ok(Some(key))
+}
+
+fn shortcut_summary(s: &ShortcutConfig) -> String {
+    let mut parts = Vec::new();
+    if let Some(k) = s.leader_key() {
+        parts.push(format!("Leader {k}"));
+    }
+    if !s.global.trim().is_empty() {
+        parts.push(
+            Combo::parse(&s.global)
+                .map(|c| c.display())
+                .unwrap_or_else(|_| s.global.clone()),
+        );
+    }
+    if parts.is_empty() {
+        "No key".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+impl SettingsModule {
+    fn keybind_items(&self, kb: &KeybindsConfig, items: &mut Vec<ModuleItem>) {
+        let leader = "Leader keys";
+        for info in module_catalog() {
+            let key = module_key(&info, kb);
+            let changed = key != Some(info.default_key);
+            let subtitle = if changed {
+                format!(
+                    "Built-in key {} · Enter changes · d restores",
+                    info.default_key
+                )
+            } else {
+                "Enter changes the key".to_string()
+            };
+            let (badge, style) = match key {
+                Some(k) => (k.to_string(), BadgeStyle::Accent),
+                None => ("None".to_string(), BadgeStyle::Normal),
+            };
+            items.push(
+                ModuleItem::new(format!("key:{}", info.id), info.name.clone())
+                    .with_subtitle(subtitle)
+                    .with_icon(info.icon.clone())
+                    .with_badge(badge, style)
+                    .with_section(leader)
+                    .with_search(format!("key leader {} {}", info.name, info.id))
+                    .with_meta("module", info.id.clone()),
+            );
+        }
+
+        let sec = "Shortcuts";
+        for (i, s) in kb.shortcuts.iter().enumerate() {
+            items.push(
+                ModuleItem::new(format!("sc:{i}"), s.label().to_string())
+                    .with_subtitle(format!(":{} · Enter edits · d deletes", s.command.trim()))
+                    .with_icon("󰌌")
+                    .with_badge(shortcut_summary(s), BadgeStyle::Accent)
+                    .with_section(sec)
+                    .with_search(format!("shortcut {} {} {}", s.label(), s.command, s.global))
+                    .with_meta("shortcut", i.to_string()),
+            );
+        }
+        items.push(
+            ModuleItem::new("sc-add", "Add shortcut")
+                .with_subtitle("Run any : command from a leader key or a global hotkey")
+                .with_icon("󰐕")
+                .with_section(sec),
+        );
+    }
+
+    fn shortcut_items(idx: usize, kb: &KeybindsConfig, items: &mut Vec<ModuleItem>) {
+        let Some(s) = kb.shortcuts.get(idx) else {
+            items.push(
+                ModuleItem::new("sc-gone", "This shortcut no longer exists")
+                    .with_subtitle("Esc goes back")
+                    .with_icon("󰅚"),
+            );
+            return;
+        };
+        let sec = "Shortcut";
+        let row = |id: &str, title: &str, sub: &str, icon: &str, value: String| {
+            let style = if value == "None" {
+                BadgeStyle::Normal
+            } else {
+                BadgeStyle::Accent
+            };
+            ModuleItem::new(id, title)
+                .with_subtitle(sub)
+                .with_icon(icon)
+                .with_badge(value, style)
+                .with_section(sec)
+        };
+        let or_none = |v: &str| {
+            if v.trim().is_empty() {
+                "None".to_string()
+            } else {
+                v.trim().to_string()
+            }
+        };
+        items.push(row(
+            "sc-name",
+            "Name",
+            "Shown in the leader menu",
+            "󰑕",
+            s.label().to_string(),
+        ));
+        items.push(row(
+            "sc-command",
+            "Command",
+            "Any : command: vol 50, open windows, theme nord, dnd, wall random…",
+            "󰘳",
+            format!(":{}", s.command.trim()),
+        ));
+        items.push(row(
+            "sc-leader",
+            "Leader key",
+            "Press it in the leader menu · d clears",
+            "󰌌",
+            or_none(&s.leader),
+        ));
+        items.push(row(
+            "sc-global",
+            "Global hotkey",
+            "Works anywhere, e.g. SUPER + SHIFT + V · d clears",
+            "󰘳",
+            Combo::parse(&s.global)
+                .map(|c| c.display())
+                .unwrap_or_else(|_| or_none(&s.global)),
+        ));
+        items.push(
+            ModuleItem::new("sc-delete", "Delete shortcut")
+                .with_subtitle("Removes its leader key and hotkey too")
+                .with_icon("󰆴")
+                .with_section("Actions"),
+        );
+    }
+
+    fn save_shortcuts(ctx: &mut ModuleContext<'_>, list: Vec<ShortcutConfig>) {
+        ctx.state.settings.shortcuts = Some(list);
+    }
+
+    fn set_module_key(ctx: &mut ModuleContext<'_>, id: &str, key: Option<char>, default_key: char) {
+        let map = ctx
+            .state
+            .settings
+            .module_keys
+            .get_or_insert_with(Default::default);
+        let in_config = ctx.config.keybinds.modules.contains_key(id);
+        if key == Some(default_key) && !in_config {
+            map.remove(id);
+        } else {
+            map.insert(id.to_string(), key.map(String::from).unwrap_or_default());
+        }
+        if map.is_empty() {
+            ctx.state.settings.module_keys = None;
+        }
+    }
+
+    /// Enter / d / h / l on the Keybinds page and on a shortcut's page.
+    fn keybind_action(
+        &self,
+        item: &ModuleItem,
+        action: ItemAction,
+        ctx: &mut ModuleContext<'_>,
+    ) -> ModuleOutcome {
+        let kb = ctx.config.effective_keybinds(ctx.state);
+        let enter = matches!(action, ItemAction::Select | ItemAction::Increment);
+        let delete = action == ItemAction::Delete;
+
+        if let Some(id) = item.meta.get("module") {
+            let catalog = module_catalog();
+            let Some(info) = catalog.iter().find(|m| m.id == *id) else {
+                return ModuleOutcome::Stay(None);
+            };
+            if enter {
+                return ModuleOutcome::Prompt {
+                    prompt: format!(
+                        "Leader key for {} (one character, empty = none):",
+                        info.name
+                    ),
+                    secret: false,
+                    context_id: format!("modkey:{id}"),
+                };
+            }
+            if delete {
+                if module_key(info, &kb) == Some(info.default_key) {
+                    return ModuleOutcome::Stay(Some("Already the built-in key".to_string()));
+                }
+                if let Some(owner) = key_owner(info.default_key, &kb, &catalog, Some(id), None) {
+                    return ModuleOutcome::Error(format!(
+                        "`{}` is taken by {owner}; give it another key first",
+                        info.default_key
+                    ));
+                }
+                if let Some(map) = ctx.state.settings.module_keys.as_mut() {
+                    map.remove(id);
+                    if map.is_empty() {
+                        ctx.state.settings.module_keys = None;
+                    }
+                }
+                return self.saved(
+                    ctx,
+                    format!("{} → {} (built-in)", info.name, info.default_key),
+                );
+            }
+            return ModuleOutcome::Stay(None);
+        }
+
+        if let Some(idx) = item
+            .meta
+            .get("shortcut")
+            .and_then(|i| i.parse::<usize>().ok())
+        {
+            if enter {
+                self.set_view(SettingsView::Shortcut(idx));
+                return ModuleOutcome::Refresh(None);
+            }
+            if delete {
+                let label = kb.shortcuts.get(idx).map(|s| s.label().to_string());
+                return ModuleOutcome::Confirm {
+                    prompt: format!("Delete shortcut “{}”? [y/N]", label.unwrap_or_default()),
+                    action_id: format!("sc-delete:{idx}"),
+                };
+            }
+            return ModuleOutcome::Stay(None);
+        }
+
+        if item.id == "sc-add" && enter {
+            return ModuleOutcome::Prompt {
+                prompt: "Command to run (without the colon, e.g. vol 50 or open windows):"
+                    .to_string(),
+                secret: false,
+                context_id: "sc-new".to_string(),
+            };
+        }
+
+        let SettingsView::Shortcut(idx) = self.view() else {
+            return ModuleOutcome::Stay(None);
+        };
+        let Some(current) = kb.shortcuts.get(idx).cloned() else {
+            return ModuleOutcome::Stay(None);
+        };
+        let field = item.id.strip_prefix("sc-").unwrap_or("");
+        match (field, enter, delete) {
+            ("delete", true, _) | ("delete", _, true) => ModuleOutcome::Confirm {
+                prompt: format!("Delete shortcut “{}”? [y/N]", current.label()),
+                action_id: format!("sc-delete:{idx}"),
+            },
+            ("leader" | "global", _, true) => {
+                let mut list = kb.shortcuts.clone();
+                if field == "leader" {
+                    list[idx].leader.clear();
+                } else {
+                    list[idx].global.clear();
+                }
+                Self::save_shortcuts(ctx, list);
+                self.saved(
+                    ctx,
+                    format!(
+                        "{} cleared",
+                        if field == "leader" {
+                            "Leader key"
+                        } else {
+                            "Hotkey"
+                        }
+                    ),
+                )
+            }
+            ("name" | "command" | "leader" | "global", true, _) => {
+                let prompt = match field {
+                    "name" => "Name (empty = the command):".to_string(),
+                    "command" => format!("Command (now :{}):", current.command.trim()),
+                    "leader" => "Leader key (one character, empty = none):".to_string(),
+                    _ => "Global hotkey, e.g. SUPER + SHIFT + V (empty = none):".to_string(),
+                };
+                ModuleOutcome::Prompt {
+                    prompt,
+                    secret: false,
+                    context_id: format!("sc-{field}:{idx}"),
+                }
+            }
+            _ => ModuleOutcome::Stay(None),
+        }
+    }
+
+    fn saved(&self, ctx: &mut ModuleContext<'_>, message: String) -> ModuleOutcome {
+        if let Err(e) = ctx.state.save() {
+            return ModuleOutcome::Error(format!("Could not save settings: {e}"));
+        }
+        ModuleOutcome::SettingsChanged(Some(message))
+    }
+
+    fn keybind_prompt(
+        &self,
+        context_id: &str,
+        input: &str,
+        ctx: &mut ModuleContext<'_>,
+    ) -> ModuleOutcome {
+        let kb = ctx.config.effective_keybinds(ctx.state);
+        let catalog = module_catalog();
+
+        if let Some(id) = context_id.strip_prefix("modkey:") {
+            let Some(info) = catalog.iter().find(|m| m.id == id) else {
+                return ModuleOutcome::Stay(None);
+            };
+            let key = match check_leader_key(input) {
+                Ok(k) => k,
+                Err(e) => return ModuleOutcome::Error(e),
+            };
+            let old = module_key(info, &kb);
+            if key == old {
+                return ModuleOutcome::Stay(None);
+            }
+            let mut message = match key {
+                Some(k) => format!("{} → {k}", info.name),
+                None => format!("{} has no leader key now", info.name),
+            };
+            if let Some(k) = key {
+                // A module already on that key swaps with this one; a shortcut has to move first.
+                if let Some(other) = catalog
+                    .iter()
+                    .find(|m| m.id != id && module_key(m, &kb) == Some(k))
+                {
+                    Self::set_module_key(ctx, &other.id, old, other.default_key);
+                    message.push_str(&match old {
+                        Some(o) => format!(" · {} → {o}", other.name),
+                        None => format!(" · {} has no key now", other.name),
+                    });
+                } else if let Some(owner) = key_owner(k, &kb, &catalog, Some(id), None) {
+                    return ModuleOutcome::Error(format!("`{k}` is taken by {owner}"));
+                }
+            }
+            Self::set_module_key(ctx, id, key, info.default_key);
+            return self.saved(ctx, message);
+        }
+
+        if context_id == "sc-new" {
+            let command = input.trim().trim_start_matches(':').trim();
+            if command.is_empty() {
+                return ModuleOutcome::Stay(None);
+            }
+            let mut list = kb.shortcuts.clone();
+            list.push(ShortcutConfig {
+                command: command.to_string(),
+                ..ShortcutConfig::default()
+            });
+            let idx = list.len() - 1;
+            Self::save_shortcuts(ctx, list);
+            self.set_view(SettingsView::Shortcut(idx));
+            return self.saved(
+                ctx,
+                format!("Added :{command} · now give it a leader key or a hotkey"),
+            );
+        }
+
+        let Some((field, idx)) = context_id
+            .strip_prefix("sc-")
+            .and_then(|r| r.split_once(':'))
+            .and_then(|(f, i)| Some((f, i.parse::<usize>().ok()?)))
+        else {
+            return ModuleOutcome::Stay(None);
+        };
+        let mut list = kb.shortcuts.clone();
+        if idx >= list.len() {
+            return ModuleOutcome::Stay(None);
+        }
+        let input = input.trim();
+        let message = match field {
+            "name" => {
+                list[idx].name = input.to_string();
+                format!("Renamed to {}", list[idx].label())
+            }
+            "command" => {
+                let command = input.trim_start_matches(':').trim();
+                if command.is_empty() {
+                    return ModuleOutcome::Error("The command can't be empty".to_string());
+                }
+                list[idx].command = command.to_string();
+                format!("Runs :{command}")
+            }
+            "leader" => {
+                let key = match check_leader_key(input) {
+                    Ok(k) => k,
+                    Err(e) => return ModuleOutcome::Error(e),
+                };
+                if let Some(k) = key {
+                    if let Some(owner) = key_owner(k, &kb, &catalog, None, Some(idx)) {
+                        return ModuleOutcome::Error(format!(
+                            "`{k}` is taken by {owner}; rebind that first"
+                        ));
+                    }
+                }
+                list[idx].leader = key.map(String::from).unwrap_or_default();
+                match key {
+                    Some(k) => format!("Leader key {k}"),
+                    None => "Leader key cleared".to_string(),
+                }
+            }
+            "global" => {
+                if input.is_empty() {
+                    list[idx].global.clear();
+                    "Hotkey cleared".to_string()
+                } else {
+                    let combo = match Combo::parse(input) {
+                        Ok(c) => c,
+                        Err(e) => return ModuleOutcome::Error(e),
+                    };
+                    if let Some(other) = list.iter().enumerate().find(|(i, s)| {
+                        *i != idx && Combo::parse(&s.global).ok().as_ref() == Some(&combo)
+                    }) {
+                        return ModuleOutcome::Error(format!(
+                            "{} already runs “{}”",
+                            combo.display(),
+                            other.1.label()
+                        ));
+                    }
+                    list[idx].global = combo.display();
+                    let clash = keybinds::conflicts(&combo);
+                    if clash.is_empty() {
+                        format!("Hotkey {}", combo.display())
+                    } else {
+                        format!(
+                            "Hotkey {} · also bound in your Hyprland config ({}); both will run",
+                            combo.display(),
+                            clash.join(", ")
+                        )
+                    }
+                }
+            }
+            _ => return ModuleOutcome::Stay(None),
+        };
+        Self::save_shortcuts(ctx, list);
+        self.saved(ctx, message)
+    }
+}
+
 impl CommandModule for SettingsModule {
     fn id(&self) -> &str {
         "settings"
@@ -752,7 +1270,7 @@ impl CommandModule for SettingsModule {
     }
 
     fn description(&self) -> &str {
-        "Bar position, size & widgets, launcher grid & overlay width, lid close"
+        "Bar, widgets, overlay, lid close, leader keys & shortcuts"
     }
 
     fn icon(&self) -> &str {
@@ -764,11 +1282,48 @@ impl CommandModule for SettingsModule {
     }
 
     fn aliases(&self) -> Vec<&str> {
-        vec!["layout", "bar", "widgets", "panel", "lid"]
+        vec![
+            "layout",
+            "bar",
+            "widgets",
+            "panel",
+            "lid",
+            "keybinds",
+            "keys",
+            "shortcuts",
+        ]
     }
 
     fn max_content_width(&self) -> Option<i32> {
         Some(640)
+    }
+
+    fn submit_prompt(
+        &self,
+        context_id: &str,
+        input: &str,
+        ctx: &mut ModuleContext<'_>,
+    ) -> ModuleOutcome {
+        self.keybind_prompt(context_id, input, ctx)
+    }
+
+    fn confirm(&self, action_id: &str, ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        let Some(idx) = action_id
+            .strip_prefix("sc-delete:")
+            .and_then(|i| i.parse::<usize>().ok())
+        else {
+            return ModuleOutcome::Stay(None);
+        };
+        let mut list = ctx.config.effective_keybinds(ctx.state).shortcuts;
+        if idx >= list.len() {
+            return ModuleOutcome::Stay(None);
+        }
+        let removed = list.remove(idx);
+        Self::save_shortcuts(ctx, list);
+        if matches!(self.view(), SettingsView::Shortcut(_)) {
+            self.set_view(SettingsView::Keybinds);
+        }
+        self.saved(ctx, format!("Deleted shortcut “{}”", removed.label()))
     }
 
     fn on_open(&self) {
@@ -776,16 +1331,29 @@ impl CommandModule for SettingsModule {
     }
 
     fn go_back(&self) -> bool {
-        if self.view() == SettingsView::Menu {
-            return false;
+        match self.view() {
+            SettingsView::Menu => false,
+            SettingsView::Shortcut(_) => {
+                self.set_view(SettingsView::Keybinds);
+                true
+            }
+            _ => {
+                self.set_view(SettingsView::Menu);
+                true
+            }
         }
-        self.set_view(SettingsView::Menu);
-        true
     }
 
     fn breadcrumb_suffix(&self) -> Option<String> {
         match self.view() {
             SettingsView::Menu => None,
+            SettingsView::Shortcut(_) => Some(format!(
+                "Keybinds › {}",
+                self.shortcut_label
+                    .lock()
+                    .map(|l| l.clone())
+                    .unwrap_or_default()
+            )),
             v => Some(v.title().to_string()),
         }
     }
@@ -793,6 +1361,19 @@ impl CommandModule for SettingsModule {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.view() {
             SettingsView::Menu => vec![("j/k", "move"), ("Enter/l", "open"), ("Esc", "back")],
+            SettingsView::Keybinds => vec![
+                ("j/k", "move"),
+                ("Enter", "change / edit"),
+                ("d", "restore / delete"),
+                ("/", "filter"),
+                ("Esc", "back"),
+            ],
+            SettingsView::Shortcut(_) => vec![
+                ("j/k", "move"),
+                ("Enter", "edit"),
+                ("d", "clear"),
+                ("Esc", "back"),
+            ],
             SettingsView::Widgets => vec![
                 ("j/k", "move"),
                 ("h/l", "change side"),
@@ -820,6 +1401,16 @@ impl CommandModule for SettingsModule {
             SettingsView::Widgets => Self::widget_items(&bar, &mut items),
             SettingsView::Overlay => Self::overlay_items(&vim, &mut items),
             SettingsView::Power => Self::power_items(&idle, &mut items),
+            SettingsView::Keybinds => {
+                self.keybind_items(&ctx.config.effective_keybinds(ctx.state), &mut items)
+            }
+            SettingsView::Shortcut(idx) => {
+                let kb = ctx.config.effective_keybinds(ctx.state);
+                if let (Ok(mut l), Some(s)) = (self.shortcut_label.lock(), kb.shortcuts.get(idx)) {
+                    *l = s.label().to_string();
+                }
+                Self::shortcut_items(idx, &kb, &mut items)
+            }
         }
         items
     }
@@ -843,6 +1434,13 @@ impl CommandModule for SettingsModule {
             action,
             ItemAction::Select | ItemAction::Toggle | ItemAction::Increment | ItemAction::Decrement
         );
+
+        if matches!(
+            self.view(),
+            SettingsView::Keybinds | SettingsView::Shortcut(_)
+        ) {
+            return self.keybind_action(item, action, ctx);
+        }
 
         if let Some(page) = item.meta.get("page") {
             if !matches!(action, ItemAction::Select | ItemAction::Increment) {

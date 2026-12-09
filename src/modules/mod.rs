@@ -8,18 +8,23 @@ pub mod docker;
 pub mod emoji;
 pub mod emoji_data;
 pub mod files;
+pub mod github;
 pub mod lock;
+pub mod monitor;
+pub mod nix;
+pub mod notifications;
 pub mod power;
+pub mod processes;
 pub mod settings;
 pub mod theme;
 pub mod wallpaper;
 pub mod wifi;
 pub mod windows;
 
-use crate::config::{Config, RuntimeState};
+use crate::config::{Config, KeybindsConfig, RuntimeState, ShortcutConfig};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeStyle {
@@ -234,6 +239,11 @@ pub trait CommandModule: Send + Sync {
     }
     /// Called when the module is freshly opened (resets any nested subview state).
     fn on_open(&self) {}
+    /// Id of the item selected when the module opens (asked after [`items`](Self::items));
+    /// `None` = the first item.
+    fn initial_selection(&self) -> Option<String> {
+        None
+    }
     /// Steps back one nested subview if active. Returns `true` if handled internally.
     fn go_back(&self) -> bool {
         false
@@ -311,14 +321,37 @@ pub trait CommandModule: Send + Sync {
     fn on_hidden(&self) {}
 }
 
+/// A module as listed on the Keybinds settings page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleInfo {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    /// The key the module ships with.
+    pub default_key: char,
+}
+
+static CATALOG: Mutex<Vec<ModuleInfo>> = Mutex::new(Vec::new());
+
+/// Every registered module (built-in and custom), in leader-menu order.
+pub fn module_catalog() -> Vec<ModuleInfo> {
+    CATALOG.lock().map(|c| c.clone()).unwrap_or_default()
+}
+
 pub struct ModuleRegistry {
     modules: Vec<Box<dyn CommandModule>>,
+    /// Leader keys replacing a module's own (`None` = the module has no key).
+    key_overrides: HashMap<String, Option<char>>,
+    /// Leader-menu shortcuts that run a `:` command.
+    shortcuts: Vec<ShortcutConfig>,
 }
 
 impl ModuleRegistry {
     pub fn empty() -> Self {
         Self {
             modules: Vec::new(),
+            key_overrides: HashMap::new(),
+            shortcuts: Vec::new(),
         }
     }
 
@@ -334,8 +367,13 @@ impl ModuleRegistry {
         reg.register(Box::new(theme::ThemeModule));
         reg.register(Box::new(emoji::EmojiModule));
         reg.register(Box::new(files::FilesModule::new(config)));
-        reg.register(Box::new(windows::WindowsModule));
+        reg.register(Box::new(windows::WindowsModule::default()));
         reg.register(Box::new(docker::DockerModule::new()));
+        reg.register(Box::new(nix::NixModule::new()));
+        reg.register(Box::new(monitor::MonitorModule::new()));
+        reg.register(Box::new(processes::ProcessesModule::new()));
+        reg.register(Box::new(notifications::NotificationsModule::new()));
+        reg.register(Box::new(github::GithubModule::new()));
         reg.register(Box::new(settings::SettingsModule::new()));
         reg.register(Box::new(clock::ClockModule));
         reg.register(Box::new(lock::LockModule));
@@ -357,6 +395,66 @@ impl ModuleRegistry {
         } else {
             self.modules.push(module);
         }
+        self.publish_catalog();
+    }
+
+    fn publish_catalog(&self) {
+        let list = self
+            .modules
+            .iter()
+            .map(|m| ModuleInfo {
+                id: m.id().to_string(),
+                name: m.name().to_string(),
+                icon: m.icon().to_string(),
+                default_key: m.key(),
+            })
+            .collect();
+        if let Ok(mut c) = CATALOG.lock() {
+            *c = list;
+        }
+    }
+
+    /// Applies leader-key overrides and leader shortcuts (`keybinds` + the Keybinds page).
+    pub fn set_keybinds(&mut self, keybinds: &KeybindsConfig) {
+        self.key_overrides = keybinds
+            .modules
+            .iter()
+            .map(|(id, key)| {
+                let mut chars = key.trim().chars();
+                let key = match (chars.next(), chars.next()) {
+                    (Some(c), None) => Some(c),
+                    _ => None,
+                };
+                (id.to_lowercase(), key)
+            })
+            .collect();
+        self.shortcuts = keybinds
+            .shortcuts
+            .iter()
+            .filter(|s| !s.command.trim().is_empty())
+            .cloned()
+            .collect();
+    }
+
+    /// The leader key a module answers to, after overrides (`None` = no key).
+    pub fn key_of(&self, module: &dyn CommandModule) -> Option<char> {
+        match self.key_overrides.get(&module.id().to_lowercase()) {
+            Some(over) => *over,
+            None => Some(module.key()),
+        }
+    }
+
+    /// Shortcuts that have a leader key, in configured order.
+    pub fn leader_shortcuts(&self) -> impl Iterator<Item = (char, &ShortcutConfig)> {
+        self.shortcuts
+            .iter()
+            .filter_map(|s| s.leader_key().map(|k| (k, s)))
+    }
+
+    pub fn shortcut_by_key(&self, key: char) -> Option<&ShortcutConfig> {
+        self.leader_shortcuts()
+            .find(|(k, _)| *k == key)
+            .map(|(_, s)| s)
     }
 
     pub fn all(&self) -> &[Box<dyn CommandModule>] {
@@ -364,12 +462,15 @@ impl ModuleRegistry {
     }
 
     pub fn by_id(&self, id: &str) -> Option<&dyn CommandModule> {
-        let lower = id.to_lowercase();
+        // A module's own id wins over another module's alias (`monitor` is the system monitor,
+        // even though the display module also answers to it).
         self.modules
             .iter()
-            .find(|m| {
-                m.id().eq_ignore_ascii_case(&lower)
-                    || m.aliases().iter().any(|a| a.eq_ignore_ascii_case(&lower))
+            .find(|m| m.id().eq_ignore_ascii_case(id))
+            .or_else(|| {
+                self.modules
+                    .iter()
+                    .find(|m| m.aliases().iter().any(|a| a.eq_ignore_ascii_case(id)))
             })
             .map(|b| b.as_ref())
     }
@@ -377,7 +478,84 @@ impl ModuleRegistry {
     pub fn by_key(&self, key: char) -> Option<&dyn CommandModule> {
         self.modules
             .iter()
-            .find(|m| m.key() == key)
+            .find(|m| self.key_of(m.as_ref()) == Some(key))
             .map(|b| b.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn keybinds_rebind_and_unbind_modules() {
+        let mut reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(reg.by_key('w').map(|m| m.id()), Some("wifi"));
+        let mut modules = BTreeMap::new();
+        modules.insert("wifi".to_string(), "W".to_string());
+        modules.insert("bluetooth".to_string(), String::new());
+        reg.set_keybinds(&KeybindsConfig {
+            modules,
+            shortcuts: vec![ShortcutConfig {
+                name: "Half volume".into(),
+                command: "vol 50".into(),
+                leader: "z".into(),
+                global: String::new(),
+            }],
+        });
+        assert!(reg.by_key('w').is_none());
+        assert_eq!(reg.by_key('W').map(|m| m.id()), Some("wifi"));
+        assert!(reg.by_key('b').is_none());
+        assert_eq!(
+            reg.shortcut_by_key('z').map(|s| s.command.as_str()),
+            Some("vol 50")
+        );
+        assert!(module_catalog()
+            .iter()
+            .any(|m| m.id == "wifi" && m.default_key == 'w'));
+    }
+
+    #[test]
+    fn ids_win_over_other_modules_aliases() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(reg.by_id("monitor").map(|m| m.id()), Some("monitor"));
+        assert_eq!(reg.by_id("Monitor").map(|m| m.id()), Some("monitor"));
+        assert_eq!(reg.by_id("monitors").map(|m| m.id()), Some("display"));
+        assert_eq!(
+            crate::vim::parse_ex_command("m", &reg),
+            crate::vim::ExCommand::OpenModule("monitor".to_string())
+        );
+        assert_eq!(
+            crate::vim::parse_ex_command("monitor", &reg),
+            crate::vim::ExCommand::OpenModule("monitor".to_string())
+        );
+    }
+
+    #[test]
+    fn no_alias_shadows_another_modules_id() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        for m in reg.all() {
+            for alias in m.aliases() {
+                let owner = reg
+                    .all()
+                    .iter()
+                    .find(|o| o.id().eq_ignore_ascii_case(alias));
+                assert!(
+                    owner.is_none_or(|o| o.id() == m.id()),
+                    "alias `{alias}` of {} is another module's id",
+                    m.id()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn built_in_leader_keys_are_unique() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut seen = std::collections::HashSet::new();
+        for m in reg.all() {
+            assert!(seen.insert(m.key()), "duplicate leader key {}", m.key());
+        }
     }
 }
