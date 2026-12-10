@@ -245,6 +245,12 @@ pub enum ModuleOutcome {
         secret: bool,
         context_id: String,
     },
+    /// Like `Prompt` (never secret), with the input pre-filled for editing a current value.
+    EditText {
+        prompt: String,
+        context_id: String,
+        initial: String,
+    },
     Confirm {
         prompt: String,
         action_id: String,
@@ -337,6 +343,14 @@ pub trait CommandModule: Send + Sync {
         ]
     }
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem>;
+
+    /// Items drawn above the list by modules with their own layout (a status card, action
+    /// buttons). They are not part of `j/k` navigation; one with a single-character `key` meta
+    /// is a shortcut: pressing that key in Normal mode activates it (as `Select`).
+    /// Asked right after every [`items`](Self::items) call.
+    fn header_items(&self) -> Vec<ModuleItem> {
+        Vec::new()
+    }
     fn activate(
         &self,
         item: Option<&ModuleItem>,

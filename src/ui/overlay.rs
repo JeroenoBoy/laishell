@@ -99,6 +99,8 @@ pub struct CommandOverlay {
 
     /// One widget per selectable position (calc banner, tile, row, card, completion).
     item_widgets: RefCell<Vec<gtk4::Widget>>,
+    /// The active module's [`header_items`](crate::modules::CommandModule::header_items).
+    header_items: Vec<ModuleItem>,
     /// Line-number gutter label per list row (empty outside list views), indexed like
     /// `item_widgets` and renumbered whenever the selection moves.
     line_numbers: RefCell<Vec<gtk4::Label>>,
@@ -163,7 +165,7 @@ impl CommandOverlay {
         topbar.add_css_class("overlay-topbar");
         let topbar_start = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
 
-        let mode_badge = gtk4::Label::new(Some("LEADER"));
+        let mode_badge = gtk4::Label::new(Some("Leader"));
         mode_badge.add_css_class("mode-badge");
         // Keep the badge a compact pill instead of stretching to the search pill's height.
         mode_badge.set_valign(gtk4::Align::Center);
@@ -363,6 +365,7 @@ impl CommandOverlay {
             last_hints: RefCell::new(Vec::new()),
             status_label,
             item_widgets: RefCell::new(Vec::new()),
+            header_items: Vec::new(),
             line_numbers: RefCell::new(Vec::new()),
             body_key: RefCell::new(None),
             body_dirty: Cell::new(true),
@@ -489,7 +492,6 @@ impl CommandOverlay {
         if refit {
             self.vim.grid_columns = self.app_grid_columns();
         }
-        // One width for every module, so the overlay never jumps between views.
         self.body.set_size_request(w, -1);
         let pill_w = (w - 160).clamp(380, 620);
         self.search_pill.set_size_request(pill_w, -1);
@@ -708,6 +710,13 @@ impl CommandOverlay {
                 self.vim.set_items(items, view_mode);
             }
         }
+        // After `items`, so a module can build both from one query.
+        self.header_items = module.header_items();
+        self.vim.module_keys = self
+            .header_items
+            .iter()
+            .filter_map(|it| it.meta.get("key")?.chars().next())
+            .collect();
         self.body_dirty.set(true);
     }
 
@@ -836,6 +845,7 @@ impl CommandOverlay {
             VimEffect::ExecuteExCommand(cmd) => {
                 self.run_ex_command(cmd, self_rc);
             }
+            VimEffect::ModuleKey(c) => self.trigger_shortcut(c, self_rc),
             VimEffect::StartJump => {
                 let visible = self.on_screen_positions();
                 self.vim.start_jump(visible);
@@ -926,13 +936,34 @@ impl CommandOverlay {
     }
 
     fn trigger_module_action(&mut self, action: ItemAction, self_rc: &Rc<RefCell<Self>>) {
+        let selected_item = self.vim.selected_item().cloned();
+        self.trigger_item_action(selected_item, action, self_rc);
+    }
+
+    /// A header shortcut key (see `CommandModule::header_items`): activates that header item.
+    fn trigger_shortcut(&mut self, key: char, self_rc: &Rc<RefCell<Self>>) {
+        let item = self
+            .header_items
+            .iter()
+            .find(|it| it.meta.get("key").and_then(|k| k.chars().next()) == Some(key))
+            .cloned();
+        if let Some(item) = item {
+            self.trigger_item_action(Some(item), ItemAction::Select, self_rc);
+        }
+    }
+
+    fn trigger_item_action(
+        &mut self,
+        selected_item: Option<ModuleItem>,
+        action: ItemAction,
+        self_rc: &Rc<RefCell<Self>>,
+    ) {
         if self.busy.get() {
             return;
         }
         let Some(mod_id) = self.vim.active_module_id.clone() else {
             return;
         };
-        let selected_item = self.vim.selected_item().cloned();
         let busy = self
             .registry
             .by_id(&mod_id)
@@ -1115,6 +1146,19 @@ impl CommandOverlay {
                     secret,
                     context_id,
                     buffer: String::new(),
+                };
+                self.render(self_rc);
+            }
+            ModuleOutcome::EditText {
+                prompt,
+                context_id,
+                initial,
+            } => {
+                self.vim.mode = VimMode::PromptInput {
+                    prompt,
+                    secret: false,
+                    context_id,
+                    buffer: initial,
                 };
                 self.render(self_rc);
             }
@@ -1571,6 +1615,13 @@ impl CommandOverlay {
             match key.kind {
                 BodyKind::Ex => self.render_ex_completions(&ex_completions, self_rc),
                 BodyKind::Leader => self.render_leader_grid(self_rc),
+                // Wi-Fi pages keep their status card and shortcuts even with nothing to list.
+                BodyKind::Empty
+                    if self.vim.active_module_id.as_deref() == Some("wifi")
+                        && self.vim.filter_query.trim().is_empty() =>
+                {
+                    self.render_wifi(self_rc)
+                }
                 BodyKind::Empty => {
                     let query = self.vim.filter_query.trim();
                     let (title, hint) = if query.is_empty() {
@@ -1613,6 +1664,8 @@ impl CommandOverlay {
                     ModuleViewMode::List => {
                         if self.vim.active_module_id.as_deref() == Some("display") {
                             self.render_display_cards(self_rc);
+                        } else if self.vim.active_module_id.as_deref() == Some("wifi") {
+                            self.render_wifi(self_rc);
                         } else {
                             self.render_list_view(self_rc);
                         }
@@ -2417,33 +2470,43 @@ impl CommandOverlay {
             sections.push(("Shortcuts".to_string(), shortcuts));
         }
 
-        // which-key style: sections flow top-to-bottom into balanced columns of compact rows
-        // (keycap · icon · name · description), so the whole menu fits on one screen.
+        // which-key style: one card per section, the cards flowing top-to-bottom into
+        // balanced columns of rows (keycap · icon · name · description).
         let fit = ((self.content_width.get() + LEADER_GAP) / (LEADER_COL_MIN + LEADER_GAP)).max(1);
         let cols = cols.min(fit).max(1) as usize;
-        let heights = sections.iter().map(|(_, c)| c.len() + 1).collect();
+        // A card's heading and padding take about two rows.
+        let heights = sections.iter().map(|(_, c)| c.len() + 2).collect();
         let panel = gtk4::Box::new(gtk4::Orientation::Horizontal, LEADER_GAP);
         panel.add_css_class("leader-panel");
         panel.set_homogeneous(true);
         panel.set_valign(gtk4::Align::Start);
-        panel.set_margin_top(10);
         panel.set_margin_start(6);
         panel.set_margin_end(6);
+        let total: usize = sections.iter().map(|(_, c)| c.len()).sum();
+        self.content_box.append(&leader_greeting(total));
+
         let mut sections = sections.into_iter();
         for count in balance_columns(heights, cols) {
-            let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            let column = gtk4::Box::new(gtk4::Orientation::Vertical, LEADER_GAP);
             column.set_hexpand(true);
-            for (i, (name, cards)) in sections.by_ref().take(count).enumerate() {
-                let heading = gtk4::Label::new(Some(&name.to_uppercase()));
-                heading.add_css_class("leader-section-title");
-                heading.set_xalign(0.0);
-                if i > 0 {
-                    heading.set_margin_top(18);
+            for (name, cards) in sections.by_ref().take(count) {
+                let card = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                card.add_css_class("leader-section");
+                let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                heading.add_css_class("leader-section-head");
+                let glyph = gtk4::Label::new(Some(leader_section_icon(&name)));
+                glyph.add_css_class("leader-section-icon");
+                heading.append(&glyph);
+                let title = gtk4::Label::new(Some(&name));
+                title.add_css_class("leader-section-title");
+                title.set_xalign(0.0);
+                title.set_hexpand(true);
+                heading.append(&title);
+                card.append(&heading);
+                for entry in cards {
+                    card.append(&build_leader_card(entry, self_rc));
                 }
-                column.append(&heading);
-                for card in cards {
-                    column.append(&build_leader_card(card, self_rc));
-                }
+                column.append(&card);
             }
             panel.append(&column);
         }
@@ -2726,6 +2789,52 @@ impl CommandOverlay {
         }
     }
 
+    /// Wi-Fi: status hero, quick-action chips, network cards and detail tiles
+    /// (see [`super::wifi_view`]); navigation stays linear over the item list.
+    fn render_wifi(&self, self_rc: &Rc<RefCell<Self>>) {
+        let items: Vec<&ModuleItem> = (0..self.vim.filtered_len())
+            .filter_map(|pos| self.vim.visible_item(pos))
+            .collect();
+        let ov = Rc::clone(self_rc);
+        let on_click: Rc<dyn Fn(usize)> = Rc::new(move |pos| {
+            let Ok(mut borrow) = ov.try_borrow_mut() else {
+                return;
+            };
+            borrow.vim.selected = pos;
+            borrow.trigger_module_action(ItemAction::Select, &ov);
+        });
+        let ov = Rc::clone(self_rc);
+        let on_key: Rc<dyn Fn(char)> = Rc::new(move |key| {
+            let Ok(mut borrow) = ov.try_borrow_mut() else {
+                return;
+            };
+            borrow.trigger_shortcut(key, &ov);
+        });
+        let ov = Rc::clone(self_rc);
+        let on_back: Rc<dyn Fn()> = Rc::new(move || {
+            let Ok(mut borrow) = ov.try_borrow_mut() else {
+                return;
+            };
+            borrow.step_back(1, &ov);
+        });
+        let filtering = !self.vim.filter_query.trim().is_empty();
+        // The header (status card, shortcut buttons) stays out of filtered results.
+        let header: &[ModuleItem] = if filtering { &[] } else { &self.header_items };
+        let body = super::wifi_view::build(
+            header,
+            &items,
+            self.vim.selected,
+            filtering,
+            on_click,
+            on_key,
+            on_back,
+        );
+        for block in &body.blocks {
+            self.content_box.append(block);
+        }
+        self.item_widgets.borrow_mut().extend(body.item_widgets);
+    }
+
     /// Renders Display Settings with every section grouped into a framed card matching the
     /// interactive Display Stage above, while preserving linear Vim list navigation.
     fn render_display_cards(&self, self_rc: &Rc<RefCell<Self>>) {
@@ -2782,7 +2891,7 @@ impl CommandOverlay {
                     card.append(&header);
                 }
 
-                let rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                let rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
                 rows_box.add_css_class("display-card-rows");
                 card.append(&rows_box);
 
@@ -2846,7 +2955,7 @@ impl CommandOverlay {
                 icon.add_css_class("action-chip-icon");
                 chip.append(&icon);
 
-                let text = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                let text = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
                 text.set_valign(gtk4::Align::Center);
                 let title = gtk4::Label::new(Some(&item.title));
                 title.add_css_class("item-title");
@@ -3072,20 +3181,16 @@ const AUTO_MIN_CONTENT_WIDTH: i32 = 1120;
 const APP_TILE_SLOT: i32 = 140;
 
 fn compute_content_width(configured: i32) -> i32 {
-    let Some(mon_w) = overlay_monitor_width() else {
-        return if configured > 0 {
-            configured.max(480)
-        } else {
-            AUTO_MIN_CONTENT_WIDTH
-        };
-    };
-    // One fixed width (`overlay_width`, else 1120px); only a narrower monitor shrinks it.
-    let fit = (mon_w - 80).max(480);
     let width = if configured > 0 {
         configured.max(480)
     } else {
         AUTO_MIN_CONTENT_WIDTH
     };
+    let Some(mon_w) = overlay_monitor_width() else {
+        return width;
+    };
+    // One fixed width (`overlay_width`, else 1120px); only a narrower monitor shrinks it.
+    let fit = (mon_w - 80).max(480);
     width.min(fit)
 }
 
@@ -3484,30 +3589,74 @@ struct LeaderCard {
 }
 
 /// Narrowest leader-menu column; fewer columns are shown when the overlay is too narrow.
-const LEADER_COL_MIN: i32 = 300;
-const LEADER_GAP: i32 = 28;
+const LEADER_COL_MIN: i32 = 340;
+const LEADER_GAP: i32 = 18;
+
+/// Glyph shown next to a leader-menu section's name.
+fn leader_section_icon(section: &str) -> &'static str {
+    match section {
+        "Find & launch" => "󰍉",
+        "Connections & devices" => "󰖩",
+        "System" => "󰍛",
+        "Development" => "󰅩",
+        "Look" => "󰏘",
+        "Session" => "󰐥",
+        "Shortcuts" => "󰌌",
+        _ => "󰏗",
+    }
+}
+
+/// "Good morning, Jeroen" over today's date and how many entries the menu holds.
+fn leader_greeting(entries: usize) -> gtk4::Box {
+    let now = chrono::Local::now();
+    let part = match chrono::Timelike::hour(&now) {
+        5..=11 => "Good morning",
+        12..=17 => "Good afternoon",
+        18..=22 => "Good evening",
+        _ => "Good night",
+    };
+    let who = std::env::var("USER").unwrap_or_default();
+    let mut chars = who.chars();
+    let greeting = match chars.next() {
+        Some(c) => format!("{part}, {}", c.to_uppercase().chain(chars).collect::<String>()),
+        None => part.to_string(),
+    };
+
+    let header = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    header.add_css_class("leader-greeting");
+    header.set_margin_start(8);
+    header.set_margin_top(10);
+    header.set_margin_bottom(18);
+    let title = gtk4::Label::new(Some(&greeting));
+    title.add_css_class("leader-greeting-title");
+    title.set_xalign(0.0);
+    header.append(&title);
+    let sub = gtk4::Label::new(Some(&format!(
+        "{} · {entries} things, one key away",
+        now.format("%A %-d %B")
+    )));
+    sub.add_css_class("leader-greeting-sub");
+    sub.set_xalign(0.0);
+    header.append(&sub);
+    header
+}
 
 /// One which-key row: the key as a keycap, the module icon, its name and a one-line
 /// description (the full text is the tooltip).
 fn build_leader_card(card: LeaderCard, self_rc: &Rc<RefCell<CommandOverlay>>) -> gtk4::Box {
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
     row.add_css_class("leader-row");
     if card.selected {
         row.add_css_class("selected");
     }
     row.set_tooltip_text(Some(&card.desc));
 
-    let key = gtk4::Label::new(Some(&card.key));
-    key.add_css_class("leader-key");
-    key.set_valign(gtk4::Align::Center);
-    row.append(&key);
-
     let icon = gtk4::Label::new(Some(&card.icon));
     icon.add_css_class("leader-row-icon");
     icon.set_valign(gtk4::Align::Center);
     row.append(&icon);
 
-    let text = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+    let text = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
     text.set_valign(gtk4::Align::Center);
     text.set_hexpand(true);
     let name = gtk4::Label::new(Some(&card.title));
@@ -3524,6 +3673,11 @@ fn build_leader_card(card: LeaderCard, self_rc: &Rc<RefCell<CommandOverlay>>) ->
     desc.set_max_width_chars(1);
     text.append(&desc);
     row.append(&text);
+
+    let key = gtk4::Label::new(Some(&card.key));
+    key.add_css_class("leader-key");
+    key.set_valign(gtk4::Align::Center);
+    row.append(&key);
 
     let click = gtk4::GestureClick::new();
     let ov = Rc::clone(self_rc);

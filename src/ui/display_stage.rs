@@ -144,7 +144,7 @@ pub fn build_display_stage(
         .unwrap_or(&monitors[0]);
 
     // 1. Top header strip: selected monitor specs + live drag coordinate readout + Identify button
-    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     header.add_css_class("display-stage-header");
 
     let num_pill = gtk4::Label::new(Some(&active_mon.index.to_string()));
@@ -165,9 +165,9 @@ pub fn build_display_stage(
         header.append(&conn_lbl);
     }
 
-    let pills = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let pills = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     pills.set_valign(gtk4::Align::Center);
-    pills.set_margin_start(2);
+    pills.set_margin_start(4);
 
     if active_mon.disabled {
         pills.append(&spec_pill("Disabled", Some("danger")));
@@ -225,7 +225,7 @@ pub fn build_display_stage(
     let area = gtk4::DrawingArea::new();
     area.add_css_class("display-stage-canvas");
     area.set_hexpand(true);
-    area.set_content_height(if multi { 132 } else { 98 });
+    area.set_content_height(if multi { 164 } else { 124 });
 
     let state = Rc::new(RefCell::new(StageState {
         monitors: monitors.clone(),
@@ -545,11 +545,11 @@ fn draw_stage(
 
         let box_w = (max_x - min_x).max(320.0);
         let box_h = (max_y - min_y).max(200.0);
-        let pad_x = if multi_active { 42.0 } else { 32.0 };
-        let pad_y = if disabled.is_empty() { 14.0 } else { 22.0 };
+        let pad_x = if multi_active { 44.0 } else { 34.0 };
+        let pad_y = if disabled.is_empty() { 16.0 } else { 24.0 };
         let avail_w = (w - pad_x * 2.0).max(80.0);
         let avail_h = (h - pad_y * 2.0 - 6.0).max(48.0);
-        let max_scale = if multi_active { 0.12 } else { 0.062 };
+        let max_scale = if multi_active { 0.14 } else { 0.078 };
         let scale = (avail_w / box_w).min(avail_h / box_h).min(max_scale);
 
         let drawn_w = box_w * scale;
@@ -783,7 +783,7 @@ fn draw_monitor_frame(
     cr.clip();
 
     // Top-left index badge (`1`, `2`, …)
-    let badge_s = 18.0;
+    let badge_s = 19.0;
     let bx = x + 7.0;
     let by = y + 7.0;
     if selected {
@@ -800,7 +800,7 @@ fn draw_monitor_frame(
         gtk4::cairo::FontSlant::Normal,
         gtk4::cairo::FontWeight::Bold,
     );
-    cr.set_font_size(11.0);
+    cr.set_font_size(11.5);
     if selected {
         c.bg.set(cr, 1.0);
     } else {
@@ -848,7 +848,7 @@ fn draw_monitor_frame(
         gtk4::cairo::FontSlant::Normal,
         gtk4::cairo::FontWeight::Bold,
     );
-    cr.set_font_size(if w < 90.0 { 11.0 } else { 13.0 });
+    cr.set_font_size(if w < 90.0 { 11.5 } else { 13.5 });
     c.fg.set(cr, if selected { 1.0 } else { 0.92 });
     draw_centered_text(cr, x + w * 0.5, title_y, &m.name);
 
@@ -859,7 +859,7 @@ fn draw_monitor_frame(
             gtk4::cairo::FontSlant::Normal,
             gtk4::cairo::FontWeight::Normal,
         );
-        cr.set_font_size(10.0);
+        cr.set_font_size(10.5);
         c.fg_muted.set(cr, 0.92);
         draw_centered_text(cr, x + w * 0.5, title_y + 15.0, &mode_str);
     }
@@ -880,9 +880,9 @@ fn draw_monitor_frame(
                 m.logical_h.round() as u32
             )
         };
-        cr.set_font_size(9.5);
+        cr.set_font_size(10.0);
         c.fg_muted.set(cr, 0.72);
-        draw_centered_text(cr, x + w * 0.5, title_y + 29.0, &extra);
+        draw_centered_text(cr, x + w * 0.5, title_y + 30.0, &extra);
     }
 
     let _ = cr.restore();

@@ -51,6 +51,12 @@ pub enum VimMode {
 /// Label alphabet for jump mode, home row first.
 const JUMP_KEYS: &str = "asdfghjklqwertyuiopzxcvbnm";
 
+/// Normal-mode keys a module shortcut can never take: movement, modes and leaving.
+const RESERVED_NORMAL_KEYS: &[char] = &[
+    'j', 'k', 'h', 'l', 'g', 'G', 'm', 'q', '/', ':', '-', ' ', '0', '1', '2', '3', '4',
+    '5', '6', '7', '8', '9',
+];
+
 /// EasyMotion-style labels for `n` targets: single keys while they fit, otherwise the last
 /// keys of the alphabet become prefixes of two-key labels (no label is a prefix of another).
 pub fn jump_labels(n: usize) -> Vec<String> {
@@ -77,13 +83,13 @@ pub fn jump_labels(n: usize) -> Vec<String> {
 impl VimMode {
     pub fn badge_label(&self) -> &'static str {
         match self {
-            Self::Leader => "LEADER",
-            Self::ModuleNormal => "NORMAL",
-            Self::Filter => "FILTER",
-            Self::ExCommand { .. } => "COMMAND",
-            Self::PromptInput { .. } => "INPUT",
-            Self::Confirm { .. } => "CONFIRM",
-            Self::Jump { .. } => "JUMP",
+            Self::Leader => "Leader",
+            Self::ModuleNormal => "Normal",
+            Self::Filter => "Filter",
+            Self::ExCommand { .. } => "Command",
+            Self::PromptInput { .. } => "Input",
+            Self::Confirm { .. } => "Confirm",
+            Self::Jump { .. } => "Jump",
         }
     }
 
@@ -133,6 +139,8 @@ pub enum VimEffect {
         action_id: String,
     },
     ExecuteExCommand(ExCommand),
+    /// A key the active module claims (see [`VimState::module_keys`]).
+    ModuleKey(char),
     /// `m` in Normal mode: the overlay collects the on-screen items and calls
     /// [`VimState::start_jump`].
     StartJump,
@@ -304,6 +312,9 @@ pub struct VimState {
     pub pending_g: bool,
     pub status_message: Option<String>,
     pub status_is_error: bool,
+    /// Single keys the active module claims in Normal mode (its header shortcuts); they win
+    /// over the built-in item actions (`t`, `d`, `s`, `r`…) but never over navigation.
+    pub module_keys: Vec<char>,
 }
 
 impl Default for VimState {
@@ -330,6 +341,7 @@ impl Default for VimState {
             pending_g: false,
             status_message: None,
             status_is_error: false,
+            module_keys: Vec::new(),
         }
     }
 }
@@ -717,6 +729,12 @@ impl VimState {
         }
 
         let count = self.count_prefix.take().unwrap_or(1);
+
+        if let KeyInput::Char(c) = key {
+            if self.module_keys.contains(&c) && !RESERVED_NORMAL_KEYS.contains(&c) {
+                return VimEffect::ModuleKey(c);
+            }
+        }
 
         match key {
             KeyInput::Char('j') | KeyInput::Down | KeyInput::Ctrl('n') => {
@@ -2485,6 +2503,38 @@ mod tests {
         state.handle_key(KeyInput::Char('g'), &reg, &[]);
         state.handle_key(KeyInput::Char('g'), &reg, &[]);
         assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn module_shortcut_keys_win_over_item_actions_but_not_navigation() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut state = VimState {
+            mode: VimMode::ModuleNormal,
+            module_keys: vec!['v', 't', 'j'],
+            ..Default::default()
+        };
+        let items: Vec<ModuleItem> = (0..3)
+            .map(|i| ModuleItem::new(format!("id-{i}"), format!("Item {i}")))
+            .collect();
+        state.set_items(items, ModuleViewMode::List);
+
+        assert_eq!(
+            state.handle_key(KeyInput::Char('v'), &reg, &[]),
+            VimEffect::ModuleKey('v')
+        );
+        // `t` is normally Toggle; the module claimed it.
+        assert_eq!(
+            state.handle_key(KeyInput::Char('t'), &reg, &[]),
+            VimEffect::ModuleKey('t')
+        );
+        // `j` stays movement even when claimed.
+        state.handle_key(KeyInput::Char('j'), &reg, &[]);
+        assert_eq!(state.selected, 1);
+        // Unclaimed keys keep their built-in meaning.
+        assert_eq!(
+            state.handle_key(KeyInput::Char('d'), &reg, &[]),
+            VimEffect::TriggerAction(ItemAction::Delete)
+        );
     }
 
     #[test]

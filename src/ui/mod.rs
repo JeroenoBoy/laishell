@@ -1,6 +1,7 @@
 mod display_stage;
 pub mod overlay;
 mod thumbs;
+mod wifi_view;
 
 use crate::bar::widgets::{bar_action_to_ipc, BarAction};
 use crate::bar::BarManager;

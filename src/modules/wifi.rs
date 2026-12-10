@@ -25,12 +25,21 @@ enum View {
         uuid: Option<String>,
         from_saved: bool,
     },
+    /// A saved profile's settings, opened from its network page (`page_uuid` is that page's).
+    Edit {
+        ssid: String,
+        uuid: String,
+        from_saved: bool,
+        page_uuid: Option<String>,
+    },
 }
 
 #[derive(Default)]
 pub struct WifiModule {
     view: Mutex<View>,
     scan: Arc<Scan>,
+    /// The current page's header (status card, shortcut buttons), built alongside `items`.
+    header: Mutex<Vec<ModuleItem>>,
 }
 
 /// A background `nmcli dev wifi rescan`.
@@ -71,6 +80,8 @@ const CTX_FORGET_PROFILE: &str = "wifi-forget:";
 const CTX_VPN_PASS: &str = "vpn-pass:";
 const CTX_VPN_IMPORT: &str = "vpn-import";
 const CTX_VPN_FORGET: &str = "vpn-forget:";
+/// `"<uuid>:<setting>"`: a new value for one setting of a saved profile.
+const CTX_SET: &str = "wifi-set:";
 
 const ICON_SAVED: &str = "\u{f00c0}"; // md-bookmark
 const ICON_LOCK: &str = "󰌾";
@@ -167,6 +178,11 @@ fn last_used_label(ts: u64, now: u64) -> String {
     format!("Last connected {when}")
 }
 
+/// NetworkManager reports `"0 Mbit/s"` when the access point advertises no rate.
+fn has_rate(rate: &str) -> bool {
+    !rate.is_empty() && !rate.starts_with("0 ")
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -217,55 +233,163 @@ fn connect(ssid: &str, uuid: Option<&str>, secured: bool) -> ModuleOutcome {
     outcome(wifi::connect_new(ssid, None))
 }
 
+// ---------------------------------------------------------------- shared builders
+
+/// `meta` key naming how the overlay draws an item (see `ui::wifi_view`).
+const ROLE: &str = "wifi";
+/// Separators of the hero's `facts` and of `keys` (mirror `ui::wifi_view`).
+const FACT_SEP: char = '\n';
+const FACT_KV: char = '\t';
+const KEY_SEP: &str = "|";
+
+/// A page: the header drawn above the list (status card, shortcut buttons), and the list.
+type Page = (Vec<ModuleItem>, Vec<ModuleItem>);
+
+fn fact(key: &str, value: &str) -> String {
+    format!("{key}{FACT_KV}{value}")
+}
+
+/// The keys acting on an item, shown while it is highlighted: `[("↵", "connect"), …]`.
+fn keys(list: &[(&str, &str)]) -> String {
+    list.iter()
+        .map(|(k, what)| format!("{k} {what}"))
+        .collect::<Vec<_>>()
+        .join(KEY_SEP)
+}
+
+/// A header button run by a single key.
+fn shortcut(id: &str, key: char, title: &str, sub: &str, icon: &str, on: bool) -> ModuleItem {
+    ModuleItem::new(id, title)
+        .with_subtitle(sub)
+        .with_icon(icon)
+        .with_meta(ROLE, "chip")
+        .with_meta("key", key.to_string())
+        .with_meta("on", bit(on))
+}
+
+/// A clickable "back" button above the page (Esc does the same); `to` names the page it
+/// returns to.
+fn back_button(to: &str) -> ModuleItem {
+    ModuleItem::new("__back", to).with_meta(ROLE, "back")
+}
+
+/// A status card in the header (not selectable).
+fn status_card(icon: &str, eyebrow: &str, title: &str, sub: &str) -> ModuleItem {
+    ModuleItem::new("__status", title)
+        .with_subtitle(sub)
+        .with_icon(icon)
+        .with_meta(ROLE, "hero")
+        .with_meta("eyebrow", eyebrow)
+}
+
 // ---------------------------------------------------------------- main page
 
-fn network_row(net: &WifiNetwork, profile: Option<&SavedNetwork>, ip: Option<&str>) -> ModuleItem {
-    let section = if net.active {
-        "Connected"
-    } else if net.saved {
+fn network_row(net: &WifiNetwork, profile: Option<&SavedNetwork>) -> ModuleItem {
+    let section = if net.saved {
         "Known networks"
     } else {
         "Other networks"
     };
 
-    let mut sub = vec![format!("{} signal", signal_label(net.signal))];
+    let mut sub = vec![signal_label(net.signal).to_string()];
     if !net.band().is_empty() {
         sub.push(net.band().to_string());
     }
-    sub.push(security_text(net));
-    if let Some(ip) = ip {
-        sub.push(ip.to_string());
-    }
-    if net.saved && !net.active && profile.is_some_and(|p| !p.autoconnect) {
+    sub.push(if net.is_secured() {
+        friendly_security(&net.security)
+    } else {
+        "Open".to_string()
+    });
+    if net.saved && profile.is_some_and(|p| !p.autoconnect) {
         sub.push("manual".to_string());
     }
 
+    let enter = if net.saved || !net.is_secured() {
+        "connect"
+    } else {
+        "password"
+    };
+    let hints = if net.saved {
+        keys(&[("↵", enter), ("l", "details"), ("d", "forget")])
+    } else {
+        keys(&[("↵", enter), ("l", "details")])
+    };
     let item = ModuleItem::new(format!("ssid:{}", net.ssid), net.ssid.clone())
         .with_subtitle(sub.join(" · "))
         .with_icon(net.signal_icon())
-        .with_progress(net.signal as f64 / 100.0)
         .with_section(section)
         .with_search(format!("{} {} {}", net.ssid, net.security, net.band()))
+        .with_meta(ROLE, "row")
+        .with_meta("signal", net.signal.to_string())
+        .with_meta("keys", hints)
         .with_meta("ssid", net.ssid.clone())
         .with_meta("active", bit(net.active))
         .with_meta("saved", bit(net.saved))
         .with_meta("secured", bit(net.is_secured()));
-    let item = match profile {
+    match profile {
         Some(p) => item.with_meta("uuid", p.uuid.clone()),
         None => item,
-    };
-
-    // The badge says what Enter does, or the state of the network in use.
-    if net.active {
-        item.with_badge("Connected", BadgeStyle::Active)
-    } else if net.saved || !net.is_secured() {
-        item.with_badge("Connect", BadgeStyle::Accent)
-    } else {
-        item.with_badge(format!("{ICON_LOCK} Password"), BadgeStyle::Normal)
     }
 }
 
-fn vpn_menu_entry() -> ModuleItem {
+/// The network in use: a status card that is also the first list item (Enter opens it).
+fn connected_hero(
+    net: &WifiNetwork,
+    profile: Option<&SavedNetwork>,
+    ip: Option<&str>,
+) -> ModuleItem {
+    let mut facts = vec![fact("Signal", &format!("{}%", net.signal))];
+    if !net.band().is_empty() {
+        facts.push(fact(
+            "Band",
+            &format!("{} · ch {}", net.band(), net.channel),
+        ));
+    }
+    if has_rate(&net.rate) {
+        facts.push(fact("Speed", &net.rate));
+    }
+    if let Some(ip) = ip {
+        facts.push(fact("IP address", ip));
+    }
+    network_row(net, profile)
+        .with_subtitle(format!(
+            "{} signal · {}",
+            signal_label(net.signal),
+            security_text(net)
+        ))
+        .with_meta(ROLE, "hero")
+        .with_meta("on", "1")
+        .with_meta("eyebrow", "Current network")
+        .with_meta("facts", facts.join(&FACT_SEP.to_string()))
+        .with_meta("keys", keys(&[("↵", "details"), ("d", "disconnect")]))
+        .with_badge("Connected", BadgeStyle::Active)
+}
+
+fn idle_card(enabled: bool, scanning: bool, nearby: usize) -> ModuleItem {
+    if !enabled {
+        return status_card("󰤭", "Wi-Fi", "Wi-Fi is off", "Press t to turn it on");
+    }
+    match (scanning, nearby) {
+        (true, 0) => status_card("󰤯", "Wi-Fi", "Not connected", "Searching for networks…"),
+        (false, 0) => status_card(
+            "󰤮",
+            "Wi-Fi",
+            "Not connected",
+            "No networks nearby · r searches again",
+        ),
+        (_, n) => status_card(
+            "󰤯",
+            "Wi-Fi",
+            "Not connected",
+            &format!(
+                "{} nearby · j/k to pick one, Enter to join",
+                plural(n, "network", "networks")
+            ),
+        ),
+    }
+}
+
+fn vpn_shortcut() -> ModuleItem {
     let vpns = wifi::list_vpns();
     let up: Vec<&str> = vpns
         .iter()
@@ -273,42 +397,32 @@ fn vpn_menu_entry() -> ModuleItem {
         .map(|v| v.name.as_str())
         .collect();
     let status = match (up.as_slice(), vpns.len()) {
-        ([one], _) => format!("Connected to {one}"),
-        ([_, ..], _) => format!("{} VPNs connected", up.len()),
-        ([], 0) => "None set up · import a configuration".to_string(),
-        ([], n) => format!("{} · not connected", plural(n, "VPN", "VPNs")),
+        ([one], _) => one.to_string(),
+        ([_, ..], _) => format!("{} connected", up.len()),
+        ([], 0) => "None set up".to_string(),
+        ([], _) => "Off".to_string(),
     };
-    let item = ModuleItem::new("__vpn_menu", "VPN")
-        .with_subtitle(status)
-        .with_icon(if up.is_empty() { "󰦞" } else { "󰦝" })
-        .with_section("Wi-Fi")
-        .with_search("vpn wireguard openvpn tunnel");
-    if up.is_empty() {
-        item
-    } else {
-        item.with_badge("Connected", BadgeStyle::Active)
-    }
+    shortcut(
+        "__vpn_menu",
+        'v',
+        "VPN",
+        &status,
+        if up.is_empty() { "󰦞" } else { "󰦝" },
+        !up.is_empty(),
+    )
 }
 
-fn saved_menu_entry(saved: &[SavedNetwork]) -> ModuleItem {
-    let auto = saved.iter().filter(|s| s.autoconnect).count();
+fn saved_shortcut(saved: &[SavedNetwork]) -> ModuleItem {
     let sub = if saved.is_empty() {
-        "Networks you join are remembered here".to_string()
+        "None yet".to_string()
     } else {
-        format!(
-            "{} · {auto} connect automatically",
-            plural(saved.len(), "network", "networks")
-        )
+        plural(saved.len(), "network", "networks")
     };
-    ModuleItem::new("__saved", "Saved networks")
-        .with_subtitle(sub)
-        .with_icon(ICON_SAVED)
-        .with_section("Wi-Fi")
-        .with_search("saved known networks profiles forget password autoconnect")
+    shortcut("__saved", 's', "Saved", &sub, ICON_SAVED, false)
 }
 
 impl WifiModule {
-    fn main_items(&self) -> Vec<ModuleItem> {
+    fn main_page(&self) -> Page {
         let enabled = wifi::radio_enabled();
         let saved = wifi::saved_networks();
         let networks = if enabled {
@@ -319,72 +433,50 @@ impl WifiModule {
         let current = networks.iter().find(|n| n.active);
         let scanning = enabled && self.scan.running();
 
-        let status = if !enabled {
-            "Off · Enter turns it on".to_string()
-        } else if scanning {
-            "On · searching for networks…".to_string()
-        } else {
-            match (current, networks.len()) {
-                (_, 0) => "On · no networks nearby".to_string(),
-                (Some(_), n) => format!("On · {} nearby", plural(n, "network", "networks")),
-                (None, n) => format!(
-                    "On · not connected · {} nearby",
-                    plural(n, "network", "networks")
-                ),
+        let mut header = Vec::new();
+        let mut items = Vec::new();
+        match current {
+            Some(net) => {
+                let ip = wifi::link_info().and_then(|l| l.ip4);
+                items.push(connected_hero(
+                    net,
+                    wifi::profile_for(&saved, &net.ssid),
+                    ip.as_deref(),
+                ));
             }
-        };
-
-        let mut items = vec![
-            ModuleItem::new("__toggle_radio", "Wi-Fi")
-                .with_subtitle(status)
-                .with_icon(if enabled { "󰤨" } else { "󰤭" })
-                .with_badge(
-                    if enabled { "On" } else { "Off" },
-                    if enabled {
-                        BadgeStyle::Active
-                    } else {
-                        BadgeStyle::Normal
-                    },
-                )
-                .with_section("Wi-Fi")
-                .with_search("wifi radio toggle power on off"),
-            // VPNs work over any uplink (ethernet too), and saved networks can be managed with
-            // the radio off, so both rows stay.
-            vpn_menu_entry(),
-            saved_menu_entry(&saved),
-        ];
-
-        if !enabled {
-            return items;
+            None => header.push(idle_card(enabled, scanning, networks.len())),
         }
 
-        if networks.is_empty() {
-            let (title, sub) = if scanning {
-                ("Searching…", "Nearby networks show up here in a moment")
-            } else {
-                (
-                    "No networks found",
-                    "Move closer to a router, or press r to search again",
-                )
-            };
-            items.push(
-                ModuleItem::new("__empty", title)
-                    .with_subtitle(sub)
-                    .with_icon("󰤮")
-                    .with_section("Networks"),
-            );
-            return items;
-        }
+        // VPNs work over any uplink (ethernet too), and saved networks can be managed with the
+        // radio off, so every button stays.
+        header.push(shortcut(
+            "__toggle_radio",
+            't',
+            "Wi-Fi",
+            if enabled { "On" } else { "Off" },
+            if enabled { "󰤨" } else { "󰤭" },
+            enabled,
+        ));
+        header.push(shortcut(
+            "__rescan",
+            'r',
+            "Search",
+            if scanning { "Searching…" } else { "Scan again" },
+            "󰑓",
+            false,
+        ));
+        header.push(vpn_shortcut());
+        header.push(saved_shortcut(&saved));
 
-        let ip = current
-            .and_then(|_| wifi::link_info())
-            .and_then(|l| l.ip4);
-        for net in &networks {
-            let profile = wifi::profile_for(&saved, &net.ssid);
-            let ip = if net.active { ip.as_deref() } else { None };
-            items.push(network_row(net, profile, ip));
+        let note = scanning.then(|| "searching…".to_string());
+        for net in networks.iter().filter(|n| !n.active) {
+            let row = network_row(net, wifi::profile_for(&saved, &net.ssid));
+            items.push(match &note {
+                Some(n) => row.with_meta("section_note", n.clone()),
+                None => row,
+            });
         }
-        items
+        (header, items)
     }
 
     fn activate_main(&self, item: Option<&ModuleItem>, action: ItemAction) -> ModuleOutcome {
@@ -402,7 +494,7 @@ impl WifiModule {
             }
             (ItemAction::Select, "__vpn_menu") => return self.enter(View::Vpn),
             (ItemAction::Select, "__saved") => return self.enter(View::Saved),
-            (ItemAction::Select, "__empty") => return self.rescan(),
+            (ItemAction::Select, "__rescan") => return self.rescan(),
             _ => {}
         }
         let Some(ssid) = item.meta.get("ssid") else {
@@ -439,23 +531,19 @@ impl WifiModule {
 
 // ---------------------------------------------------------------- network page
 
-fn detail(key: &str, value: &str, icon: &str) -> ModuleItem {
+/// A copyable `key  value` line (`title` = the value, `subtitle` = what it is).
+fn detail(section: &str, key: &str, value: &str, icon: &str) -> ModuleItem {
     ModuleItem::new(format!("detail:{key}"), value)
         .with_subtitle(key)
         .with_icon(icon)
-        .with_section("Details")
+        .with_section(section)
         .with_search(format!("{key} {value}"))
+        .with_meta(ROLE, "detail")
+        .with_meta("keys", keys(&[("↵", "copy")]))
         .with_meta("copy", value)
 }
 
-fn action_row(id: &str, title: &str, sub: &str, icon: &str) -> ModuleItem {
-    ModuleItem::new(id, title)
-        .with_subtitle(sub)
-        .with_icon(icon)
-        .with_section("Actions")
-}
-
-fn network_page(ssid: &str, uuid: Option<&str>) -> Vec<ModuleItem> {
+fn network_page(ssid: &str, uuid: Option<&str>, back_to: &str) -> Page {
     let saved = wifi::saved_networks();
     let profile = match uuid {
         Some(u) => saved.iter().find(|s| s.uuid == u),
@@ -475,74 +563,50 @@ fn network_page(ssid: &str, uuid: Option<&str>) -> Vec<ModuleItem> {
         (None, None) => false,
     };
 
+    let mut header = vec![back_button(back_to)];
     let mut items = Vec::new();
 
-    // Status: signal and link, or why the network can't be used right now.
-    let status = match &net {
+    // Status card: signal and link, or why the network can't be used right now.
+    let mut facts = Vec::new();
+    let card = match &net {
         Some(n) => {
-            let state = if active { "Connected" } else { "In range" };
-            let mut sub = vec![format!("{}% signal", n.signal)];
+            facts.push(fact("Signal", &format!("{}%", n.signal)));
             if !n.band().is_empty() {
-                sub.push(format!("{} · channel {}", n.band(), n.channel));
+                facts.push(fact("Band", &format!("{} · ch {}", n.band(), n.channel)));
             }
-            if !n.rate.is_empty() {
-                sub.push(format!("up to {}", n.rate));
+            if has_rate(&n.rate) {
+                facts.push(fact("Speed", &n.rate));
             }
-            ModuleItem::new("__status", state)
-                .with_subtitle(sub.join(" · "))
-                .with_icon(n.signal_icon())
-                .with_progress(n.signal as f64 / 100.0)
-        }
-        None => ModuleItem::new("__status", "Not in range")
-            .with_subtitle(
-                profile
-                    .map(|p| last_used_label(p.last_used, now_unix()))
-                    .unwrap_or_else(|| "This network is no longer nearby".to_string()),
+            status_card(
+                n.signal_icon(),
+                if active { "Connected" } else { "In range" },
+                ssid,
+                &format!("{} signal · {}", signal_label(n.signal), security_text(n)),
             )
-            .with_icon("󰤮"),
+            .with_meta("signal", n.signal.to_string())
+        }
+        None => status_card(
+            "󰤮",
+            "Not in range",
+            ssid,
+            &profile
+                .map(|p| last_used_label(p.last_used, now_unix()))
+                .unwrap_or_else(|| "This network is no longer nearby".to_string()),
+        ),
     };
-    let status = if active {
-        status.with_badge("Connected", BadgeStyle::Active)
+    if let Some(p) = profile {
+        facts.push(fact("Auto-join", if p.autoconnect { "On" } else { "Off" }));
+    }
+    let card = card
+        .with_meta("on", bit(active))
+        .with_meta("facts", facts.join(&FACT_SEP.to_string()));
+    header.push(if active {
+        card.with_badge("Connected", BadgeStyle::Active)
     } else {
-        status
-    };
-    items.push(status.with_section("Status"));
+        card
+    });
 
-    // Addresses (only while connected), then what the access point offers.
-    if active {
-        if let Some(link) = wifi::link_info() {
-            if let Some(ip) = &link.ip4 {
-                items.push(detail("IP address", ip, "󰩟"));
-            }
-            if let Some(gw) = &link.gateway {
-                items.push(detail("Router", gw, "󰑩"));
-            }
-            if !link.dns.is_empty() {
-                items.push(detail("DNS servers", &link.dns.join(", "), "󰇖"));
-            }
-            if let Some(ip6) = &link.ip6 {
-                items.push(detail("IPv6 address", ip6, "󰩟"));
-            }
-            if let Some(mac) = &link.mac {
-                items.push(detail(
-                    &format!("This device's MAC address ({})", link.device),
-                    mac,
-                    "󰌘",
-                ));
-            }
-        }
-    }
-    if let Some(n) = &net {
-        items.push(detail("Security", &security_text(n), ICON_LOCK));
-        if !n.bssid.is_empty() {
-            items.push(detail("Access point (BSSID)", &n.bssid, ICON_INFO));
-        }
-    }
-    if let Some(p) = profile.filter(|p| p.name != ssid) {
-        items.push(detail("Saved as", &p.name, ICON_SAVED));
-    }
-
-    // Actions.
+    // Shortcut buttons for everything you can do with the network.
     let secured = net.as_ref().map(|n| n.is_secured()).unwrap_or(true);
     let meta = |it: ModuleItem| {
         let it = it
@@ -558,57 +622,105 @@ fn network_page(ssid: &str, uuid: Option<&str>) -> Vec<ModuleItem> {
         }
     };
     if active {
-        items.push(meta(action_row(
+        header.push(meta(shortcut(
             "__disconnect",
+            'c',
             "Disconnect",
-            "Stay off this network until you connect again",
+            "Leave network",
             "󰖪",
+            false,
         )));
     } else if net.is_some() {
-        items.push(meta(action_row(
+        header.push(meta(shortcut(
             "__connect",
+            'c',
             "Connect",
             if profile.is_some() || !secured {
-                "Join this network now"
+                "Join now"
             } else {
-                "Asks for the password first"
+                "Asks for the password"
             },
             "󰖩",
+            false,
         )));
     }
     if let Some(p) = profile {
-        items.push(
-            meta(action_row(
-                "__autoconnect",
-                "Connect automatically",
-                "Join whenever this network is in range",
-                "󰁪",
-            ))
-            .with_badge(
-                if p.autoconnect { "On" } else { "Off" },
-                if p.autoconnect {
-                    BadgeStyle::Active
-                } else {
-                    BadgeStyle::Normal
-                },
-            ),
-        );
+        header.push(meta(shortcut(
+            "__autoconnect",
+            'a',
+            "Auto-join",
+            if p.autoconnect { "On" } else { "Off" },
+            "󰁪",
+            p.autoconnect,
+        )));
+        header.push(meta(shortcut(
+            "__edit",
+            'e',
+            "Settings",
+            "IP, DNS, name…",
+            "󰏫",
+            false,
+        )));
         if secured {
-            items.push(meta(action_row(
+            header.push(meta(shortcut(
                 "__password",
-                "Copy password",
-                "Copies the saved password to the clipboard",
+                'p',
+                "Password",
+                "Copy",
                 "󰌆",
+                false,
             )));
         }
-        items.push(meta(action_row(
-            "__forget",
-            "Forget network",
-            "Removes the saved password and settings",
-            "󰆴",
-        )));
+        header.push(
+            meta(shortcut(
+                "__forget",
+                'd',
+                "Forget",
+                "Remove password",
+                "󰆴",
+                false,
+            ))
+            .with_meta("tone", "danger"),
+        );
     }
-    items
+
+    // The list: addresses (only while connected), then what the access point offers.
+    const CONN: &str = "Connection";
+    const AP: &str = "Network";
+    if active {
+        if let Some(link) = wifi::link_info() {
+            if let Some(ip) = &link.ip4 {
+                items.push(detail(CONN, "IP address", ip, "󰩟"));
+            }
+            if let Some(gw) = &link.gateway {
+                items.push(detail(CONN, "Router", gw, "󰑩"));
+            }
+            if !link.dns.is_empty() {
+                items.push(detail(CONN, "DNS servers", &link.dns.join(", "), "󰇖"));
+            }
+            if let Some(ip6) = &link.ip6 {
+                items.push(detail(CONN, "IPv6 address", ip6, "󰩟"));
+            }
+            if let Some(mac) = &link.mac {
+                items.push(detail(
+                    CONN,
+                    &format!("MAC ({})", link.device),
+                    mac,
+                    "󰌘",
+                ));
+            }
+        }
+    }
+    if let Some(n) = &net {
+        items.push(detail(AP, "Security", &security_text(n), ICON_LOCK));
+        if !n.bssid.is_empty() {
+            items.push(detail(AP, "Access point", &n.bssid, ICON_INFO));
+        }
+    }
+    if let Some(p) = profile.filter(|p| p.name != ssid) {
+        items.push(detail(AP, "Saved as", &p.name, ICON_SAVED));
+    }
+    (header, items)
 }
 
 impl WifiModule {
@@ -620,7 +732,7 @@ impl WifiModule {
             return ModuleOutcome::Stay(None);
         };
         if let Some(value) = item.meta.get("copy") {
-            return if action == ItemAction::Select {
+            return if matches!(action, ItemAction::Select | ItemAction::Copy) {
                 ModuleOutcome::CopyToClipboard {
                     text: value.clone(),
                     message: format!("Copied {}", item.subtitle.to_lowercase()),
@@ -637,6 +749,22 @@ impl WifiModule {
         match (action, item.id.as_str(), uuid) {
             (ItemAction::Select, "__connect", _) => connect(ssid, uuid, flag(item, "secured")),
             (ItemAction::Select, "__disconnect", Some(u)) => outcome(wifi::disconnect(u, ssid)),
+            (ItemAction::Select, "__edit", Some(u)) => {
+                let View::Network {
+                    uuid: page_uuid,
+                    from_saved,
+                    ..
+                } = self.current()
+                else {
+                    return ModuleOutcome::Stay(None);
+                };
+                self.enter(View::Edit {
+                    ssid: ssid.clone(),
+                    uuid: u.to_string(),
+                    from_saved,
+                    page_uuid,
+                })
+            }
             (ItemAction::Select | ItemAction::Toggle, "__autoconnect", Some(u))
             | (ItemAction::Toggle, _, Some(u)) => {
                 outcome(wifi::set_autoconnect(u, ssid, !flag(item, "autoconnect")))
@@ -657,14 +785,411 @@ impl WifiModule {
     }
 }
 
+// ---------------------------------------------------------------- settings page
+
+/// Choices of a multiple-choice setting: (NetworkManager value, label).
+const METERED: &[(&str, &str)] = &[
+    ("unknown", "Automatic"),
+    ("yes", "Metered"),
+    ("no", "Not metered"),
+];
+const IPV4_METHODS: &[(&str, &str)] = &[("auto", "Automatic (DHCP)"), ("manual", "Manual")];
+const IPV6_METHODS: &[(&str, &str)] = &[("auto", "Automatic"), ("disabled", "Off")];
+const MAC_MODES: &[(&str, &str)] = &[
+    ("", "Default"),
+    ("permanent", "Device address"),
+    ("stable", "Random per network"),
+    ("random", "Random every time"),
+];
+
+/// One setting on the settings page; its value and kind travel in `meta`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Setting {
+    Name,
+    AutoJoin,
+    Priority,
+    Metered,
+    Hidden,
+    Password,
+    Ipv4Method,
+    Ipv4Address,
+    Ipv4Gateway,
+    Dns,
+    Ipv6Method,
+    Mac,
+}
+
+impl Setting {
+    const ALL: [Setting; 12] = [
+        Setting::Name,
+        Setting::AutoJoin,
+        Setting::Priority,
+        Setting::Metered,
+        Setting::Hidden,
+        Setting::Password,
+        Setting::Ipv4Method,
+        Setting::Ipv4Address,
+        Setting::Ipv4Gateway,
+        Setting::Dns,
+        Setting::Ipv6Method,
+        Setting::Mac,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Setting::Name => "name",
+            Setting::AutoJoin => "autojoin",
+            Setting::Priority => "priority",
+            Setting::Metered => "metered",
+            Setting::Hidden => "hidden",
+            Setting::Password => "password",
+            Setting::Ipv4Method => "ipv4-method",
+            Setting::Ipv4Address => "ipv4-address",
+            Setting::Ipv4Gateway => "ipv4-gateway",
+            Setting::Dns => "dns",
+            Setting::Ipv6Method => "ipv6-method",
+            Setting::Mac => "mac",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Setting> {
+        Setting::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Setting::Name => "Name",
+            Setting::AutoJoin => "Auto-join",
+            Setting::Priority => "Priority",
+            Setting::Metered => "Metered",
+            Setting::Hidden => "Hidden network",
+            Setting::Password => "Password",
+            Setting::Ipv4Method => "IP address",
+            Setting::Ipv4Address => "Address",
+            Setting::Ipv4Gateway => "Router",
+            Setting::Dns => "DNS servers",
+            Setting::Ipv6Method => "IPv6",
+            Setting::Mac => "MAC address",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Setting::Name => "󰑕",
+            Setting::AutoJoin => "󰁪",
+            Setting::Priority => "󰒿",
+            Setting::Metered => "󰾆",
+            Setting::Hidden => "󰈉",
+            Setting::Password => "󰌆",
+            Setting::Ipv4Method | Setting::Ipv4Address | Setting::Ipv6Method => "󰩟",
+            Setting::Ipv4Gateway => "󰑩",
+            Setting::Dns => "󰇖",
+            Setting::Mac => "󰌘",
+        }
+    }
+
+    fn section(self) -> &'static str {
+        match self {
+            Setting::Name | Setting::AutoJoin | Setting::Priority | Setting::Metered => {
+                "General"
+            }
+            Setting::Hidden | Setting::Password => "Security",
+            Setting::Ipv4Method | Setting::Ipv4Address | Setting::Ipv4Gateway | Setting::Dns => {
+                "IPv4"
+            }
+            Setting::Ipv6Method | Setting::Mac => "IPv6 & privacy",
+        }
+    }
+
+    fn choices(self) -> Option<&'static [(&'static str, &'static str)]> {
+        match self {
+            Setting::Metered => Some(METERED),
+            Setting::Ipv4Method => Some(IPV4_METHODS),
+            Setting::Ipv6Method => Some(IPV6_METHODS),
+            Setting::Mac => Some(MAC_MODES),
+            _ => None,
+        }
+    }
+
+    fn is_switch(self) -> bool {
+        matches!(self, Setting::AutoJoin | Setting::Hidden)
+    }
+
+    /// The stored value (NetworkManager's form) of this setting in `s`.
+    fn raw(self, s: &wifi::ProfileSettings) -> String {
+        let yes_no = |b: bool| if b { "yes" } else { "no" }.to_string();
+        match self {
+            Setting::Name => s.name.clone(),
+            Setting::AutoJoin => yes_no(s.autoconnect),
+            Setting::Priority => s.priority.to_string(),
+            Setting::Metered => s.metered.clone(),
+            Setting::Hidden => yes_no(s.hidden),
+            Setting::Password => String::new(),
+            Setting::Ipv4Method => s.ipv4_method.clone(),
+            Setting::Ipv4Address => s.ipv4_addresses.clone(),
+            Setting::Ipv4Gateway => s.ipv4_gateway.clone(),
+            Setting::Dns => s.ipv4_dns.clone(),
+            Setting::Ipv6Method => s.ipv6_method.clone(),
+            Setting::Mac => s.mac.clone(),
+        }
+    }
+
+    /// How the value reads on the page.
+    fn shown(self, s: &wifi::ProfileSettings) -> String {
+        let raw = self.raw(s);
+        if let Some(choices) = self.choices() {
+            return choices
+                .iter()
+                .find(|(v, _)| *v == raw)
+                .map(|(_, label)| label.to_string())
+                .unwrap_or(raw);
+        }
+        match self {
+            Setting::AutoJoin | Setting::Hidden => {
+                if raw == "yes" { "On" } else { "Off" }.to_string()
+            }
+            Setting::Password => "••••••••".to_string(),
+            Setting::Dns if raw.is_empty() => "Automatic".to_string(),
+            Setting::Ipv4Gateway if raw.is_empty() => "None".to_string(),
+            _ => raw,
+        }
+    }
+
+    /// The prompt for a typed value.
+    fn prompt(self) -> &'static str {
+        match self {
+            Setting::Name => "Name for this network:",
+            Setting::Priority => "Priority (higher joins first when several are in range):",
+            Setting::Password => "New password:",
+            Setting::Ipv4Address => "IP address with prefix, e.g. 192.168.1.50/24:",
+            Setting::Ipv4Gateway => "Router address (empty = none):",
+            Setting::Dns => "DNS servers, comma separated (empty = automatic):",
+            _ => "",
+        }
+    }
+
+    /// The `nmcli` changes that store `value` (a choice's value, or typed text).
+    fn changes(self, value: &str) -> Result<Vec<(&'static str, String)>, String> {
+        let v = value.trim().to_string();
+        Ok(match self {
+            Setting::Name if v.is_empty() => return Err("A name can't be empty".to_string()),
+            Setting::Name => vec![("connection.id", v)],
+            Setting::AutoJoin => vec![("connection.autoconnect", v)],
+            Setting::Priority => {
+                let n: i32 = v
+                    .parse()
+                    .map_err(|_| format!("\"{v}\" is not a whole number"))?;
+                vec![("connection.autoconnect-priority", n.to_string())]
+            }
+            Setting::Metered => vec![("connection.metered", v)],
+            Setting::Hidden => vec![("802-11-wireless.hidden", v)],
+            // Not trimmed: spaces can be part of a password.
+            Setting::Password if value.chars().count() < 8 => {
+                return Err("A Wi-Fi password has at least 8 characters".to_string())
+            }
+            Setting::Password => vec![("802-11-wireless-security.psk", value.to_string())],
+            // Back to DHCP: fixed addresses would otherwise stay as extra addresses.
+            Setting::Ipv4Method if v == "auto" => vec![
+                ("ipv4.method", v),
+                ("ipv4.addresses", String::new()),
+                ("ipv4.gateway", String::new()),
+            ],
+            Setting::Ipv4Method => vec![("ipv4.method", v)],
+            Setting::Ipv4Address if v.is_empty() => {
+                return Err("Manual IP needs an address".to_string())
+            }
+            Setting::Ipv4Address => vec![
+                ("ipv4.method", "manual".to_string()),
+                ("ipv4.addresses", with_prefix(&v)),
+            ],
+            Setting::Ipv4Gateway => vec![("ipv4.gateway", v)],
+            // Own servers replace the network's; none brings those back.
+            Setting::Dns => {
+                let list = v
+                    .split([',', ' '])
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let ignore = if list.is_empty() { "no" } else { "yes" };
+                vec![("ipv4.dns", list), ("ipv4.ignore-auto-dns", ignore.to_string())]
+            }
+            Setting::Ipv6Method => vec![("ipv6.method", v)],
+            Setting::Mac => vec![("802-11-wireless.cloned-mac-address", v)],
+        })
+    }
+}
+
+/// `192.168.1.50` → `192.168.1.50/24` (each address of a comma-separated list).
+fn with_prefix(addresses: &str) -> String {
+    addresses
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            if a.contains('/') {
+                a.to_string()
+            } else {
+                format!("{a}/24")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The choice after (or before) `current`, wrapping around.
+fn cycle(choices: &[(&str, &str)], current: &str, forward: bool) -> String {
+    let n = choices.len();
+    let next = match choices.iter().position(|(v, _)| *v == current) {
+        Some(i) if forward => (i + 1) % n,
+        Some(i) => (i + n - 1) % n,
+        None => 0,
+    };
+    choices[next].0.to_string()
+}
+
+fn settings_page(ssid: &str, uuid: &str) -> Page {
+    let mut header = vec![back_button(ssid)];
+    let settings = match wifi::profile_settings(uuid) {
+        Ok(s) => s,
+        Err(e) => {
+            header.push(status_card("󰀦", "Settings", "Couldn't read the settings", &e));
+            return (header, Vec::new());
+        }
+    };
+    header.push(
+        status_card(
+            "󰒓",
+            "Network settings",
+            ssid,
+            "Changes are saved right away and applied to the connection when it's in use",
+        )
+        .with_meta("on", "0"),
+    );
+
+    let manual = settings.ipv4_method == "manual";
+    let items = Setting::ALL
+        .into_iter()
+        .filter(|s| match s {
+            Setting::Password => settings.has_password(),
+            Setting::Ipv4Address | Setting::Ipv4Gateway => manual,
+            _ => true,
+        })
+        .map(|s| {
+            let keys_for = if s.is_switch() {
+                keys(&[("↵", "on/off")])
+            } else if s.choices().is_some() {
+                keys(&[("↵", "next"), ("h/l", "change")])
+            } else {
+                keys(&[("↵", "edit")])
+            };
+            ModuleItem::new(format!("set:{}", s.id()), s.shown(&settings))
+                .with_subtitle(s.label())
+                .with_icon(s.icon())
+                .with_section(s.section())
+                .with_search(format!("{} {}", s.label(), s.shown(&settings)))
+                .with_meta(ROLE, "detail")
+                .with_meta("keys", keys_for)
+                .with_meta("setting", s.id())
+                .with_meta("raw", s.raw(&settings))
+                .with_meta("uuid", uuid)
+        })
+        .collect();
+    (header, items)
+}
+
+/// What a saved change says, including whether the live connection has it yet.
+fn saved_message(label: &str, applied: wifi::Applied) -> String {
+    match applied {
+        wifi::Applied::Saved | wifi::Applied::Live => format!("{label} saved"),
+        wifi::Applied::NeedsReconnect => format!("{label} saved · reconnect to use it"),
+    }
+}
+
+fn apply_setting(uuid: &str, setting: Setting, value: &str) -> ModuleOutcome {
+    let changes = match setting.changes(value) {
+        Ok(c) => c,
+        Err(e) => return ModuleOutcome::Error(e),
+    };
+    let pairs: Vec<(&str, &str)> = changes.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    match wifi::modify_profile(uuid, &pairs) {
+        Ok(applied) => ModuleOutcome::Refresh(Some(saved_message(setting.label(), applied))),
+        Err(e) => ModuleOutcome::Error(e),
+    }
+}
+
+impl WifiModule {
+    fn activate_edit(&self, item: Option<&ModuleItem>, action: ItemAction) -> ModuleOutcome {
+        if action == ItemAction::Refresh {
+            return ModuleOutcome::Refresh(None);
+        }
+        let Some(item) = item else {
+            return ModuleOutcome::Stay(None);
+        };
+        let (Some(setting), Some(uuid)) = (
+            item.meta.get("setting").and_then(|s| Setting::from_id(s)),
+            item.meta.get("uuid"),
+        ) else {
+            return ModuleOutcome::Stay(None);
+        };
+        let raw = item.meta.get("raw").cloned().unwrap_or_default();
+
+        if setting.is_switch() {
+            return match action {
+                ItemAction::Select | ItemAction::Toggle | ItemAction::Increment
+                | ItemAction::Decrement => {
+                    apply_setting(uuid, setting, if raw == "yes" { "no" } else { "yes" })
+                }
+                _ => ModuleOutcome::Stay(None),
+            };
+        }
+        if let Some(choices) = setting.choices() {
+            let forward = match action {
+                ItemAction::Select | ItemAction::Increment | ItemAction::Toggle => true,
+                ItemAction::Decrement => false,
+                _ => return ModuleOutcome::Stay(None),
+            };
+            let next = cycle(choices, &raw, forward);
+            // Manual IP needs an address first: ask for it, and switch together.
+            if setting == Setting::Ipv4Method && next == "manual" {
+                return ModuleOutcome::EditText {
+                    prompt: Setting::Ipv4Address.prompt().to_string(),
+                    context_id: format!("{CTX_SET}{uuid}:{}", Setting::Ipv4Address.id()),
+                    initial: String::new(),
+                };
+            }
+            return apply_setting(uuid, setting, &next);
+        }
+        if !matches!(action, ItemAction::Select | ItemAction::Increment) {
+            return ModuleOutcome::Stay(None);
+        }
+        let context_id = format!("{CTX_SET}{uuid}:{}", setting.id());
+        if setting == Setting::Password {
+            return ModuleOutcome::Prompt {
+                prompt: setting.prompt().to_string(),
+                secret: true,
+                context_id,
+            };
+        }
+        ModuleOutcome::EditText {
+            prompt: setting.prompt().to_string(),
+            context_id,
+            initial: raw,
+        }
+    }
+}
+
 // ---------------------------------------------------------------- saved networks page
 
-fn saved_items() -> Vec<ModuleItem> {
+fn saved_page() -> Page {
     let saved = wifi::saved_networks();
     if saved.is_empty() {
-        return vec![ModuleItem::new("__none", "No saved networks")
-            .with_subtitle("Networks you connect to are remembered here")
-            .with_icon(ICON_SAVED)];
+        let card = status_card(
+            ICON_SAVED,
+            "Saved networks",
+            "Nothing saved yet",
+            "Networks you join are remembered here",
+        );
+        return (vec![back_button("Wi-Fi"), card], Vec::new());
     }
     let nearby: Vec<WifiNetwork> = if wifi::radio_enabled() {
         wifi::list_networks(&saved)
@@ -678,11 +1203,7 @@ fn saved_items() -> Vec<ModuleItem> {
             let net = nearby.iter().find(|n| n.ssid == s.ssid);
             let (rank, section, state) = match net {
                 _ if s.active => (0, "Connected", "Connected".to_string()),
-                Some(n) => (
-                    1,
-                    "In range",
-                    format!("{} signal", signal_label(n.signal)),
-                ),
+                Some(n) => (1, "In range", format!("{} signal", signal_label(n.signal))),
                 None => (2, "Not in range", last_used_label(s.last_used, now)),
             };
             let mut sub = Vec::new();
@@ -692,7 +1213,7 @@ fn saved_items() -> Vec<ModuleItem> {
             sub.push(state);
             sub.push(
                 if s.autoconnect {
-                    "connects automatically"
+                    "joins automatically"
                 } else {
                     "manual"
                 }
@@ -703,6 +1224,13 @@ fn saved_items() -> Vec<ModuleItem> {
                 .with_icon(net.map(|n| n.signal_icon()).unwrap_or("󰤮"))
                 .with_section(section)
                 .with_search(format!("{} {}", s.name, s.ssid))
+                .with_meta(ROLE, "row")
+                .with_meta("signal", net.map_or(0, |n| n.signal).to_string())
+                .with_meta("away", bit(net.is_none() && !s.active))
+                .with_meta(
+                    "keys",
+                    keys(&[("↵", "details"), ("t", "auto-join"), ("d", "forget")]),
+                )
                 .with_meta("uuid", s.uuid.clone())
                 .with_meta("name", s.name.clone())
                 .with_meta("ssid", s.ssid.clone())
@@ -718,7 +1246,19 @@ fn saved_items() -> Vec<ModuleItem> {
         .collect();
     // Stable: keeps most recently used first within each group.
     rows.sort_by_key(|(rank, _)| *rank);
-    rows.into_iter().map(|(_, it)| it).collect()
+
+    let in_range = rows.iter().filter(|(rank, _)| *rank < 2).count();
+    let auto = saved.iter().filter(|s| s.autoconnect).count();
+    let card = status_card(
+        ICON_SAVED,
+        "Saved networks",
+        &plural(saved.len(), "network", "networks"),
+        &format!("{in_range} in range · {auto} join automatically"),
+    );
+    (
+        vec![back_button("Wi-Fi"), card],
+        rows.into_iter().map(|(_, it)| it).collect(),
+    )
 }
 
 impl WifiModule {
@@ -742,9 +1282,11 @@ impl WifiModule {
                 uuid: Some(uuid.clone()),
                 from_saved: true,
             }),
-            ItemAction::Toggle => {
-                outcome(wifi::set_autoconnect(uuid, name, !flag(item, "autoconnect")))
-            }
+            ItemAction::Toggle => outcome(wifi::set_autoconnect(
+                uuid,
+                name,
+                !flag(item, "autoconnect"),
+            )),
             ItemAction::Delete => forget_profile_confirm(uuid, name),
             _ => ModuleOutcome::Stay(None),
         }
@@ -769,48 +1311,99 @@ fn vpn_connect(uuid: &str, name: &str) -> ModuleOutcome {
     }
 }
 
-fn vpn_items() -> Vec<ModuleItem> {
-    const SECTION: &str = "VPN connections";
-    let mut items = Vec::new();
-    for vpn in wifi::list_vpns() {
-        let state = if vpn.active {
-            "Connected"
-        } else if vpn.connecting {
-            "Connecting…"
-        } else {
-            "Not connected"
-        };
-        let auto = if vpn.autoconnect {
-            "connects automatically"
-        } else {
-            "manual"
-        };
-        let item = ModuleItem::new(format!("vpn:{}", vpn.uuid), vpn.name.clone())
-            .with_subtitle(format!("{} · {state} · {auto}", vpn.kind_label()))
-            .with_icon(if vpn.active { "󰦝" } else { "󰦞" })
-            .with_section(SECTION)
-            .with_search(format!("vpn {} {}", vpn.name, vpn.kind_label()))
-            .with_meta("vpn_uuid", vpn.uuid.clone())
-            .with_meta("vpn_name", vpn.name.clone())
-            .with_meta("active", bit(vpn.active || vpn.connecting))
-            .with_meta("autoconnect", bit(vpn.autoconnect));
-        items.push(if vpn.active {
-            item.with_badge("Connected", BadgeStyle::Active)
-        } else if vpn.connecting {
-            item.with_badge("Connecting", BadgeStyle::Warning)
-        } else {
-            item.with_badge("Connect", BadgeStyle::Accent)
-        });
-    }
+fn vpn_page() -> Page {
+    let vpns = wifi::list_vpns();
+    let up: Vec<&str> = vpns
+        .iter()
+        .filter(|v| v.active)
+        .map(|v| v.name.as_str())
+        .collect();
+    let connecting = vpns.iter().any(|v| v.connecting);
+    let summary = plural(vpns.len(), "profile", "profiles");
+    let card = match up.as_slice() {
+        [] if vpns.is_empty() => status_card(
+            "󰦞",
+            "VPN",
+            "No VPNs set up",
+            "Press i to import an OpenVPN or WireGuard file",
+        ),
+        [] if connecting => status_card("󰦞", "VPN", "Connecting…", &summary),
+        [] => status_card(
+            "󰦞",
+            "VPN",
+            "Not connected",
+            &format!("{summary} · j/k to pick one, Enter to connect"),
+        ),
+        [one] => status_card("󰦝", "VPN", &format!("Connected to {one}"), &summary)
+            .with_meta("on", "1")
+            .with_badge("Connected", BadgeStyle::Active),
+        many => status_card(
+            "󰦝",
+            "VPN",
+            &format!("{} VPNs connected", many.len()),
+            &many.join(", "),
+        )
+        .with_meta("on", "1")
+        .with_badge("Connected", BadgeStyle::Active),
+    };
+    let header = vec![
+        back_button("Wi-Fi"),
+        card,
+        shortcut(
+            "__vpn_import",
+            'i',
+            "Import",
+            ".ovpn or WireGuard .conf",
+            "󰁅",
+            false,
+        ),
+    ];
 
-    items.push(
-        ModuleItem::new("__vpn_import", "Import VPN configuration")
-            .with_subtitle("Add an OpenVPN .ovpn or WireGuard .conf file")
-            .with_icon("󰁅")
-            .with_section(SECTION)
-            .with_search("vpn import add openvpn wireguard ovpn conf"),
-    );
-    items
+    let items = vpns
+        .iter()
+        .map(|vpn| {
+            let state = if vpn.active {
+                "Connected"
+            } else if vpn.connecting {
+                "Connecting…"
+            } else {
+                "Not connected"
+            };
+            let auto = if vpn.autoconnect {
+                "connects automatically"
+            } else {
+                "manual"
+            };
+            let live = vpn.active || vpn.connecting;
+            let item = ModuleItem::new(format!("vpn:{}", vpn.uuid), vpn.name.clone())
+                .with_subtitle(format!("{} · {state} · {auto}", vpn.kind_label()))
+                .with_icon(if vpn.active { "󰦝" } else { "󰦞" })
+                .with_section("Profiles")
+                .with_search(format!("vpn {} {}", vpn.name, vpn.kind_label()))
+                .with_meta(ROLE, "row")
+                .with_meta("on", bit(vpn.active))
+                .with_meta(
+                    "keys",
+                    keys(&[
+                        ("↵", if live { "disconnect" } else { "connect" }),
+                        ("t", "auto-connect"),
+                        ("d", if live { "disconnect" } else { "remove" }),
+                    ]),
+                )
+                .with_meta("vpn_uuid", vpn.uuid.clone())
+                .with_meta("vpn_name", vpn.name.clone())
+                .with_meta("active", bit(live))
+                .with_meta("autoconnect", bit(vpn.autoconnect));
+            if vpn.active {
+                item.with_badge("Connected", BadgeStyle::Active)
+            } else if vpn.connecting {
+                item.with_badge("Connecting", BadgeStyle::Warning)
+            } else {
+                item
+            }
+        })
+        .collect();
+    (header, items)
 }
 
 impl WifiModule {
@@ -887,6 +1480,16 @@ impl WifiModule {
             View::Network {
                 from_saved: true, ..
             } => View::Saved,
+            View::Edit {
+                ssid,
+                from_saved,
+                page_uuid,
+                ..
+            } => View::Network {
+                ssid: ssid.clone(),
+                uuid: page_uuid.clone(),
+                from_saved: *from_saved,
+            },
             _ => View::Main,
         }
     }
@@ -958,53 +1561,51 @@ impl CommandModule for WifiModule {
                 ..
             } => Some(format!("Saved networks › {ssid}")),
             View::Network { ssid, .. } => Some(ssid),
+            View::Edit {
+                ssid,
+                from_saved: true,
+                ..
+            } => Some(format!("Saved networks › {ssid} › Settings")),
+            View::Edit { ssid, .. } => Some(format!("{ssid} › Settings")),
         }
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        // The page's own keys are on its buttons and on the highlighted row.
         match self.current() {
-            View::Main => vec![
-                ("j/k", "move"),
-                ("Enter", "connect"),
-                ("l", "details"),
-                ("t", "Wi-Fi on/off"),
-                ("r", "search"),
-                ("d", "disconnect / forget"),
-                ("/", "filter"),
-            ],
-            View::Network { .. } => vec![
-                ("j/k", "move"),
-                ("Enter", "run / copy"),
-                ("t", "autoconnect on/off"),
-                ("d", "forget"),
-                ("Esc", "back"),
-            ],
-            View::Saved => vec![
-                ("j/k", "move"),
-                ("Enter", "details"),
-                ("t", "autoconnect on/off"),
-                ("d", "forget"),
-                ("/", "filter"),
-                ("Esc", "back"),
-            ],
-            View::Vpn => vec![
-                ("j/k", "move"),
-                ("Enter", "connect / disconnect"),
-                ("t", "autoconnect on/off"),
-                ("d", "disconnect / remove"),
-                ("/", "filter"),
-                ("Esc", "back"),
-            ],
+            View::Main => vec![("j/k", "move"), ("/", "filter"), ("Esc", "back")],
+            View::Network { .. } => vec![("j/k", "move"), ("y", "copy"), ("Esc", "back")],
+            View::Edit { .. } => vec![("j/k", "move"), ("h/l", "change"), ("Esc", "back")],
+            View::Saved | View::Vpn => {
+                vec![("j/k", "move"), ("/", "filter"), ("Esc", "back")]
+            }
         }
     }
 
     fn items(&self, _ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
-        match self.current() {
-            View::Main => self.main_items(),
-            View::Vpn => vpn_items(),
-            View::Saved => saved_items(),
-            View::Network { ssid, uuid, .. } => network_page(&ssid, uuid.as_deref()),
+        let (header, items) = match self.current() {
+            View::Main => self.main_page(),
+            View::Vpn => vpn_page(),
+            View::Saved => saved_page(),
+            View::Network {
+                ssid,
+                uuid,
+                from_saved,
+            } => network_page(
+                &ssid,
+                uuid.as_deref(),
+                if from_saved { "Saved networks" } else { "Wi-Fi" },
+            ),
+            View::Edit { ssid, uuid, .. } => settings_page(&ssid, &uuid),
+        };
+        if let Ok(mut h) = self.header.lock() {
+            *h = header;
         }
+        items
+    }
+
+    fn header_items(&self) -> Vec<ModuleItem> {
+        self.header.lock().map(|h| h.clone()).unwrap_or_default()
     }
 
     fn activate(
@@ -1018,6 +1619,7 @@ impl CommandModule for WifiModule {
             View::Vpn => self.activate_vpn(item, action),
             View::Saved => self.activate_saved(item, action),
             View::Network { .. } => self.activate_network(item, action),
+            View::Edit { .. } => self.activate_edit(item, action),
         }
     }
 
@@ -1086,9 +1688,8 @@ impl CommandModule for WifiModule {
         }
         let ssid = item.meta.get("ssid")?;
         let saved = item.meta.contains_key("uuid");
-        let connecting = || {
-            (saved || !flag(item, "secured")).then(|| format!("Connecting to {ssid}…"))
-        };
+        let connecting =
+            || (saved || !flag(item, "secured")).then(|| format!("Connecting to {ssid}…"));
         match (self.current(), action, item.id.as_str()) {
             (View::Main, ItemAction::Select, _) if !flag(item, "active") => connecting(),
             (View::Main, ItemAction::Delete, _) if flag(item, "active") => {
@@ -1123,6 +1724,13 @@ impl CommandModule for WifiModule {
         input: &str,
         _ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome {
+        // A settings value may be cleared on purpose (DNS, router); the setting decides.
+        if let Some((uuid, id)) = context_id.strip_prefix(CTX_SET).and_then(split_uuid_ctx) {
+            return match Setting::from_id(id) {
+                Some(setting) => apply_setting(uuid, setting, input),
+                None => ModuleOutcome::Stay(None),
+            };
+        }
         let input_trimmed = input.trim();
         if input_trimmed.is_empty() {
             return ModuleOutcome::Stay(Some("Cancelled".to_string()));
@@ -1175,11 +1783,26 @@ mod tests {
         let now = 1_000_000_000;
         assert_eq!(last_used_label(0, now), "Never connected");
         assert_eq!(last_used_label(now - 60, now), "Last connected just now");
-        assert_eq!(last_used_label(now - 7200, now), "Last connected 2 hours ago");
-        assert_eq!(last_used_label(now - 86_400 - 5, now), "Last connected yesterday");
-        assert_eq!(last_used_label(now - 3 * 86_400, now), "Last connected 3 days ago");
-        assert_eq!(last_used_label(now - 21 * 86_400, now), "Last connected 3 weeks ago");
-        assert_eq!(last_used_label(now - 400 * 86_400, now), "Last connected over a year ago");
+        assert_eq!(
+            last_used_label(now - 7200, now),
+            "Last connected 2 hours ago"
+        );
+        assert_eq!(
+            last_used_label(now - 86_400 - 5, now),
+            "Last connected yesterday"
+        );
+        assert_eq!(
+            last_used_label(now - 3 * 86_400, now),
+            "Last connected 3 days ago"
+        );
+        assert_eq!(
+            last_used_label(now - 21 * 86_400, now),
+            "Last connected 3 weeks ago"
+        );
+        assert_eq!(
+            last_used_label(now - 400 * 86_400, now),
+            "Last connected over a year ago"
+        );
     }
 
     #[test]

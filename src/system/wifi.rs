@@ -586,6 +586,132 @@ pub fn vpn_import(path: &Path) -> Result<String, String> {
     Ok(format!("Imported VPN {name}"))
 }
 
+/// The editable settings of a saved Wi-Fi profile, as NetworkManager stores them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileSettings {
+    pub name: String,
+    pub autoconnect: bool,
+    pub priority: i32,
+    /// `unknown` (decided automatically), `yes` or `no`.
+    pub metered: String,
+    pub hidden: bool,
+    /// `""` (the default), `permanent`, `preserve`, `random`, `stable`, or a fixed address.
+    pub mac: String,
+    /// `wpa-psk`, `sae`, `wpa-eap`, … (empty for open networks).
+    pub key_mgmt: String,
+    /// `auto` (DHCP) or `manual`.
+    pub ipv4_method: String,
+    /// `"192.168.1.50/24"`, comma separated.
+    pub ipv4_addresses: String,
+    pub ipv4_gateway: String,
+    /// Comma separated; empty = the servers the network hands out.
+    pub ipv4_dns: String,
+    /// `auto`, `disabled`, `ignore`, …
+    pub ipv6_method: String,
+}
+
+impl ProfileSettings {
+    /// Whether the profile stores a WPA password that can be changed here.
+    pub fn has_password(&self) -> bool {
+        matches!(self.key_mgmt.as_str(), "wpa-psk" | "sae")
+    }
+}
+
+const PROFILE_FIELDS: &[&str] = &[
+    "connection.id",
+    "connection.autoconnect",
+    "connection.autoconnect-priority",
+    "connection.metered",
+    "802-11-wireless.hidden",
+    "802-11-wireless.cloned-mac-address",
+    "802-11-wireless-security.key-mgmt",
+    "ipv4.method",
+    "ipv4.addresses",
+    "ipv4.gateway",
+    "ipv4.dns",
+    "ipv6.method",
+];
+
+/// Undoes `nmcli -t` escaping (`\:` and `\\`).
+fn unescape_terse(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parses `nmcli -t -g <PROFILE_FIELDS>` output: one value per line, in field order.
+fn parse_profile_settings(out: &str) -> ProfileSettings {
+    let mut lines = out.lines().map(unescape_terse);
+    let mut next = || lines.next().unwrap_or_default();
+    ProfileSettings {
+        name: next(),
+        autoconnect: next() == "yes",
+        priority: next().trim().parse().unwrap_or(0),
+        metered: next(),
+        hidden: next() == "yes",
+        mac: next(),
+        key_mgmt: next(),
+        ipv4_method: next(),
+        ipv4_addresses: next(),
+        ipv4_gateway: next(),
+        ipv4_dns: next(),
+        ipv6_method: next(),
+    }
+}
+
+pub fn profile_settings(uuid: &str) -> Result<ProfileSettings, String> {
+    let fields = PROFILE_FIELDS.join(",");
+    let out = run_cmd(
+        "nmcli",
+        &["-t", "-g", &fields, "connection", "show", "uuid", uuid],
+    )?;
+    Ok(parse_profile_settings(&out))
+}
+
+/// How a settings change reached the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// Saved; the profile is not in use, so it takes effect on the next connect.
+    Saved,
+    /// Saved and applied to the live connection.
+    Live,
+    /// Saved, but the live connection only picks it up after reconnecting.
+    NeedsReconnect,
+}
+
+/// Changes settings (`nmcli` property, value) of a saved profile in one go. When the profile
+/// is in use, the change is applied to the connection right away where NetworkManager can.
+pub fn modify_profile(uuid: &str, changes: &[(&str, &str)]) -> Result<Applied, String> {
+    let mut args = vec!["connection", "modify", "uuid", uuid];
+    for (key, value) in changes {
+        args.push(key);
+        args.push(value);
+    }
+    run_cmd("nmcli", &args)?;
+
+    // Only an active profile has a device.
+    let device = run_cmd(
+        "nmcli",
+        &["-t", "-g", "GENERAL.DEVICES", "connection", "show", "uuid", uuid],
+    )
+    .ok()
+    .map(|d| d.trim().to_string())
+    .filter(|d| !d.is_empty());
+    Ok(match device {
+        None => Applied::Saved,
+        Some(dev) => match run_cmd("nmcli", &["device", "reapply", &dev]) {
+            Ok(_) => Applied::Live,
+            Err(_) => Applied::NeedsReconnect,
+        },
+    })
+}
+
 /// Like [`run_cmd`], feeding `input` to the child's stdin.
 fn run_cmd_stdin(program: &str, args: &[&str], input: &str) -> Result<String, String> {
     let mut child = Command::new(program)
@@ -639,6 +765,21 @@ fn split_nmcli_fields(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_settings_parse_in_field_order() {
+        let out = "Home\\: 5G\nyes\n10\nunknown\nno\nstable\nwpa-psk\nmanual\n192.168.1.50/24\n192.168.1.1\n1.1.1.1,9.9.9.9\nauto\n";
+        let s = parse_profile_settings(out);
+        assert_eq!(s.name, "Home: 5G");
+        assert!(s.autoconnect);
+        assert_eq!(s.priority, 10);
+        assert_eq!(s.mac, "stable");
+        assert!(s.has_password());
+        assert_eq!(s.ipv4_method, "manual");
+        assert_eq!(s.ipv4_addresses, "192.168.1.50/24");
+        assert_eq!(s.ipv4_dns, "1.1.1.1,9.9.9.9");
+        assert_eq!(s.ipv6_method, "auto");
+    }
 
     #[test]
     fn bands_from_frequency() {

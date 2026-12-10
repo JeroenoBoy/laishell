@@ -622,9 +622,8 @@ window, .laishell-root {{
     border-radius: 999px;
     padding: 4px 12px;
     min-height: 0;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 800;
-    letter-spacing: 1px;
     color: {bg};
     background-color: {fg};
 }}
@@ -809,27 +808,50 @@ window, .laishell-root {{
     font-size: 28px;
 }}
 
-/* Leader menu: which-key columns of compact rows */
+/* Leader menu: one card per section, cards flowing into which-key columns */
 flowboxchild {{
     padding: 0;
     background: transparent;
 }}
 
-.leader-section-title {{
-    font-size: 11px;
-    font-weight: 800;
-    letter-spacing: 1px;
+.leader-section {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    padding: 16px 10px 10px 10px;
+}}
+
+.leader-section-head {{
+    padding: 0 12px 10px 12px;
+}}
+
+.leader-section-icon {{
+    font-size: 16px;
     color: {fg_muted};
-    padding: 0 10px 6px 10px;
-    margin-bottom: 4px;
-    border-bottom: 1px solid {surface};
+}}
+
+.leader-section-title {{
+    font-size: 15px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.leader-greeting-title {{
+    font-size: 26px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.leader-greeting-sub {{
+    font-size: 13px;
+    color: {fg_muted};
 }}
 
 .leader-row {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: {r_sm}px;
-    padding: 7px 10px;
+    padding: 10px 12px;
     transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
@@ -850,10 +872,10 @@ flowboxchild {{
     border: 1px solid {fg_border};
     border-bottom-width: 3px;
     border-radius: 7px;
-    font-size: 14px;
+    font-size: 15px;
     font-weight: 800;
-    min-width: 30px;
-    min-height: 26px;
+    min-width: 34px;
+    min-height: 30px;
 }}
 
 .leader-row.selected .leader-key {{
@@ -862,21 +884,31 @@ flowboxchild {{
     border-color: {fg};
 }}
 
+/* Same round accent-wash chip as list-row icons; it fills with the accent on hover/selection */
 .leader-row-icon {{
     font-size: 20px;
+    min-width: 42px;
+    min-height: 42px;
+    border-radius: 999px;
+    background-color: {chip_bg};
     color: {fg};
-    min-width: 24px;
+    transition: background-color 120ms ease;
+}}
+
+.leader-row:hover .leader-row-icon,
+.leader-row.selected .leader-row-icon {{
+    background-color: {accent};
 }}
 
 .leader-title {{
-    font-size: 14px;
+    font-size: 15px;
     font-weight: 700;
     color: {fg};
 }}
 
 .leader-desc {{
     color: {fg_muted};
-    font-size: 11px;
+    font-size: 12px;
 }}
 
 /* Module List Rows */
@@ -1058,32 +1090,32 @@ flowboxchild {{
     border: 1px solid {surface};
     border-radius: {r_tile}px;
     margin: 4px 20px 2px 20px;
-    padding: 7px 10px;
+    padding: 12px 16px;
 }}
 
 .display-stage-header {{
-    padding: 0 2px 5px 2px;
+    padding: 0 2px 6px 2px;
 }}
 
 .display-stage-index {{
     background-color: {accent};
     color: {bg};
-    border-radius: 5px;
-    min-width: 20px;
-    min-height: 20px;
-    padding: 0 5px;
-    font-size: 11px;
+    border-radius: 6px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 6px;
+    font-size: 12px;
     font-weight: 800;
 }}
 
 .display-stage-title {{
-    font-size: 12px;
+    font-size: 16px;
     font-weight: 800;
     color: {fg};
 }}
 
 .display-stage-connector {{
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     color: {fg_muted};
 }}
@@ -1092,8 +1124,8 @@ flowboxchild {{
     background-color: {surface};
     color: {fg_muted};
     border-radius: 999px;
-    padding: 1px 7px;
-    font-size: 10px;
+    padding: 3px 10px;
+    font-size: 11px;
     font-weight: 700;
 }}
 
@@ -1113,7 +1145,7 @@ flowboxchild {{
 }}
 
 .display-stage-hint {{
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
     color: {fg_muted};
 }}
@@ -1128,9 +1160,9 @@ flowboxchild {{
     color: {fg};
     border: 1px solid {border};
     border-radius: 999px;
-    padding: 2px 9px;
+    padding: 4px 11px;
     min-height: 0;
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 700;
     transition: all 120ms ease;
 }}
@@ -1145,14 +1177,14 @@ flowboxchild {{
 }}
 
 .display-stage-tabs {{
-    padding-top: 5px;
+    padding-top: 8px;
 }}
 
 .display-stage-tab {{
     background-color: transparent;
     border: 1px solid {surface};
     border-radius: 999px;
-    padding: 2px 8px;
+    padding: 5px 11px;
     transition: all 120ms ease;
 }}
 
@@ -1174,9 +1206,9 @@ flowboxchild {{
     background-color: {surface};
     color: {fg};
     border-radius: 999px;
-    min-width: 16px;
-    min-height: 16px;
-    font-size: 10px;
+    min-width: 20px;
+    min-height: 20px;
+    font-size: 11px;
     font-weight: 800;
 }}
 
@@ -1186,48 +1218,47 @@ flowboxchild {{
 }}
 
 .display-stage-tab-name {{
-    font-size: 11px;
+    font-size: 13px;
     font-weight: 700;
     color: {fg};
 }}
 
 .display-stage-tab-meta {{
-    font-size: 10px;
+    font-size: 11px;
     color: {fg_muted};
 }}
 
-/* Display Settings: grouped section cards */
+/* Display Settings: grouped section cards (matched to Wi-Fi card/row scale) */
 .display-section-card {{
     background-color: {bg_alt};
     border: 1px solid {surface};
     border-radius: {r_tile}px;
-    margin: 0 4px 2px 4px;
+    margin: 0 4px;
     padding: 0;
 }}
 
 .display-section-card.compact {{
-    padding: 3px 5px;
+    padding: 5px;
 }}
 
 .display-card-header {{
-    padding: 6px 12px 5px 12px;
+    padding: 9px 16px 7px 16px;
     border-bottom: 1px solid alpha({surface}, 0.85);
 }}
 
 .display-card-icon {{
-    font-size: 12px;
+    font-size: 14px;
     color: {accent2};
 }}
 
 .display-card-title {{
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 800;
-    letter-spacing: 0.4px;
     color: {fg_muted};
 }}
 
 .display-card-rows {{
-    padding: 3px 5px;
+    padding: 5px;
 }}
 
 .display-section-card.compact .display-card-rows {{
@@ -1236,33 +1267,33 @@ flowboxchild {{
 
 .display-card-row {{
     margin: 0;
-    padding: 5px 9px;
-    min-height: 30px;
+    padding: 8px 12px;
+    min-height: 36px;
 }}
 
 .display-card-row .item-icon {{
-    min-width: 28px;
-    min-height: 28px;
-    font-size: 15px;
+    min-width: 36px;
+    min-height: 36px;
+    font-size: 18px;
 }}
 
 .display-card-row .item-title {{
-    font-size: 13px;
+    font-size: 14px;
 }}
 
 .display-card-row .item-subtitle {{
-    font-size: 11px;
+    font-size: 12px;
 }}
 
 .display-card-row .item-badge {{
-    padding: 2px 8px;
-    font-size: 10px;
+    padding: 3px 10px;
+    font-size: 11px;
 }}
 
 .display-card-sep {{
     background-color: alpha({surface}, 0.65);
     min-height: 1px;
-    margin: 0 10px;
+    margin: 1px 12px;
 }}
 
 .display-section-card .item-bar-track {{
@@ -1568,6 +1599,7 @@ flowboxchild {{
 
     css.push_str(&lock_and_polkit_css(config, theme));
     css.push_str(&notification_css(theme));
+    css.push_str(&wifi_css(theme));
 
     let custom_css_path = config_dir().join("custom.css");
     if let Ok(extra) = fs::read_to_string(custom_css_path) {
@@ -2031,6 +2063,325 @@ fn font_stack(font: &str) -> String {
     }
 }
 
+
+/// The Wi-Fi module's own layout (`ui::wifi_view`): status hero, action chips, network cards
+/// and detail tiles. Palette colours only; selection matches the regular list rows.
+fn wifi_css(theme: &NamedTheme) -> String {
+    let p = &theme.palette;
+    let r = p.radius;
+    format!(
+        r#"
+/* ================= WI-FI ================= */
+.wifi-hero {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    margin: 0 4px;
+    transition: border-color 120ms ease;
+}}
+
+.wifi-hero.selected {{
+    border-color: {accent};
+}}
+
+.wifi-hero-top {{
+    padding: 18px 20px 16px 20px;
+}}
+
+.wifi-hero-mark {{
+    min-width: 64px;
+    min-height: 64px;
+    border-radius: {r_tile}px;
+    background-color: alpha({fg}, 0.06);
+}}
+
+.wifi-hero.on .wifi-hero-mark {{
+    background-color: alpha({accent}, 0.16);
+}}
+
+.wifi-hero-glyph {{
+    font-size: 30px;
+    color: {fg_muted};
+}}
+
+.wifi-hero-eyebrow {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {fg_muted};
+}}
+
+.wifi-hero-title {{
+    font-size: 21px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.wifi-hero-sub {{
+    font-size: 13px;
+    color: {fg_muted};
+}}
+
+.wifi-hero-facts {{
+    border-top: 1px solid {surface};
+    padding: 11px 20px 13px 20px;
+}}
+
+.wifi-fact-key {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.wifi-fact-value {{
+    font-size: 14px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+/* Signal bars */
+.wifi-bar {{
+    background-color: alpha({fg}, 0.16);
+    border-radius: 2px;
+}}
+
+.wifi-bars.large .wifi-bar {{
+    border-radius: 3px;
+}}
+
+.wifi-bar.lit {{
+    background-color: {fg};
+}}
+
+.wifi-hero.on .wifi-bar.lit {{
+    background-color: {accent};
+}}
+
+/* Back to the parent page */
+.wifi-back {{
+    margin: 0 4px;
+    padding: 5px 10px 5px 8px;
+    border: 1px solid transparent;
+    border-radius: {r_sm}px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.wifi-back:hover {{
+    background-color: {bg_alt};
+    border-color: {surface};
+}}
+
+.wifi-back-arrow {{
+    font-size: 16px;
+    color: {fg_muted};
+}}
+
+.wifi-back-text {{
+    font-size: 13px;
+    font-weight: 700;
+    color: {fg_muted};
+}}
+
+.wifi-back .wifi-key {{
+    font-size: 10px;
+    min-height: 18px;
+}}
+
+/* Quick actions */
+.wifi-chips {{
+    margin: 0 4px;
+}}
+
+.wifi-chip {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_sm}px;
+    padding: 9px 12px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.wifi-chip:hover {{
+    border-color: {border};
+}}
+
+.wifi-chip-icon {{
+    font-size: 17px;
+    color: {fg_muted};
+}}
+
+.wifi-chip.on .wifi-chip-icon {{
+    color: {accent};
+}}
+
+.wifi-chip.danger .wifi-chip-icon {{
+    color: {danger};
+}}
+
+.wifi-chip-title {{
+    font-size: 13px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.wifi-chip-sub {{
+    font-size: 11px;
+    color: {fg_muted};
+}}
+
+/* Network cards */
+.wifi-card {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    margin: 0 4px;
+}}
+
+.wifi-card-header {{
+    padding: 9px 16px 7px 16px;
+    border-bottom: 1px solid alpha({surface}, 0.85);
+}}
+
+.wifi-card-title {{
+    font-size: 12px;
+    font-weight: 800;
+    color: {fg_muted};
+}}
+
+.wifi-card-note {{
+    font-size: 11px;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+.wifi-card-body {{
+    padding: 5px;
+}}
+
+.wifi-row {{
+    border: 1px solid transparent;
+    border-radius: {r_sm}px;
+    padding: 8px 12px;
+    min-height: 36px;
+    transition: background-color 120ms ease;
+}}
+
+.wifi-row:hover {{
+    background-color: alpha({fg}, 0.04);
+}}
+
+.wifi-row.selected {{
+    background-color: alpha({accent}, 0.34);
+    border-color: {accent};
+    box-shadow: inset 3px 0 0 0 {accent2};
+}}
+
+.wifi-row-lead {{
+    min-width: 30px;
+}}
+
+.wifi-row-glyph {{
+    font-size: 18px;
+    color: {fg};
+}}
+
+.wifi-row-glyph.on {{
+    color: {success};
+}}
+
+.wifi-row-title {{
+    font-size: 14px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.wifi-row.away .wifi-row-title {{
+    color: {fg_muted};
+}}
+
+.wifi-row-lock {{
+    font-size: 11px;
+    color: {fg_muted};
+}}
+
+.wifi-row-sub {{
+    font-size: 12px;
+    color: {fg_muted};
+}}
+
+/* Keycaps: on shortcut buttons and in the highlighted item's key hints */
+.wifi-key {{
+    font-size: 12px;
+    font-weight: 800;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0 5px;
+    border: 1px solid alpha({fg}, 0.48);
+    border-bottom-width: 2px;
+    border-radius: 6px;
+    color: {fg};
+}}
+
+.wifi-chip .wifi-key {{
+    min-width: 28px;
+    min-height: 28px;
+    font-size: 14px;
+}}
+
+/* The keys acting on an item: only on the highlighted one */
+.wifi-hints {{
+    opacity: 0;
+    transition: opacity 120ms ease;
+}}
+
+.wifi-row.selected .wifi-hints,
+.wifi-hero.selected .wifi-hints {{
+    opacity: 1;
+}}
+
+.wifi-hint-text {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+/* Network details: one `key  value` line each */
+.wifi-detail {{
+    min-height: 26px;
+    padding: 6px 12px;
+}}
+
+.wifi-detail-icon {{
+    font-size: 15px;
+    min-width: 30px;
+    color: {fg_muted};
+}}
+
+.wifi-detail-key {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.wifi-detail-value {{
+    font-size: 13px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+"#,
+        bg_alt = p.bg_alt,
+        surface = p.surface,
+        border = p.border,
+        fg = p.fg,
+        fg_muted = p.fg_muted,
+        accent = p.accent,
+        accent2 = p.accent2,
+        success = p.success,
+        danger = p.danger,
+        r_sm = (r * 3 / 4).max(6),
+        r_tile = (r + 4).max(14),
+    )
+}
 #[cfg(test)]
 mod font_tests {
     use super::font_stack;
