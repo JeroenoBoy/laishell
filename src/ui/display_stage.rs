@@ -80,7 +80,10 @@ struct Viewport {
 
 impl Viewport {
     fn to_canvas(self, lx: f64, ly: f64) -> (f64, f64) {
-        (lx * self.scale + self.offset_x, ly * self.scale + self.offset_y)
+        (
+            lx * self.scale + self.offset_x,
+            ly * self.scale + self.offset_y,
+        )
     }
 }
 
@@ -124,7 +127,12 @@ pub fn build_display_stage(
 ) -> gtk4::Box {
     let monitors = display::stage_monitors(hypr_monitors);
     let selected = selected_name
-        .and_then(|n| monitors.iter().find(|m| m.name == n).map(|m| m.name.clone()))
+        .and_then(|n| {
+            monitors
+                .iter()
+                .find(|m| m.name == n)
+                .map(|m| m.name.clone())
+        })
         .or_else(|| monitors.iter().find(|m| m.focused).map(|m| m.name.clone()))
         .or_else(|| monitors.first().map(|m| m.name.clone()))
         .unwrap_or_default();
@@ -170,30 +178,36 @@ pub fn build_display_stage(
     pills.set_margin_start(4);
 
     if active_mon.disabled {
-        pills.append(&spec_pill("Disabled", Some("danger")));
+        pills.append(&super::components::spec_pill("Disabled", super::components::Tone::Danger));
     } else {
-        pills.append(&spec_pill(
+        pills.append(&super::components::spec_pill(
             &format!(
                 "{}×{} · {:.0} Hz",
                 active_mon.width, active_mon.height, active_mon.refresh_rate
             ),
-            None,
+            super::components::Tone::Neutral,
         ));
-        pills.append(&spec_pill(
+        pills.append(&super::components::spec_pill(
             &format!("{}×", display::format_scale_label(active_mon.scale)),
-            None,
+            super::components::Tone::Neutral,
         ));
         if let Some(diag) = active_mon.diagonal_inches {
-            pills.append(&spec_pill(&format!("{diag:.1}\""), None));
+            pills.append(&super::components::spec_pill(
+                &format!("{diag:.1}\""),
+                super::components::Tone::Neutral,
+            ));
         }
         if active_mon.vrr_capable {
-            pills.append(&spec_pill("VRR", Some("accent")));
+            pills.append(&super::components::spec_pill("VRR", super::components::Tone::Accent));
         }
         if active_mon.hdr {
-            pills.append(&spec_pill("HDR", Some("accent")));
+            pills.append(&super::components::spec_pill("HDR", super::components::Tone::Accent));
         }
         if let Some(src) = &active_mon.mirror_of {
-            pills.append(&spec_pill(&format!("⇄ {src}"), Some("active")));
+            pills.append(&super::components::spec_pill(
+                &format!("⇄ {src}"),
+                super::components::Tone::Active,
+            ));
         }
     }
     header.append(&pills);
@@ -210,10 +224,14 @@ pub fn build_display_stage(
     header.append(&status_lbl);
 
     if multi {
-        let identify_btn = gtk4::Button::with_label("󰋼  Identify");
+        let identify_btn = gtk4::Button::new();
         identify_btn.add_css_class("display-stage-btn");
         identify_btn.set_has_frame(false);
         identify_btn.set_focusable(false);
+        let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        btn_row.append(&super::components::label("󰋼", "display-stage-btn-icon"));
+        btn_row.append(&super::components::label("Identify", "display-stage-btn-text"));
+        identify_btn.set_child(Some(&btn_row));
         let on_id = Rc::clone(&callbacks.on_identify);
         identify_btn.connect_clicked(move |_| on_id());
         header.append(&identify_btn);
@@ -332,7 +350,12 @@ pub fn build_display_stage(
             let snap_threshold = (14.0 / scale).clamp(32.0, 220.0);
             let (sx, sy, guides) =
                 display::snap_monitor_position(&moving, raw_x, raw_y, &st.monitors, snap_threshold);
-            let label = format!("{} → {}, {}", moving.name, sx.round() as i32, sy.round() as i32);
+            let label = format!(
+                "{} → {}, {}",
+                moving.name,
+                sx.round() as i32,
+                sy.round() as i32
+            );
             st.drag = Some(DragState {
                 cur_x: sx,
                 cur_y: sy,
@@ -438,24 +461,14 @@ pub fn build_display_stage(
         sp.set_hexpand(true);
         strip.append(&sp);
 
-        let key_hint = gtk4::Label::new(Some("Tab / Shift-Tab"));
-        key_hint.add_css_class("display-stage-hint");
-        key_hint.set_valign(gtk4::Align::Center);
+        let key_hint = super::components::key_hints("Tab/S-Tab switch");
+        key_hint.add_css_class("shown");
         strip.append(&key_hint);
 
         card.append(&strip);
     }
 
     card
-}
-
-fn spec_pill(text: &str, style: Option<&str>) -> gtk4::Label {
-    let lbl = gtk4::Label::new(Some(text));
-    lbl.add_css_class("display-stage-pill");
-    if let Some(cls) = style {
-        lbl.add_css_class(cls);
-    }
-    lbl
 }
 
 fn hit_test(rects: &[HitRect], x: f64, y: f64) -> Option<HitRect> {
@@ -488,13 +501,7 @@ fn rounded_rect(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f6
     cr.close_path();
 }
 
-fn draw_stage(
-    cr: &gtk4::cairo::Context,
-    w: f64,
-    h: f64,
-    st: &mut StageState,
-    c: StageColors,
-) {
+fn draw_stage(cr: &gtk4::cairo::Context, w: f64, h: f64, st: &mut StageState, c: StageColors) {
     st.hit_rects.clear();
 
     // Subtle canvas background + dot grid
@@ -779,7 +786,14 @@ fn draw_monitor_frame(
 
     // Clip inner contents cleanly to the monitor frame
     let _ = cr.save();
-    rounded_rect(cr, x + 2.0, y + 2.0, (w - 4.0).max(1.0), (h - 4.0).max(1.0), 6.0);
+    rounded_rect(
+        cr,
+        x + 2.0,
+        y + 2.0,
+        (w - 4.0).max(1.0),
+        (h - 4.0).max(1.0),
+        6.0,
+    );
     cr.clip();
 
     // Top-left index badge (`1`, `2`, …)
@@ -965,7 +979,10 @@ pub fn flash_identify_osd(app: &gtk4::Application) -> usize {
             }
         };
 
-        let win = gtk4::Window::builder().application(app).decorated(false).build();
+        let win = gtk4::Window::builder()
+            .application(app)
+            .decorated(false)
+            .build();
         win.add_css_class("display-identify-window");
         win.init_layer_shell();
         win.set_monitor(Some(&gdk_mon));

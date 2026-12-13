@@ -53,8 +53,8 @@ const JUMP_KEYS: &str = "asdfghjklqwertyuiopzxcvbnm";
 
 /// Normal-mode keys a module shortcut can never take: movement, modes and leaving.
 const RESERVED_NORMAL_KEYS: &[char] = &[
-    'j', 'k', 'h', 'l', 'g', 'G', 'm', 'q', '/', ':', '-', ' ', '0', '1', '2', '3', '4',
-    '5', '6', '7', '8', '9',
+    'j', 'k', 'h', 'l', 'g', 'G', 'm', 'z', 'q', '/', ':', '-', ' ', '0', '1', '2', '3', '4', '5',
+    '6', '7', '8', '9',
 ];
 
 /// EasyMotion-style labels for `n` targets: single keys while they fit, otherwise the last
@@ -120,6 +120,17 @@ pub enum KeyInput {
     Right,
 }
 
+/// Viewport alignment for Vim `zz` / `zt` / `zb` and `gg` scroll commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAlign {
+    Center,
+    Top,
+    Bottom,
+    /// Scroll all the way to the very top of the scroll area (revealing hero cards and chips
+    /// above the first selectable row).
+    ViewportTop,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum VimEffect {
     None,
@@ -144,6 +155,8 @@ pub enum VimEffect {
     /// `m` in Normal mode: the overlay collects the on-screen items and calls
     /// [`VimState::start_jump`].
     StartJump,
+    /// `zz` / `zt` / `zb` in Normal mode: align the selected item inside the scroll viewport.
+    ScrollSelected(ScrollAlign),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +169,8 @@ pub enum ExCommand {
     WallpaperQuery(String),
     WallpaperRandom,
     WallpaperToggleMode,
+    /// Rapid-fire through random wallpapers for a few seconds.
+    WallpaperRapidFire,
     SetVolume(String),
     ToggleMute,
     SetMicVolume(String),
@@ -310,11 +325,15 @@ pub struct VimState {
     pub ex_selected: usize,
     pub count_prefix: Option<usize>,
     pub pending_g: bool,
+    pub pending_z: bool,
     pub status_message: Option<String>,
     pub status_is_error: bool,
     /// Single keys the active module claims in Normal mode (its header shortcuts); they win
     /// over the built-in item actions (`t`, `d`, `s`, `r`…) but never over navigation.
     pub module_keys: Vec<char>,
+    /// The active list-view module lays its items out in rows (`section` + `cols` meta, see
+    /// `CommandModule::shelf_navigation`): `j/k` move by row and `h/l` by item, as in grids.
+    pub shelf_nav: bool,
 }
 
 impl Default for VimState {
@@ -339,9 +358,11 @@ impl Default for VimState {
             ex_selected: 0,
             count_prefix: None,
             pending_g: false,
+            pending_z: false,
             status_message: None,
             status_is_error: false,
             module_keys: Vec::new(),
+            shelf_nav: false,
         }
     }
 }
@@ -363,6 +384,7 @@ impl VimState {
         self.categories.clear();
         self.category_idx = 0;
         self.active_module_id = None;
+        self.shelf_nav = false;
         self.all_items = Arc::new(Vec::new());
         self.search_cache = SearchCache::default();
         self.filtered_indices.clear();
@@ -373,6 +395,7 @@ impl VimState {
         self.ex_selected = 0;
         self.count_prefix = None;
         self.pending_g = false;
+        self.pending_z = false;
         self.status_message = None;
         self.status_is_error = false;
     }
@@ -709,7 +732,27 @@ impl VimState {
             if key == KeyInput::Char('g') {
                 self.selected = 0;
                 self.count_prefix = None;
-                return VimEffect::Redraw;
+                return VimEffect::ScrollSelected(ScrollAlign::ViewportTop);
+            }
+        }
+
+        // Handle `zz` (center), `zt` (top), `zb` (bottom) scroll commands
+        if self.pending_z {
+            self.pending_z = false;
+            match key {
+                KeyInput::Char('z') => {
+                    self.count_prefix = None;
+                    return VimEffect::ScrollSelected(ScrollAlign::Center);
+                }
+                KeyInput::Char('t') => {
+                    self.count_prefix = None;
+                    return VimEffect::ScrollSelected(ScrollAlign::Top);
+                }
+                KeyInput::Char('b') => {
+                    self.count_prefix = None;
+                    return VimEffect::ScrollSelected(ScrollAlign::Bottom);
+                }
+                _ => {}
             }
         }
 
@@ -746,17 +789,21 @@ impl VimState {
                 VimEffect::Redraw
             }
             KeyInput::Ctrl('d') => {
-                let step = if self.view_mode.is_grid() { 2 } else { 6 };
+                let step = if self.grid_nav() { 2 } else { 6 };
                 self.move_vertical(step);
                 VimEffect::Redraw
             }
             KeyInput::Ctrl('u') => {
-                let step = if self.view_mode.is_grid() { -2 } else { -6 };
+                let step = if self.grid_nav() { -2 } else { -6 };
                 self.move_vertical(step);
                 VimEffect::Redraw
             }
             KeyInput::Char('g') => {
                 self.pending_g = true;
+                VimEffect::Redraw
+            }
+            KeyInput::Char('z') => {
+                self.pending_z = true;
                 VimEffect::Redraw
             }
             KeyInput::Char('G') => {
@@ -771,7 +818,7 @@ impl VimState {
                 VimEffect::Redraw
             }
             KeyInput::Char('h') | KeyInput::Left => {
-                if self.view_mode.is_grid() {
+                if self.grid_nav() {
                     self.move_selection(-(count as isize));
                     VimEffect::Redraw
                 } else {
@@ -779,7 +826,7 @@ impl VimState {
                 }
             }
             KeyInput::Char('l') | KeyInput::Right => {
-                if self.view_mode.is_grid() {
+                if self.grid_nav() {
                     self.move_selection(count as isize);
                     VimEffect::Redraw
                 } else {
@@ -892,6 +939,12 @@ impl VimState {
                 self.recompute_filter();
                 self.selected = 0;
                 VimEffect::Redraw
+            }
+            // Header chip shortcuts without leaving Filter mode (e.g. File Finder Ctrl-a / Ctrl-r)
+            KeyInput::Ctrl(c)
+                if self.module_keys.contains(&c) && !RESERVED_NORMAL_KEYS.contains(&c) =>
+            {
+                VimEffect::ModuleKey(c)
             }
             KeyInput::Char(c) => {
                 self.filter_query.push(c);
@@ -1093,7 +1146,7 @@ impl VimState {
         if header >= len {
             return Vec::new();
         }
-        let sectioned = self.view_mode == ModuleViewMode::CompactGrid;
+        let sectioned = self.view_mode == ModuleViewMode::CompactGrid || self.shelf_nav;
         let named = self.filter_query.trim().is_empty();
         if !sectioned {
             return vec![GridSection {
@@ -1192,8 +1245,13 @@ impl VimState {
         }
     }
 
+    /// Rows and columns: a grid view, or a list view laid out as tile rows (`shelf_nav`).
+    fn grid_nav(&self) -> bool {
+        self.view_mode.is_grid() || self.shelf_nav
+    }
+
     fn move_vertical(&mut self, rows: isize) {
-        if !self.view_mode.is_grid() {
+        if !self.grid_nav() {
             self.move_selection(rows);
             return;
         }
@@ -1334,7 +1392,10 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
         },
         "bt" | "bluetooth" | "b" if !arg.is_empty() => match parse_bool_toggle(arg) {
             Some(on) => ExCommand::SetBluetooth(on),
-            None => ExCommand::Unknown(trimmed.to_string()),
+            None => ExCommand::ModuleCommand {
+                module: "bluetooth".to_string(),
+                args: arg.to_string(),
+            },
         },
         "theme" if !arg.is_empty() => ExCommand::SetTheme(arg.to_string()),
         "wh" | "wallhaven" => ExCommand::ModuleCommand {
@@ -1350,6 +1411,7 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
         "wall" | "wallpaper" | "wp" | "p" if !arg.is_empty() => match arg.to_lowercase().as_str() {
             "random" | "shuffle" => ExCommand::WallpaperRandom,
             "toggle" | "animate" | "mode" => ExCommand::WallpaperToggleMode,
+            "rapid" | "rapidfire" | "rapid-fire" | "fire" => ExCommand::WallpaperRapidFire,
             _ => ExCommand::WallpaperQuery(arg.to_string()),
         },
         "calc" | "eval" if !arg.is_empty() => ExCommand::Calc(arg.to_string()),
@@ -1960,6 +2022,7 @@ fn complete_arguments(
             for (val, desc) in [
                 ("random", "Pick a random wallpaper"),
                 ("toggle", "Cycle static / animated playback"),
+                ("rapid", "Rapid-fire through wallpapers for 5 seconds"),
             ] {
                 options.push(CommandCompletion {
                     insert_text: format!("{verb} {val}"),
@@ -2153,6 +2216,9 @@ fn complete_arguments(
             for (val, desc) in [
                 ("on", "Power Bluetooth adapter on"),
                 ("off", "Power Bluetooth adapter off"),
+                ("scan", "Search for nearby Bluetooth devices"),
+                ("discoverable", "Toggle adapter discoverability"),
+                ("adapter", "Open Bluetooth adapter settings"),
             ] {
                 options.push(CommandCompletion {
                     insert_text: format!("{verb} {val}"),
@@ -2583,6 +2649,10 @@ mod tests {
             parse_ex_command("wall random", &reg),
             ExCommand::WallpaperRandom
         );
+        assert_eq!(
+            parse_ex_command("wall rapid", &reg),
+            ExCommand::WallpaperRapidFire
+        );
 
         let themes = vec!["laios".to_string(), "tokyo-night".to_string()];
         assert_eq!(
@@ -2610,6 +2680,126 @@ mod tests {
         let top = state.selected_item().unwrap();
         assert_eq!(top.id, "__calc");
         assert_eq!(top.title, "= 42");
+    }
+
+    #[test]
+    fn shelf_list_moves_by_row_across_sections() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut state = VimState {
+            mode: VimMode::ModuleNormal,
+            active_module_id: Some("bluetooth".to_string()),
+            grid_columns: 1,
+            shelf_nav: true,
+            ..Default::default()
+        };
+        let item = |id: &str, section: &str, cols: &str| {
+            ModuleItem::new(id, id)
+                .with_section(section)
+                .with_meta("cols", cols)
+        };
+        // One full-width card, then a two-column shelf of three tiles.
+        state.set_items(
+            vec![
+                item("spot", "Connected", "1"),
+                item("a", "My devices", "2"),
+                item("b", "My devices", "2"),
+                item("c", "My devices", "2"),
+            ],
+            ModuleViewMode::List,
+        );
+
+        let press = |c: char, state: &mut VimState| {
+            state.handle_key(KeyInput::Char(c), &reg, &[]);
+            state.selected
+        };
+        assert_eq!(press('j', &mut state), 1); // card -> first tile
+        assert_eq!(press('l', &mut state), 2); // across the row
+        assert_eq!(press('j', &mut state), 3); // down: only `c` is below
+        assert_eq!(press('k', &mut state), 1); // up keeps column 0
+        assert_eq!(press('k', &mut state), 0); // back to the card
+    }
+
+    #[test]
+    fn filter_mode_dispatches_ctrl_module_shortcuts() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut state = VimState {
+            mode: VimMode::Filter,
+            auto_filter: true,
+            active_module_id: Some("files".to_string()),
+            module_keys: vec!['a', 'r'],
+            ..Default::default()
+        };
+
+        // Plain characters still type into the filter query.
+        assert_eq!(
+            state.handle_key(KeyInput::Char('a'), &reg, &[]),
+            VimEffect::Redraw
+        );
+        assert_eq!(state.filter_query, "a");
+
+        // Ctrl+<chip key> invokes the chip shortcut without leaving Filter mode.
+        assert_eq!(
+            state.handle_key(KeyInput::Ctrl('a'), &reg, &[]),
+            VimEffect::ModuleKey('a')
+        );
+        assert_eq!(
+            state.handle_key(KeyInput::Ctrl('r'), &reg, &[]),
+            VimEffect::ModuleKey('r')
+        );
+        assert_eq!(state.mode, VimMode::Filter);
+    }
+
+    #[test]
+    fn zz_zt_zb_scroll_commands_work() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut state = VimState {
+            mode: VimMode::ModuleNormal,
+            active_module_id: Some("files".to_string()),
+            module_keys: vec!['z'], // reserved — must never hijack z prefix
+            ..Default::default()
+        };
+
+        assert_eq!(
+            state.handle_key(KeyInput::Char('z'), &reg, &[]),
+            VimEffect::Redraw
+        );
+        assert!(state.pending_z);
+        assert_eq!(
+            state.handle_key(KeyInput::Char('z'), &reg, &[]),
+            VimEffect::ScrollSelected(ScrollAlign::Center)
+        );
+        assert!(!state.pending_z);
+
+        assert_eq!(
+            state.handle_key(KeyInput::Char('z'), &reg, &[]),
+            VimEffect::Redraw
+        );
+        assert_eq!(
+            state.handle_key(KeyInput::Char('t'), &reg, &[]),
+            VimEffect::ScrollSelected(ScrollAlign::Top)
+        );
+
+        assert_eq!(
+            state.handle_key(KeyInput::Char('z'), &reg, &[]),
+            VimEffect::Redraw
+        );
+        assert_eq!(
+            state.handle_key(KeyInput::Char('b'), &reg, &[]),
+            VimEffect::ScrollSelected(ScrollAlign::Bottom)
+        );
+
+        state.selected = 5;
+        assert_eq!(
+            state.handle_key(KeyInput::Char('g'), &reg, &[]),
+            VimEffect::Redraw
+        );
+        assert!(state.pending_g);
+        assert_eq!(
+            state.handle_key(KeyInput::Char('g'), &reg, &[]),
+            VimEffect::ScrollSelected(ScrollAlign::ViewportTop)
+        );
+        assert!(!state.pending_g);
+        assert_eq!(state.selected, 0);
     }
 
     #[test]

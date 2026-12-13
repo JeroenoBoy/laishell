@@ -8,12 +8,24 @@ use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
 use crate::system::clock::{self, TimerState};
+use crate::ui::components::{bit, chip_item, format_facts, format_keys, hero_item};
 use chrono::{DateTime, Datelike, Local, Utc};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 const SEC_CLOCK: &str = "Clock";
 const SEC_TIMERS: &str = "Timers";
+const SEC_PRESETS: &str = "Quick timers";
 const SEC_STOPWATCH: &str = "Stopwatch";
+
+const ICON_CLOCK: &str = "󰥔";
+const ICON_TIMER: &str = "󰐕";
+const ICON_STOPWATCH: &str = "󱎫";
+const ICON_RESET: &str = "󰃢";
+
+/// The framed header built by [`items`](CommandModule::items) for the last opening, mirroring
+/// the live clock (the module itself is a unit struct, so the header is kept here).
+static HEADER: Mutex<Vec<ModuleItem>> = Mutex::new(Vec::new());
 
 pub struct ClockModule;
 
@@ -70,21 +82,147 @@ impl ClockModule {
                     now.iso_week().week(),
                     now.ordinal()
                 ))
-                .with_icon("󰥔")
+                .with_icon(ICON_CLOCK)
                 .with_badge(now.format("%Z").to_string(), BadgeStyle::Normal)
                 .with_search("clock time date today local now")
-                .with_section(SEC_CLOCK),
+                .with_section(SEC_CLOCK)
+                .with_meta("tone", "active")
+                .with_meta("keys", format_keys(&[("↵", "copy")])),
             ModuleItem::new("utc", utc.format("%H:%M UTC").to_string())
                 .with_subtitle(utc.format("%Y-%m-%dT%H:%M:%SZ").to_string())
                 .with_icon("󰖟")
                 .with_search("utc iso 8601 timestamp")
-                .with_section(SEC_CLOCK),
+                .with_section(SEC_CLOCK)
+                .with_meta("keys", format_keys(&[("↵", "copy")])),
             ModuleItem::new("unix", utc.timestamp().to_string())
                 .with_subtitle("Unix time (seconds since 1970)")
                 .with_icon("󰅩")
                 .with_search("unix epoch timestamp seconds")
-                .with_section(SEC_CLOCK),
+                .with_section(SEC_CLOCK)
+                .with_meta("keys", format_keys(&[("↵", "copy")])),
         ]
+    }
+
+    /// Framed hero card (live local time, date, timers / stopwatch facts) plus quick-action
+    /// chips for the three things you do here: a new timer, the stopwatch, and its reset.
+    fn header(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
+        let now = Local::now();
+        let fmt = if ctx.config.clock.time_format.trim().is_empty() {
+            "%H:%M:%S"
+        } else {
+            ctx.config.clock.time_format.as_str()
+        };
+        let timers = clock::timers();
+        let running = timers
+            .iter()
+            .filter(|t| t.state() == TimerState::Running)
+            .count();
+        let done = timers.iter().filter(|t| t.done).count();
+        let sw = clock::stopwatch();
+        let elapsed = sw.elapsed();
+        let sw_running = sw.running();
+
+        let eyebrow = if done > 0 {
+            format!("Clock · {done} finished")
+        } else {
+            "Clock · live".to_string()
+        };
+        let timers_fact = match (timers.len(), running) {
+            (0, _) => "none".to_string(),
+            (n, 0) => format!("{n}"),
+            (n, r) => format!("{r}/{n} running"),
+        };
+        let stopwatch_fact = clock::format_stopwatch(elapsed, !sw_running);
+        let zone = now.format("%Z").to_string();
+        let status = if done > 0 {
+            "Finished timer"
+        } else if sw_running {
+            "Stopwatch running"
+        } else if running > 0 {
+            "Counting down"
+        } else {
+            "Ready"
+        };
+        let hero = hero_item(
+            "__hero",
+            now.format(fmt).to_string(),
+            format!(
+                "{} · week {} · day {}",
+                now.format("%A %-d %B %Y"),
+                now.iso_week().week(),
+                now.ordinal()
+            ),
+            ICON_CLOCK,
+        )
+        .with_meta("eyebrow", eyebrow)
+        .with_meta("on", bit(done == 0))
+        .with_meta(
+            "facts",
+            format_facts(&[
+                ("Timers", &timers_fact),
+                ("Stopwatch", &stopwatch_fact),
+                ("Zone", &zone),
+                ("Status", status),
+            ]),
+        )
+        .with_badge(zone, BadgeStyle::Accent);
+
+        let mut header = vec![
+            hero,
+            chip_item(
+                "__chip:t",
+                't',
+                "New timer",
+                "5m, 1h30m or 10:00",
+                ICON_TIMER,
+                false,
+            ),
+            chip_item(
+                "__chip:s",
+                's',
+                if sw_running { "Pause" } else { "Start" },
+                "Stopwatch",
+                ICON_STOPWATCH,
+                sw_running,
+            ),
+            chip_item(
+                "__chip:R",
+                'R',
+                "Reset",
+                "Stopwatch & laps",
+                ICON_RESET,
+                false,
+            ),
+        ];
+        if done > 0 {
+            header.push(chip_item(
+                "__chip:c",
+                'c',
+                "Clear finished",
+                format!("{done} timer{}", if done == 1 { "" } else { "s" }),
+                "󰎟",
+                false,
+            ));
+        }
+        header
+    }
+
+    /// Single-key quick actions from the header chips (`header_items` with a `key` meta).
+    fn trigger_shortcut(&self, key: char, _ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        match key {
+            't' => ModuleOutcome::Prompt {
+                prompt: "Timer (5m, 1h30m, 10:00 …) and an optional name".to_string(),
+                secret: false,
+                context_id: "new_timer".to_string(),
+            },
+            's' => self.stopwatch_toggle(),
+            'R' => self.stopwatch_reset(),
+            'c' => {
+                let n = clock::clear_done();
+                ModuleOutcome::Refresh(Some(format!("Cleared {n} finished timer(s)")))
+            }
+            _ => ModuleOutcome::Stay(None),
+        }
     }
 
     fn timer_items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
@@ -115,16 +253,31 @@ impl ClockModule {
                     .with_progress(1.0 - left.as_secs_f64() / total)
                     .with_search(format!("timer countdown {}", t.name()))
                     .with_section(SEC_TIMERS)
+                    .with_meta("tone", if t.done { "warning" } else { "active" })
+                    .with_meta(
+                        "keys",
+                        format_keys(&[("Space", "pause"), ("l/h", "±1 min"), ("d", "remove")]),
+                    )
             })
             .collect();
 
         items.push(
             ModuleItem::new("new_timer", "New timer…")
                 .with_subtitle("A time like 5m, 1h30m, 90s or 10:00, optionally with a name")
-                .with_icon("󰐕")
+                .with_icon(ICON_TIMER)
                 .with_search("new timer add countdown start")
-                .with_section(SEC_TIMERS),
+                .with_section(SEC_TIMERS)
+                .with_meta("keys", format_keys(&[("↵", "new timer")])),
         );
+        if clock::timers().iter().any(|t| t.done) {
+            items.push(
+                ModuleItem::new("clear_done", "Clear finished timers")
+                    .with_icon("󰎟")
+                    .with_search("clear finished done timers")
+                    .with_section(SEC_TIMERS)
+                    .with_meta("keys", format_keys(&[("↵", "clear"), ("d", "clear")])),
+            );
+        }
         for preset in &ctx.config.clock.timer_presets {
             let Some((d, label)) = clock::parse_timer_spec(preset) else {
                 continue;
@@ -139,15 +292,8 @@ impl ClockModule {
                     .with_subtitle("Start this timer")
                     .with_icon("󰔟")
                     .with_search(format!("preset timer {preset}"))
-                    .with_section(SEC_TIMERS),
-            );
-        }
-        if clock::timers().iter().any(|t| t.done) {
-            items.push(
-                ModuleItem::new("clear_done", "Clear finished timers")
-                    .with_icon("󰎟")
-                    .with_search("clear finished done timers")
-                    .with_section(SEC_TIMERS),
+                    .with_section(SEC_PRESETS)
+                    .with_meta("keys", format_keys(&[("↵", "start")])),
             );
         }
         items
@@ -173,10 +319,15 @@ impl ClockModule {
             vec![
                 ModuleItem::new("stopwatch", clock::format_stopwatch(elapsed, !running))
                     .with_subtitle(sub)
-                    .with_icon("󱎫")
+                    .with_icon(ICON_STOPWATCH)
                     .with_badge(badge, style)
                     .with_search("stopwatch chrono elapsed")
-                    .with_section(SEC_STOPWATCH),
+                    .with_section(SEC_STOPWATCH)
+                    .with_meta("tone", if running { "active" } else { "muted" })
+                    .with_meta(
+                        "keys",
+                        format_keys(&[("Space", "start/pause"), ("l", "lap"), ("d", "reset")]),
+                    ),
             ];
 
         let splits = sw.lap_splits();
@@ -193,7 +344,8 @@ impl ClockModule {
                     ))
                     .with_icon("󰈻")
                     .with_search(format!("lap {n}"))
-                    .with_section(SEC_STOPWATCH);
+                    .with_section(SEC_STOPWATCH)
+                    .with_meta("keys", format_keys(&[("↵", "copy"), ("Space", "pause")]));
             if splits.len() > 1 {
                 if Some(*split) == fastest {
                     item = item.with_badge("Fastest", BadgeStyle::Accent);
@@ -288,6 +440,8 @@ impl CommandModule for ClockModule {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![
+            ("t", "new timer"),
+            ("s", "stopwatch"),
             ("Space", "start/pause"),
             ("l/h", "+/− 1 min · lap"),
             ("d", "remove · reset"),
@@ -319,7 +473,15 @@ impl CommandModule for ClockModule {
         let mut items = self.clock_items(ctx);
         items.extend(self.timer_items(ctx));
         items.extend(self.stopwatch_items());
+        *HEADER.lock().unwrap_or_else(|e| e.into_inner()) = self.header(ctx);
         items
+    }
+
+    fn header_items(&self) -> Vec<ModuleItem> {
+        HEADER
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     fn activate(
@@ -335,6 +497,9 @@ impl CommandModule for ClockModule {
         let Some(item) = item else {
             return ModuleOutcome::Stay(None);
         };
+        if let Some(key) = item.id.strip_prefix("__chip:").and_then(|k| k.chars().next()) {
+            return self.trigger_shortcut(key, ctx);
+        }
         if let Some(id) = timer_id(item) {
             return self.timer_action(id, action);
         }
@@ -419,6 +584,47 @@ impl CommandModule for ClockModule {
                 )),
             },
             _ => ModuleOutcome::Error(format!("Unknown command: {args}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, RuntimeState};
+
+    #[test]
+    fn header_shows_the_live_clock_and_quick_action_chips() {
+        let config = Config::default();
+        let mut state = RuntimeState::default();
+        let ctx = ModuleContext {
+            config: &config,
+            state: &mut state,
+        };
+        let header = ClockModule.header(&ctx);
+
+        let hero = &header[0];
+        assert_eq!(hero.meta.get("role").map(String::as_str), Some("hero"));
+        let facts = hero.meta.get("facts").cloned().unwrap_or_default();
+        assert!(facts.contains("Timers\t"), "{facts}");
+        assert!(facts.contains("Stopwatch\t"), "{facts}");
+        assert!(facts.contains("Zone\t"), "{facts}");
+        assert!(facts.contains("Status\t"), "{facts}");
+
+        let keys: Vec<&str> = header
+            .iter()
+            .filter_map(|i| i.meta.get("key"))
+            .map(String::as_str)
+            .collect();
+        for key in ["t", "s", "R"] {
+            assert!(keys.contains(&key), "missing chip {key}: {keys:?}");
+        }
+        // No chip may shadow a Vim navigation key.
+        for key in &keys {
+            assert!(
+                !["j", "k", "h", "l", "g", "G", "m", "q", "/", ":"].contains(key),
+                "chip {key} shadows a Vim key"
+            );
         }
     }
 }

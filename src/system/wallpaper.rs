@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const VIDEO_EXTS: &[&str] = &["mp4", "webm", "mkv", "mov", "gif"];
@@ -176,35 +177,201 @@ pub fn should_use_animation(cfg: &WallpaperConfig, state: &RuntimeState) -> bool
     }
 }
 
-/// Applies the given wallpaper entry using `mpvpaper` (animated) or `hyprpaper` (static).
+/// What a wallpaper entry is shown with.
+enum Backend {
+    Static(PathBuf),
+    Video(PathBuf),
+}
+
+/// How long rapid fire runs, how often it switches, and the longest transition it plays so
+/// each one finishes before the next starts.
+const RAPID_FIRE_FOR: Duration = Duration::from_secs(5);
+const RAPID_FIRE_STEP: Duration = Duration::from_millis(900);
+const RAPID_FIRE_TRANSITION: Duration = Duration::from_millis(650);
+
+thread_local! {
+    /// Bumped by every rapid-fire run and every regular wallpaper change, which cancels a run.
+    static RAPID_FIRE_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Rapid fire: flicks through random wallpapers for five seconds with quick transitions, then
+/// settles on the last one (applied like any other, so it's saved and can play animated).
+/// Needs the daemon, which draws the transitions; any other wallpaper change cancels it.
+pub fn rapid_fire(cfg: &WallpaperConfig) -> Result<String, String> {
+    use crate::ui::wallfade;
+
+    if !wallfade::available() {
+        return Err("Rapid fire needs the laishell daemon".to_string());
+    }
+    let active = RuntimeState::load().active_wallpaper;
+    let mut list: Vec<WallpaperEntry> = discover_wallpapers(cfg)
+        .into_iter()
+        .filter(|w| w.static_path.is_some() && Some(&w.id) != active.as_ref())
+        .collect();
+    if list.is_empty() {
+        return Err("Rapid fire needs at least two still wallpapers".to_string());
+    }
+    shuffle(&mut list);
+    let steps = (RAPID_FIRE_FOR.as_millis() / RAPID_FIRE_STEP.as_millis()) as usize + 1;
+    list.truncate(steps);
+    let count = list.len();
+
+    let run = RAPID_FIRE_RUN.with(|r| {
+        r.set(r.get() + 1);
+        r.get()
+    });
+    wallfade::supersede();
+    let cfg = cfg.clone();
+    let mut queue = list.into_iter().enumerate();
+    let mut step = move || -> gtk4::glib::ControlFlow {
+        if RAPID_FIRE_RUN.with(|r| r.get()) != run {
+            return gtk4::glib::ControlFlow::Break;
+        }
+        let Some((i, entry)) = queue.next() else {
+            return gtk4::glib::ControlFlow::Break;
+        };
+        if i + 1 == count {
+            // Land on the last one for real: saved, colours generated, video if wanted.
+            let mut state = RuntimeState::load();
+            if let Err(e) = apply_entry(&entry, &cfg, &mut state) {
+                eprintln!("laishell: rapid fire: {e}");
+            }
+            return gtk4::glib::ControlFlow::Break;
+        }
+        let Some(still) = entry.static_path.as_deref() else {
+            return gtk4::glib::ControlFlow::Continue;
+        };
+        // The first picture also stops a video wallpaper, which would hide the show.
+        let after: wallfade::Swap = if i == 0 {
+            Box::new(|| {
+                kill_wallpaper_daemons();
+                Ok(())
+            })
+        } else {
+            Box::new(|| Ok(()))
+        };
+        let _ = wallfade::show(
+            still,
+            &cfg.hyprpaper_fit_mode,
+            &cfg.transition,
+            Some(RAPID_FIRE_TRANSITION),
+            after,
+        );
+        gtk4::glib::ControlFlow::Continue
+    };
+    if step() == gtk4::glib::ControlFlow::Continue {
+        gtk4::glib::timeout_add_local(RAPID_FIRE_STEP, step);
+    }
+    Ok(format!("Rapid fire · {count} wallpapers"))
+}
+
+/// Fisher–Yates with a clock-seeded xorshift; only variety matters.
+fn shuffle<T>(items: &mut [T]) {
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x2545_F491_4F6C_DD1D)
+        | 1;
+    for i in (1..items.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        items.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
+/// Applies the given wallpaper entry.
+///
+/// Inside the daemon still images are drawn by the shell itself (`ui::wallfade`) so changes
+/// animate, and videos play through `mpvpaper` above that surface. Elsewhere (CLI, tests)
+/// `hyprpaper` or `mpvpaper` is started directly. Cancels a running rapid fire.
 pub fn apply_wallpaper(
     entry: &WallpaperEntry,
     cfg: &WallpaperConfig,
     state: &mut RuntimeState,
 ) -> Result<String, String> {
+    RAPID_FIRE_RUN.with(|r| r.set(r.get() + 1));
+    apply_entry(entry, cfg, state)
+}
+
+fn apply_entry(
+    entry: &WallpaperEntry,
+    cfg: &WallpaperConfig,
+    state: &mut RuntimeState,
+) -> Result<String, String> {
+    use crate::ui::wallfade;
+
     let want_animated = should_use_animation(cfg, state);
 
-    let msg = if want_animated {
-        if let Some(video) = &entry.video_path {
-            start_mpvpaper(video, &cfg.mpvpaper_options)?;
-            format!("Animated wallpaper: {}", entry.name)
-        } else if let Some(img) = &entry.static_path {
-            start_hyprpaper(img, &cfg.hyprpaper_fit_mode)?;
-            format!("Static wallpaper: {}", entry.name)
-        } else {
-            return Err("Wallpaper entry has no valid image or video file".to_string());
-        }
-    } else if let Some(img) = &entry.static_path {
-        start_hyprpaper(img, &cfg.hyprpaper_fit_mode)?;
-        format!("Static wallpaper: {}", entry.name)
-    } else if let Some(video) = &entry.video_path {
-        start_mpvpaper(video, &cfg.mpvpaper_options)?;
-        format!("Animated wallpaper (video-only): {}", entry.name)
-    } else {
-        return Err("Wallpaper entry has no valid image or video file".to_string());
+    let (backend, msg) = match (&entry.static_path, &entry.video_path) {
+        (_, Some(video)) if want_animated => (
+            Backend::Video(video.clone()),
+            format!("Animated wallpaper: {}", entry.name),
+        ),
+        (Some(img), _) => (
+            Backend::Static(img.clone()),
+            format!("Static wallpaper: {}", entry.name),
+        ),
+        (None, Some(video)) => (
+            Backend::Video(video.clone()),
+            format!("Animated wallpaper (video-only): {}", entry.name),
+        ),
+        (None, None) => return Err("Wallpaper entry has no valid image or video file".to_string()),
     };
 
+    let fit_mode = cfg.hyprpaper_fit_mode.clone();
+    if let Some(img) = &entry.static_path {
+        // Kept current so a plain `hyprpaper` (e.g. before the shell starts) shows the same image.
+        let _ = write_hyprpaper_conf(img, &fit_mode);
+    }
+
+    if wallfade::available() {
+        wallfade::supersede();
+        let static_img = match &backend {
+            Backend::Static(img) => Some(img.clone()),
+            Backend::Video(_) => None,
+        };
+        let swap: wallfade::Swap = match backend {
+            // The shell draws it; just stop any daemon still covering it.
+            Backend::Static(_) => Box::new(|| {
+                kill_wallpaper_daemons();
+                Ok(())
+            }),
+            Backend::Video(video) => {
+                let options = cfg.mpvpaper_options.clone();
+                Box::new(move || start_mpvpaper(&video, &options))
+            }
+        };
+        // For videos the still fades in first, so the video starts over a matching picture.
+        let shown = match entry.static_path.as_deref() {
+            Some(still) => wallfade::show(still, &fit_mode, &cfg.transition, None, swap),
+            None => Err(swap),
+        };
+        if let Err(swap) = shown {
+            match static_img {
+                // GTK can't read it: let hyprpaper try.
+                Some(img) => {
+                    wallfade::run_detached(Box::new(move || start_hyprpaper(&img, &fit_mode)))
+                }
+                None => wallfade::run_detached(swap),
+            }
+        }
+    } else {
+        match backend {
+            Backend::Static(img) => start_hyprpaper(&img, &fit_mode)?,
+            Backend::Video(video) => start_mpvpaper(&video, &cfg.mpvpaper_options)?,
+        }
+    }
+
     state.active_wallpaper = Some(entry.id.clone());
+    if gtk4::is_initialized_main_thread() {
+        // Decoding the wallpaper for its colours would stall the crossfade; the daemon's file
+        // monitor picks the result up whenever it lands.
+        let entry = entry.clone();
+        std::thread::spawn(move || crate::system::wallcolors::generate_for_entry(&entry));
+    } else {
+        crate::system::wallcolors::generate_for_entry(entry);
+    }
     let _ = state.save();
     Ok(msg)
 }
@@ -272,9 +439,7 @@ fn kill_wallpaper_daemons() {
     std::thread::sleep(std::time::Duration::from_millis(150));
 }
 
-fn start_hyprpaper(image: &Path, fit_mode: &str) -> Result<(), String> {
-    kill_wallpaper_daemons();
-
+fn write_hyprpaper_conf(image: &Path, fit_mode: &str) -> Result<PathBuf, String> {
     let hypr_dir = home_dir().join(".config/hypr");
     let _ = fs::create_dir_all(&hypr_dir);
     let conf_path = hypr_dir.join("hyprpaper.conf");
@@ -286,7 +451,12 @@ fn start_hyprpaper(image: &Path, fit_mode: &str) -> Result<(), String> {
     );
     fs::write(&conf_path, config_text)
         .map_err(|e| format!("Failed to write {}: {e}", conf_path.display()))?;
+    Ok(conf_path)
+}
 
+fn start_hyprpaper(image: &Path, fit_mode: &str) -> Result<(), String> {
+    kill_wallpaper_daemons();
+    let conf_path = write_hyprpaper_conf(image, fit_mode)?;
     spawn_detached("hyprpaper", [OsStr::new("--config"), conf_path.as_os_str()])
 }
 
@@ -303,4 +473,18 @@ fn start_mpvpaper(video: &Path, options: &str) -> Result<(), String> {
             video.as_os_str(),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shuffle;
+
+    #[test]
+    fn shuffle_keeps_every_item() {
+        let mut items: Vec<u32> = (0..50).collect();
+        shuffle(&mut items);
+        let mut sorted = items.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..50).collect::<Vec<_>>());
+    }
 }

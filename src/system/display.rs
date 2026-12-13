@@ -129,23 +129,16 @@ pub fn format_scale(scale: f64) -> String {
     let rounded2 = (clamped * 100.0).round() / 100.0;
     if (clamped - rounded2).abs() < 0.0005 {
         let s = format!("{rounded2:.2}");
-        return s
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string();
+        return s.trim_end_matches('0').trim_end_matches('.').to_string();
     }
     let s = format!("{clamped:.6}");
-    s.trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Friendly display label for a scale value (`1.6666666` → `"1.67"`, `1.0` → `"1"`).
 pub fn format_scale_label(scale: f64) -> String {
     let s = format!("{scale:.2}");
-    s.trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 pub fn format_monitor_rule(
@@ -280,7 +273,11 @@ pub fn set_monitor_scale(mon: &HyprMonitor, scale: f64) -> Result<String, String
     let pos = format!("{}x{}", mon.x, mon.y);
     let rule = format_monitor_rule(&mon.name, &mode, &pos, clamped, mon.transform);
     hyprland::set_monitor_keyword(&rule)?;
-    Ok(format!("{} scale → {}×", mon.name, format_scale_label(clamped)))
+    Ok(format!(
+        "{} scale → {}×",
+        mon.name,
+        format_scale_label(clamped)
+    ))
 }
 
 pub fn set_monitor_scale_auto(mon: &HyprMonitor) -> Result<String, String> {
@@ -322,7 +319,11 @@ pub fn set_monitor_mode(mon: &HyprMonitor, raw_mode: &str) -> Result<String, Str
 
 /// Switches `mon` to `(width, height)`, automatically choosing the closest refresh rate to its
 /// current rate (or the highest rate supported at that resolution).
-pub fn set_monitor_resolution(mon: &HyprMonitor, width: u32, height: u32) -> Result<String, String> {
+pub fn set_monitor_resolution(
+    mon: &HyprMonitor,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
     let rates = refresh_rates_for(mon, width, height);
     let chosen = rates
         .iter()
@@ -400,7 +401,10 @@ pub fn cycle_monitor_refresh_rate(mon: &HyprMonitor, delta: i32) -> Result<Strin
     };
     let m = &rates[next];
     set_monitor_mode(mon, &m.raw)?;
-    Ok(format!("{} refresh rate → {:.0} Hz", mon.name, m.refresh_hz))
+    Ok(format!(
+        "{} refresh rate → {:.0} Hz",
+        mon.name, m.refresh_hz
+    ))
 }
 
 pub fn cycle_monitor_mode(mon: &HyprMonitor, delta: i32) -> Result<String, String> {
@@ -653,10 +657,10 @@ pub fn snap_monitor_position(
 
         // X candidates: (snapped_x, guide_coord)
         let x_candidates = [
-            (ox + ow, ox + ow),                 // moving.left -> other.right
-            (ox - mw, ox),                      // moving.right -> other.left
-            (ox, ox),                           // left edges aligned
-            (ox + ow - mw, ox + ow),            // right edges aligned
+            (ox + ow, ox + ow),                    // moving.left -> other.right
+            (ox - mw, ox),                         // moving.right -> other.left
+            (ox, ox),                              // left edges aligned
+            (ox + ow - mw, ox + ow),               // right edges aligned
             (ox + (ow - mw) * 0.5, ox + ow * 0.5), // centers aligned
         ];
         for (cand_x, guide_x) in x_candidates {
@@ -676,10 +680,10 @@ pub fn snap_monitor_position(
 
         // Y candidates: (snapped_y, guide_coord)
         let y_candidates = [
-            (oy + oh, oy + oh),                 // moving.top -> other.bottom
-            (oy - mh, oy),                      // moving.bottom -> other.top
-            (oy, oy),                           // top edges aligned
-            (oy + oh - mh, oy + oh),            // bottom edges aligned
+            (oy + oh, oy + oh),                    // moving.top -> other.bottom
+            (oy - mh, oy),                         // moving.bottom -> other.top
+            (oy, oy),                              // top edges aligned
+            (oy + oh - mh, oy + oh),               // bottom edges aligned
             (oy + (oh - mh) * 0.5, oy + oh * 0.5), // centers aligned
         ];
         for (cand_y, guide_y) in y_candidates {
@@ -739,10 +743,7 @@ pub fn resolve_overlaps_and_normalize(
                     let push_right = (*ox + *ow) - mx;
                     let push_up = (my + mh) - *oy;
                     let push_down = (*oy + *oh) - my;
-                    let min_push = push_left
-                        .min(push_right)
-                        .min(push_up)
-                        .min(push_down);
+                    let min_push = push_left.min(push_right).min(push_up).min(push_down);
                     if (min_push - push_right).abs() < 0.01 {
                         work[idx].1 = *ox + *ow;
                     } else if (min_push - push_left).abs() < 0.01 {
@@ -1264,8 +1265,8 @@ mod tests {
     fn relative_placement_normalizes_origin_to_zero() {
         let a = mk_mon(0, "eDP-1", 1920, 1080, 60.0, 0, 0, 1.0, 0);
         let b = mk_mon(1, "DP-1", 2560, 1440, 144.0, 1920, 0, 1.0, 0);
-        let pos = compute_relative_positions(&[a, b], "DP-1", "eDP-1", Side::Left, Align::End)
-            .unwrap();
+        let pos =
+            compute_relative_positions(&[a, b], "DP-1", "eDP-1", Side::Left, Align::End).unwrap();
         // DP-1 is 2560x1440 to the left of eDP-1 (1920x1080), bottom-aligned:
         // Before normalization: DP-1 at (-2560, -360), eDP-1 at (0, 0).
         // After normalization: DP-1 at (0, 0), eDP-1 at (2560, 360).

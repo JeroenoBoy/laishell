@@ -777,9 +777,22 @@ fn build_battery() -> gtk4::Widget {
 fn build_network(action_tx: async_channel::Sender<BarAction>) -> gtk4::Widget {
     let label = gtk4::Label::new(Some("󰤨 ..."));
     label.add_css_class("bar-pill");
-    spawn_polled_label(&label, Duration::from_secs(5), || {
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || wifi::watch_changes(wake_tx));
+    spawn_polled_label_with_wake(&label, Duration::from_secs(5), Some(wake_rx), || {
         let (icon, name) = wifi::active_network_summary();
-        (format!("{icon} {name}"), None, None)
+        let vpns = wifi::active_vpn_names();
+        if vpns.is_empty() {
+            (format!("{icon} {name}"), None, None)
+        } else {
+            // Swap the link icon for a VPN variant: locked wifi, or the VPN glyph otherwise.
+            let icon = if icon == "󰤨" { "󰤪" } else { "󰖂" };
+            (
+                format!("{icon} {name}"),
+                Some(format!("VPN: {}", vpns.join(", "))),
+                None,
+            )
+        }
     });
     make_clickable_pill(&label, action_tx, BarAction::OpenModule("wifi".to_string())).upcast()
 }
@@ -981,6 +994,18 @@ fn spawn_polled_label<F>(label: &gtk4::Label, interval: Duration, producer: F)
 where
     F: Fn() -> (String, Option<String>, Option<String>) + Send + Sync + 'static,
 {
+    spawn_polled_label_with_wake(label, interval, None, producer);
+}
+
+/// Like [`spawn_polled_label`], but `wake` can trigger an immediate refresh between polls.
+fn spawn_polled_label_with_wake<F>(
+    label: &gtk4::Label,
+    interval: Duration,
+    wake: Option<std::sync::mpsc::Receiver<()>>,
+    producer: F,
+) where
+    F: Fn() -> (String, Option<String>, Option<String>) + Send + Sync + 'static,
+{
     let (tx, rx) = async_channel::bounded::<(String, Option<String>, Option<String>)>(4);
     let label_weak = label.downgrade();
 
@@ -989,7 +1014,16 @@ where
         if tx.send_blocking(value).is_err() {
             break;
         }
-        std::thread::sleep(interval);
+        match &wake {
+            Some(wake) => {
+                if let Ok(()) = wake.recv_timeout(interval) {
+                    // Events come in bursts during a transition; settle, then coalesce.
+                    std::thread::sleep(Duration::from_millis(150));
+                    while wake.try_recv().is_ok() {}
+                }
+            }
+            None => std::thread::sleep(interval),
+        }
     });
 
     glib::MainContext::default().spawn_local(async move {
@@ -1132,22 +1166,23 @@ mod tests {
 
     #[test]
     fn refresh_rate_summary_matches_bar_monitor_and_falls_back() {
-        let mk = |id: i32, name: &str, hz: f64, focused: bool, vrr: bool| -> hyprland::HyprMonitor {
-            serde_json::from_value(serde_json::json!({
-                "id": id,
-                "name": name,
-                "width": 1920,
-                "height": 1080,
-                "refreshRate": hz,
-                "x": 0,
-                "y": 0,
-                "scale": 1.0,
-                "focused": focused,
-                "vrr": vrr,
-                "disabled": false
-            }))
-            .unwrap()
-        };
+        let mk =
+            |id: i32, name: &str, hz: f64, focused: bool, vrr: bool| -> hyprland::HyprMonitor {
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "width": 1920,
+                    "height": 1080,
+                    "refreshRate": hz,
+                    "x": 0,
+                    "y": 0,
+                    "scale": 1.0,
+                    "focused": focused,
+                    "vrr": vrr,
+                    "disabled": false
+                }))
+                .unwrap()
+            };
         let mons = vec![
             mk(0, "eDP-1", 120.0, true, false),
             mk(1, "DP-4", 143.98, false, true),

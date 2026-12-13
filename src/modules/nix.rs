@@ -12,6 +12,9 @@ use crate::modules::{
 use crate::system::docker::{open_in_terminal, shell_quote};
 use crate::system::nix::{self, FlakeRef, Indexes, NixOption, Package};
 use crate::system::spawn_shell_detached;
+use crate::ui::components::{
+    back_item, chip_item, detail_item, format_facts, format_keys, hero_item, panel_item,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -79,6 +82,8 @@ pub struct NixModule {
     channel: Mutex<Option<String>>,
     recent: Mutex<Vec<String>>,
     shared: Arc<Shared>,
+    /// Header items (back pill, hero card, chips) of the page `items` last built.
+    header: Mutex<Vec<ModuleItem>>,
 }
 
 impl Default for NixModule {
@@ -88,11 +93,7 @@ impl Default for NixModule {
 }
 
 fn info(id: &str, key: &str, value: &str, icon: &str, section: &str) -> ModuleItem {
-    ModuleItem::new(id, value)
-        .with_subtitle(key)
-        .with_icon(icon)
-        .with_section(section)
-        .with_meta("copy", value)
+    detail_item(id, key, value, icon, section).with_meta("copy", value)
 }
 
 fn action(id: &str, title: &str, sub: &str, icon: &str) -> ModuleItem {
@@ -100,6 +101,37 @@ fn action(id: &str, title: &str, sub: &str, icon: &str) -> ModuleItem {
         .with_subtitle(sub)
         .with_icon(icon)
         .with_section("Actions")
+}
+
+const ICON_NIX: &str = "󱄅";
+const ICON_SEARCH: &str = "󰍉";
+const ICON_PKG: &str = "󰏗";
+const ICON_OPTION: &str = "󰒓";
+const ICON_SHELL: &str = "󰆍";
+const ICON_RUN: &str = "󰐊";
+const ICON_WEB: &str = "󰖟";
+const ICON_COPY: &str = "󰆏";
+const ICON_REFRESH: &str = "󰑓";
+
+/// Key hints for detail-page rows, from what Enter does on them (run, search, open or copy).
+fn tag_keys(items: &mut [ModuleItem]) {
+    for it in items {
+        if it.meta.contains_key("view") || it.meta.contains_key("flake") {
+            continue;
+        }
+        let what = if it.meta.contains_key("cmd") {
+            "run"
+        } else if it.meta.contains_key("search") {
+            "search"
+        } else if it.meta.get("url").is_some_and(|u| !u.is_empty()) {
+            "open"
+        } else if it.meta.contains_key("copy") {
+            "copy"
+        } else {
+            continue;
+        };
+        it.meta.insert("keys".to_string(), format_keys(&[("↵", what)]));
+    }
 }
 
 /// Long text as one row per line (lines wrapped at `width` characters), so nothing is cut off.
@@ -171,6 +203,7 @@ impl NixModule {
             channel: Mutex::new(None),
             recent: Mutex::new(Vec::new()),
             shared: Arc::new(Shared::default()),
+            header: Mutex::new(Vec::new()),
         }
     }
 
@@ -180,6 +213,31 @@ impl NixModule {
             .ok()
             .and_then(|s| s.last().cloned())
             .unwrap_or(View::Home)
+    }
+
+    fn set_gone_header(&self, title: &str) {
+        self.set_header(vec![
+            back_item(self.parent_title()),
+            panel_item("__panel", title, "Press Esc to go back and search again", ICON_NIX),
+        ]);
+    }
+
+    fn set_header(&self, header: Vec<ModuleItem>) {
+        *self.header.lock().unwrap_or_else(|e| e.into_inner()) = header;
+    }
+
+    /// Title of the page `Esc` returns to (for the back pill).
+    fn parent_title(&self) -> String {
+        let Ok(s) = self.stack.lock() else {
+            return "Nix".to_string();
+        };
+        match s.len().checked_sub(2).and_then(|i| s.get(i)) {
+            Some(View::Results) => "Results".to_string(),
+            Some(View::Flake(n)) => n.clone(),
+            Some(View::Package { .. }) => "Package".to_string(),
+            Some(View::Option { .. }) => "Option".to_string(),
+            _ => "Nix".to_string(),
+        }
     }
 
     fn push(&self, v: View) {
@@ -241,25 +299,28 @@ impl NixModule {
         let mut items = vec![
             ModuleItem::new("search", "Search…")
                 .with_subtitle("Packages, NixOS options and flakes at once (:nix <query>)")
-                .with_icon("󰍉")
+                .with_icon(ICON_SEARCH)
+                .with_meta("keys", format_keys(&[("↵", "search"), ("s", "search")]))
                 .with_section("Search"),
             ModuleItem::new("channel", "Channel")
                 .with_subtitle("Which nixpkgs to search · h / l or Enter to change")
-                .with_icon("󱄅")
-                .with_badge(channel, BadgeStyle::Accent)
+                .with_icon(ICON_NIX)
+                .with_meta("keys", format_keys(&[("h/l", "change"), ("c", "next")]))
+                .with_badge(channel.clone(), BadgeStyle::Accent)
                 .with_section("Search"),
         ];
-        let last = self
+        let last_query = self
             .shared
             .results
             .lock()
             .ok()
             .filter(|r| !r.query.is_empty())
             .map(|r| r.query.clone());
-        if let Some(q) = last {
+        if let Some(q) = &last_query {
             items.push(
                 ModuleItem::new("last", format!("Back to results for “{q}”"))
                     .with_icon("󰁯")
+                    .with_meta("keys", format_keys(&[("↵", "open")]))
                     .with_section("Search"),
             );
         }
@@ -270,10 +331,57 @@ impl NixModule {
                     .with_subtitle("Enter searches again · d forgets it")
                     .with_icon("󰋚")
                     .with_section("Recent searches")
+                    .with_meta("keys", format_keys(&[("↵", "search"), ("d", "forget")]))
                     .with_meta("query", q),
             );
         }
+        self.set_header(self.home_header(&channel, last_query.as_deref()));
         items
+    }
+
+    /// Hero card (channel, recent searches, index state) and the `s` / `c` chips for the home page.
+    fn home_header(&self, channel: &str, last: Option<&str>) -> Vec<ModuleItem> {
+        let recent = self.recent.lock().map_or(0, |r| r.len());
+        let ready = self.shared.indexes.lock().is_ok_and(|i| i.is_some());
+        let hero = hero_item(
+            "__hero",
+            "Nix search",
+            "Packages, NixOS options and flakes from search.nixos.org",
+            ICON_NIX,
+        )
+        .with_meta("eyebrow", format!("Nix · nixpkgs {channel}"))
+        .with_meta("on", "1")
+        .with_meta("connected", if ready { "1" } else { "0" })
+        .with_meta("scanning", if ready { "0" } else { "1" })
+        .with_meta(
+            "facts",
+            format_facts(&[
+                ("Channel", channel),
+                ("Recent", &recent.to_string()),
+                ("Last search", last.unwrap_or("None")),
+                ("Status", if ready { "Ready" } else { "Connecting…" }),
+            ]),
+        )
+        .with_badge(channel.to_string(), BadgeStyle::Accent);
+        vec![
+            hero,
+            chip_item(
+                "__k:search",
+                's',
+                "Search",
+                "Packages, options, flakes",
+                ICON_SEARCH,
+                false,
+            ),
+            chip_item(
+                "__k:channel",
+                'c',
+                "Channel",
+                format!("nixpkgs {channel} · next"),
+                ICON_NIX,
+                false,
+            ),
+        ]
     }
 
     fn result_items(&self) -> Vec<ModuleItem> {
@@ -281,6 +389,28 @@ impl NixModule {
             return Vec::new();
         };
         if r.searching {
+            self.set_header(vec![
+                back_item("Nix"),
+                hero_item(
+                    "__hero",
+                    format!("“{}”", r.query),
+                    format!("nixpkgs {} · packages, options and flakes", r.channel),
+                    ICON_SEARCH,
+                )
+                .with_meta("eyebrow", "Nix · Searching")
+                .with_meta("on", "1")
+                .with_meta("scanning", "1")
+                .with_meta(
+                    "facts",
+                    format_facts(&[
+                        ("Packages", "…"),
+                        ("Options", "…"),
+                        ("Flakes", "…"),
+                        ("Status", "Searching…"),
+                    ]),
+                )
+                .with_badge("Searching…", BadgeStyle::Accent),
+            ]);
             return vec![
                 ModuleItem::new("searching", format!("Searching for “{}”…", r.query))
                     .with_subtitle(format!(
@@ -342,6 +472,7 @@ impl NixModule {
                     .with_icon("󱄅")
                     .with_badge(counts.join(" · "), BadgeStyle::Normal)
                     .with_search(format!("{} {} {}", f.name, f.url, f.description))
+                    .with_meta("keys", format_keys(&[("↵", "open"), ("Space", "web")]))
                     .with_meta("tab", TAB_FLAKES)
                     .with_meta("tab_icon", "󱄅")
                     .with_meta("flake", f.name.clone())
@@ -368,6 +499,54 @@ impl NixModule {
                     .with_icon("󰅚"),
             );
         }
+
+        let failed = !r.errors.is_empty();
+        let (badge, style) = if failed {
+            ("Failed".to_string(), BadgeStyle::Warning)
+        } else {
+            (
+                format!("{} results", r.packages.len() + r.options.len() + flakes.len()),
+                BadgeStyle::Active,
+            )
+        };
+        self.set_header(vec![
+            back_item("Nix"),
+            hero_item(
+                "__hero",
+                format!("“{}”", r.query),
+                format!("nixpkgs {} · Tab switches packages / options / flakes", r.channel),
+                ICON_SEARCH,
+            )
+            .with_meta("eyebrow", "Nix · Results")
+            .with_meta("on", "1")
+            .with_meta("tone", if failed { "warning" } else { "" })
+            .with_meta(
+                "facts",
+                format_facts(&[
+                    ("Packages", &r.packages.len().to_string()),
+                    ("Options", &r.options.len().to_string()),
+                    ("Flakes", &flakes.len().to_string()),
+                    ("Status", if failed { "Failed" } else { "Done" }),
+                ]),
+            )
+            .with_badge(badge, style),
+            chip_item(
+                "__k:again",
+                'r',
+                "Search again",
+                format!("“{}”", r.query),
+                ICON_REFRESH,
+                false,
+            ),
+            chip_item(
+                "__k:search",
+                'n',
+                "New search",
+                "Another query",
+                ICON_SEARCH,
+                false,
+            ),
+        ]);
         items
     }
 
@@ -381,6 +560,7 @@ impl NixModule {
             &r.packages
         };
         let Some(p) = list.get(idx) else {
+            self.set_gone_header("This package is no longer in the results");
             return Vec::new();
         };
         let mut items = Vec::new();
@@ -501,6 +681,108 @@ impl NixModule {
                 ),
             );
         }
+
+        let homepage = p.homepage.first().cloned();
+        let channel_fact = if p.flake.is_some() {
+            "Flake".to_string()
+        } else {
+            r.channel.clone()
+        };
+        let programs = match p.programs.len() {
+            0 => "None".to_string(),
+            1 => p.programs[0].clone(),
+            n => format!("{} +{}", p.programs[0], n - 1),
+        };
+        let licenses = if p.licenses.is_empty() {
+            "Unknown".to_string()
+        } else {
+            p.licenses.join(", ")
+        };
+        let version = if p.version.is_empty() {
+            "—".to_string()
+        } else {
+            p.version.clone()
+        };
+        let mut hero = hero_item(
+            "__hero",
+            p.attr.clone(),
+            if p.description.is_empty() {
+                p.pname.clone()
+            } else {
+                first_line(&p.description)
+            },
+            ICON_PKG,
+        )
+        .with_meta(
+            "eyebrow",
+            match &p.flake {
+                Some(f) => format!("Package · {}", f.name),
+                None => format!("Package · nixpkgs {}", r.channel),
+            },
+        )
+        .with_meta("on", "1")
+        .with_meta(
+            "facts",
+            format_facts(&[
+                ("Version", &version),
+                ("License", &licenses),
+                ("Channel", &channel_fact),
+                ("Programs", &programs),
+            ]),
+        );
+        if !p.version.is_empty() {
+            hero = hero.with_badge(p.version.clone(), BadgeStyle::Accent);
+        }
+        let mut header = vec![
+            back_item(self.parent_title()),
+            hero,
+            chip_item(
+                "__k:shell",
+                's',
+                "Shell",
+                Self::shell_command(p),
+                ICON_SHELL,
+                false,
+            )
+            .with_meta("cmd", Self::shell_command(p)),
+        ];
+        if run_target.is_some() {
+            header.push(
+                chip_item(
+                    "__k:run",
+                    'r',
+                    "Run",
+                    format!("nix run {installable}"),
+                    ICON_RUN,
+                    false,
+                )
+                .with_meta("cmd", format!("nix run {}", shell_quote(&installable))),
+            );
+        }
+        let home_url = homepage.or_else(|| {
+            p.flake
+                .is_none()
+                .then(|| nix::web_url("packages", &r.channel, &p.attr, Some(&p.attr)))
+        });
+        if let Some(url) = home_url {
+            header.push(
+                chip_item(
+                    "__k:homepage",
+                    'o',
+                    if p.homepage.is_empty() { "Open page" } else { "Homepage" },
+                    url.clone(),
+                    ICON_WEB,
+                    false,
+                )
+                .with_meta("url", url),
+            );
+        }
+        header.push(
+            chip_item("__k:copy", 'y', "Copy name", p.attr.clone(), ICON_COPY, false)
+                .with_meta("copy", p.attr.clone()),
+        );
+        self.set_header(header);
+        tag_keys(&mut items);
         items
     }
 
@@ -510,6 +792,7 @@ impl NixModule {
         };
         let list = if flake { &r.flake_options } else { &r.options };
         let Some(o) = list.get(idx) else {
+            self.set_gone_header("This option is no longer in the results");
             return Vec::new();
         };
         let mut items = Vec::new();
@@ -556,7 +839,7 @@ impl NixModule {
                 &first_line(&snippet),
                 "󰆏",
             )
-            .with_meta("copy", snippet),
+            .with_meta("copy", snippet.clone()),
         );
         if o.flake.is_none() {
             items.push(
@@ -572,6 +855,65 @@ impl NixModule {
                 ),
             );
         }
+
+        let dash = |s: Option<&String>| {
+            s.map(|t| first_line(t))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "—".to_string())
+        };
+        let mut header = vec![
+            back_item(self.parent_title()),
+            hero_item(
+                "__hero",
+                o.name.clone(),
+                first_line(&o.description),
+                ICON_OPTION,
+            )
+            .with_meta(
+                "eyebrow",
+                match &o.flake {
+                    Some(f) => format!("Option · {}", f.name),
+                    None => format!("Option · nixpkgs {}", r.channel),
+                },
+            )
+            .with_meta("on", "1")
+            .with_meta(
+                "facts",
+                format_facts(&[
+                    ("Type", if o.kind.is_empty() { "—" } else { &o.kind }),
+                    ("Default", &dash(o.default.as_ref())),
+                    ("Example", &dash(o.example.as_ref())),
+                    ("Channel", if o.flake.is_some() { "Flake" } else { &r.channel }),
+                ]),
+            ),
+            chip_item(
+                "__k:snippet",
+                'c',
+                "Copy config",
+                first_line(&snippet),
+                ICON_COPY,
+                false,
+            )
+            .with_meta("copy", snippet.clone()),
+        ];
+        if o.flake.is_none() {
+            header.push(
+                chip_item(
+                    "__k:web",
+                    'o',
+                    "Open page",
+                    "search.nixos.org",
+                    ICON_WEB,
+                    false,
+                )
+                .with_meta(
+                    "url",
+                    nix::web_url("options", &r.channel, &o.name, Some(&o.name)),
+                ),
+            );
+        }
+        self.set_header(header);
+        tag_keys(&mut items);
         items
     }
 
@@ -587,6 +929,7 @@ impl NixModule {
             .find(|f| f.name == name)
             .cloned();
         let Some(f) = flake else {
+            self.set_gone_header("This flake is no longer in the results");
             return Vec::new();
         };
         let sec = "Flake";
@@ -630,6 +973,52 @@ impl NixModule {
             )
             .with_meta("url", nix::web_url("flakes", &r.channel, &f.name, None)),
         );
+
+        let pkg_count = r
+            .flake_packages
+            .iter()
+            .filter(|p| p.flake.as_ref().is_some_and(|x| x.name == name))
+            .count();
+        let opt_count = r
+            .flake_options
+            .iter()
+            .filter(|o| o.flake.as_ref().is_some_and(|x| x.name == name))
+            .count();
+        let page = nix::web_url("flakes", &r.channel, &f.name, None);
+        let repo = f.web.clone().filter(|w| !w.is_empty()).unwrap_or(page);
+        let header = vec![
+            back_item(self.parent_title()),
+            hero_item(
+                "__hero",
+                f.name.clone(),
+                first_line(&f.description),
+                ICON_NIX,
+            )
+            .with_meta("eyebrow", "Flake")
+            .with_meta("on", "1")
+            .with_meta(
+                "facts",
+                format_facts(&[
+                    ("Packages", &pkg_count.to_string()),
+                    ("Options", &opt_count.to_string()),
+                    ("Reference", &f.url),
+                    ("Channel", &r.channel),
+                ]),
+            ),
+            chip_item(
+                "__k:input",
+                'c',
+                "Copy input",
+                format!("inputs.{}.url", f.name),
+                ICON_COPY,
+                false,
+            )
+            .with_meta("copy", input.clone()),
+            chip_item("__k:web", 'o', "Open", repo.clone(), ICON_WEB, false)
+                .with_meta("url", repo),
+        ];
+        self.set_header(header);
+        tag_keys(&mut items);
         items
     }
 
@@ -726,6 +1115,10 @@ fn package_row(p: &Package, idx: usize, flake: bool, tab: &str, icon: &str) -> M
             p.programs.join(" "),
             p.description
         ))
+        .with_meta(
+            "keys",
+            format_keys(&[("↵", "details"), ("s", "shell"), ("y", "copy"), ("Space", "web")]),
+        )
         .with_meta("view", "package")
         .with_meta("flake_item", if flake { "1" } else { "0" })
         .with_meta("idx", idx.to_string())
@@ -745,6 +1138,10 @@ fn option_row(o: &NixOption, idx: usize, flake: bool, tab: &str) -> ModuleItem {
         .with_subtitle(first_line(&o.description))
         .with_icon("󰒓")
         .with_search(format!("{} {}", o.name, o.description))
+        .with_meta(
+            "keys",
+            format_keys(&[("↵", "details"), ("y", "copy"), ("Space", "web")]),
+        )
         .with_meta("view", "option")
         .with_meta("flake_item", if flake { "1" } else { "0" })
         .with_meta("idx", idx.to_string())
@@ -762,6 +1159,7 @@ fn more_row(kind: &str, channel: &str, query: &str, tab: &str, icon: &str) -> Mo
     ModuleItem::new(format!("more:{kind}"), "More on search.nixos.org")
         .with_subtitle("Every result, in the browser")
         .with_icon("󰖟")
+        .with_meta("keys", format_keys(&[("↵", "open")]))
         .with_meta("tab", tab)
         .with_meta("tab_icon", icon)
         .with_meta("url", nix::web_url(kind, channel, query, None))
@@ -910,11 +1308,16 @@ impl CommandModule for NixModule {
         (!n.is_empty()).then(|| n.remove(0))
     }
 
+    fn header_items(&self) -> Vec<ModuleItem> {
+        self.header.lock().map(|h| h.clone()).unwrap_or_default()
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.view() {
             View::Home => vec![
                 ("Enter", "search"),
-                ("h/l", "channel"),
+                ("s", "search"),
+                ("h/l/c", "channel"),
                 ("d", "forget"),
                 ("Esc", "back"),
             ],
@@ -925,13 +1328,16 @@ impl CommandModule for NixModule {
                 ("y", "copy name"),
                 ("Space", "browser"),
                 ("s", "nix-shell"),
+                ("r", "search again"),
+                ("n", "new search"),
                 ("Esc", "back"),
             ],
             View::Package { .. } => vec![
                 ("Enter", "copy / open / run"),
-                ("y", "copy name"),
-                ("Space", "browser"),
                 ("s", "nix-shell"),
+                ("r", "nix run"),
+                ("o", "homepage"),
+                ("y", "copy name"),
                 ("Esc", "back"),
             ],
             _ => vec![
@@ -963,6 +1369,23 @@ impl CommandModule for NixModule {
             return ModuleOutcome::Stay(None);
         };
         let id = item.id.as_str();
+
+        // Header chips that start a search or change the channel; the rest (`cmd`, `url`, `copy`
+        // chips) act through the generic Select handling below.
+        if action == ItemAction::Select {
+            match id {
+                "__k:search" => {
+                    return ModuleOutcome::Prompt {
+                        prompt: format!("Search nixpkgs {}:", self.channel(ctx.config)),
+                        secret: false,
+                        context_id: "search".to_string(),
+                    }
+                }
+                "__k:channel" => return self.cycle_channel(ctx.config, true),
+                "__k:again" => return self.activate(Some(item), ItemAction::Refresh, ctx),
+                _ => {}
+            }
+        }
 
         // Home page
         if self.view() == View::Home {

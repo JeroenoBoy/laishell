@@ -144,7 +144,7 @@ fn bind(combo: &Combo, shortcut: &ShortcutConfig) -> Result<(), String> {
     );
     let description = format!("{DESCRIPTION_PREFIX}{}", shortcut.label());
     let lua = format!(
-        "hl.bind({}, hl.dsp.exec_cmd({}), {{ description = {} }})",
+        "hl.bind({}, hl.dsp.exec_cmd({}), {{ description = {}, dont_inhibit = true }})",
         lua_str(&combo.display()),
         lua_str(&cmd),
         lua_str(&description)
@@ -156,7 +156,7 @@ fn bind(combo: &Combo, shortcut: &ShortcutConfig) -> Result<(), String> {
         description.replace(',', " "),
         cmd
     );
-    lua_then_legacy(&["eval", &lua], &["keyword", "bindd", &legacy])
+    lua_then_legacy(&["eval", &lua], &["keyword", "binddp", &legacy])
 }
 
 fn unbind(combo: &Combo) -> Result<(), String> {

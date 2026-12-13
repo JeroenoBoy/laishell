@@ -627,14 +627,18 @@ impl PolkitAgent {
         card.set_vexpand(true);
         card.set_size_request(420, -1);
 
-        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+        header.add_css_class("polkit-header");
         let icon = gtk4::Label::new(Some("󰌾"));
         icon.add_css_class("polkit-icon");
-        icon.set_valign(gtk4::Align::Start);
+        icon.set_size_request(44, 44);
+        icon.set_halign(gtk4::Align::Center);
+        icon.set_valign(gtk4::Align::Center);
         header.append(&icon);
 
         let titles = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         titles.set_hexpand(true);
+        titles.set_valign(gtk4::Align::Center);
         let title = gtk4::Label::new(Some("Authentication required"));
         title.add_css_class("polkit-title");
         title.set_xalign(0.0);
@@ -649,19 +653,35 @@ impl PolkitAgent {
         card.append(&header);
 
         if show_details {
-            let mut lines = vec![format!("Action  {}", req.action_id)];
+            let mut rows = vec![("Action".to_string(), req.action_id.clone())];
             for key in ["program", "command_line", "polkit.caller-pid"] {
                 if let Some((_, v)) = req.details.iter().find(|(k, _)| k == key) {
-                    lines.push(format!("{key}  {v}"));
+                    rows.push((key.to_string(), v.clone()));
                 }
             }
             let _ = &req.icon_name;
-            let details = gtk4::Label::new(Some(&lines.join("\n")));
+            let details = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
             details.add_css_class("polkit-details");
-            details.set_xalign(0.0);
-            details.set_wrap(true);
-            details.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-            details.set_selectable(false);
+            for (key, value) in rows {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                row.add_css_class("polkit-detail-row");
+                let k = gtk4::Label::new(Some(&key));
+                k.add_css_class("polkit-detail-key");
+                k.set_xalign(0.0);
+                k.set_yalign(0.0);
+                k.set_width_chars(10);
+                row.append(&k);
+                let v = gtk4::Label::new(Some(&value));
+                v.add_css_class("polkit-detail-value");
+                v.set_xalign(0.0);
+                v.set_hexpand(true);
+                v.set_wrap(true);
+                v.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                v.set_max_width_chars(40);
+                v.set_selectable(false);
+                row.append(&v);
+                details.append(&row);
+            }
             card.append(&details);
         }
 
@@ -717,10 +737,13 @@ impl PolkitAgent {
         card.append(&status);
 
         let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        buttons.add_css_class("polkit-footer");
         buttons.set_halign(gtk4::Align::End);
-        let cancel = gtk4::Button::with_label("Cancel");
+        let cancel = gtk4::Button::new();
         cancel.add_css_class("polkit-btn");
-        let auth_button = gtk4::Button::with_label("Authenticate");
+        cancel.set_child(Some(&key_label_box("Esc", "Cancel", false)));
+        let auth_button = gtk4::Button::new();
+        auth_button.set_child(Some(&key_label_box("↵", "Authenticate", true)));
         auth_button.add_css_class("polkit-btn");
         auth_button.add_css_class("polkit-btn-primary");
         auth_button.set_sensitive(false);
@@ -766,6 +789,20 @@ impl PolkitAgent {
             identity_picker,
         }
     }
+}
+
+/// A button body: a keycap (`.ui-key`) followed by the label.
+fn key_label_box(key: &str, label: &str, primary: bool) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    row.set_halign(gtk4::Align::Center);
+    let cap = gtk4::Label::new(Some(key));
+    cap.add_css_class("ui-key");
+    if primary {
+        cap.add_css_class("ui-key-primary");
+    }
+    row.append(&cap);
+    row.append(&gtk4::Label::new(Some(label)));
+    row
 }
 
 /// The polkit subject for this graphical session: `XDG_SESSION_ID`, else logind's display

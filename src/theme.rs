@@ -1,7 +1,8 @@
-use crate::config::{config_dir, Config, ThemePalette};
+use crate::config::{config_dir, xdg_base, Config, ThemePalette};
 use crate::system::spawn_shell_detached;
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct NamedTheme {
@@ -18,6 +19,10 @@ pub fn all_themes(config: &Config) -> Vec<NamedTheme> {
     for t in builtin_themes() {
         map.insert(t.name.clone(), t);
     }
+
+    // Generated from the current wallpaper by pywal.
+    let t = pywal_theme();
+    map.insert(t.name.clone(), t);
 
     // Load optional standalone theme files from ~/.config/laishell/themes/*.yaml
     let themes_dir = config_dir().join("themes");
@@ -362,7 +367,119 @@ fn extra_themes() -> Vec<NamedTheme> {
             ],
             10,
         ),
+        // Taken from the CSS variables of https://scrumd.app. Cards are filled with `bg_alt`, which
+        // must sit below `bg` for them to read as framed panels, so the neutrals step down one
+        // shade from the site's (bg0_h / bg1 / bg2).
+        preset(
+            "scrumdapp",
+            "Scrumdapp's warm gruvbox palette with blue & purple accents",
+            [
+                "#282828", "#1d2021", "#3c3836", "#504945", "#fbf1c7", "#a89984", "#83a598",
+                "#d3869b", "#b8bb26", "#fabd2f", "#fb4934",
+            ],
+            8,
+        ),
     ]
+}
+
+/// `$XDG_CACHE_HOME/wal/colors.json`, written by pywal (and pywal16 / wallust in pywal mode).
+pub fn pywal_colors_path() -> PathBuf {
+    xdg_base("XDG_CACHE_HOME", ".cache")
+        .join("wal")
+        .join("colors.json")
+}
+
+/// Colour files the `pywal` theme can read: pywal's own, and the one laishell generates from
+/// each wallpaper it applies (`system::wallcolors`).
+pub fn pywal_sources() -> [PathBuf; 2] {
+    [pywal_colors_path(), crate::system::wallcolors::colors_path()]
+}
+
+/// The `pywal` theme, read fresh on every lookup from the most recently written colour file,
+/// so a new wallpaper (or a manual `wal` run) restyles the shell on its own. Until any colours
+/// exist, e.g. before the first wallpaper is set, it uses the default palette.
+pub fn pywal_theme() -> NamedTheme {
+    let newest = pywal_sources()
+        .into_iter()
+        .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .max_by_key(|(modified, _)| *modified);
+    let palette = newest
+        .as_ref()
+        .and_then(|(_, p)| fs::read_to_string(p).ok())
+        .and_then(|raw| pywal_palette(&raw));
+    let description = if palette.is_some() {
+        "Colours generated from your current wallpaper"
+    } else {
+        "Colours follow your wallpaper once one is set"
+    };
+    NamedTheme {
+        name: "pywal".to_string(),
+        description: description.to_string(),
+        palette: palette.unwrap_or_default(),
+        is_custom: false,
+    }
+}
+
+/// Maps pywal's `colors.json` onto the shell palette. pywal only provides a background,
+/// foreground and 16 terminal colours, so the in-between surface tones are mixed from bg/fg.
+fn pywal_palette(raw: &str) -> Option<ThemePalette> {
+    let json: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let color = |n: u8| -> Option<String> {
+        json.get("colors")?
+            .get(format!("color{n}"))?
+            .as_str()
+            .and_then(normalize_hex)
+    };
+    let special = |k: &str| -> Option<String> {
+        json.get("special")?.get(k)?.as_str().and_then(normalize_hex)
+    };
+
+    let bg = special("background").or_else(|| color(0))?;
+    let fg = special("foreground").or_else(|| color(15))?;
+    let accent = color(4).unwrap_or_else(|| fg.clone());
+
+    Some(ThemePalette {
+        bg_alt: mix_hex(&bg, "#000000", 0.25),
+        surface: mix_hex(&bg, &fg, 0.12),
+        border: mix_hex(&bg, &fg, 0.22),
+        fg_muted: mix_hex(&bg, &fg, 0.62),
+        accent2: color(6).unwrap_or_else(|| accent.clone()),
+        success: color(2).unwrap_or_else(|| accent.clone()),
+        warning: color(3).unwrap_or_else(|| accent.clone()),
+        danger: color(1).unwrap_or_else(|| accent.clone()),
+        accent,
+        bg,
+        fg,
+        bar_opacity: 0.92,
+        overlay_opacity: 0.80,
+        radius: 10,
+    })
+}
+
+fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
+    let t = hex.trim().trim_start_matches('#');
+    if t.len() != 6 {
+        return None;
+    }
+    Some((
+        u8::from_str_radix(&t[0..2], 16).ok()?,
+        u8::from_str_radix(&t[2..4], 16).ok()?,
+        u8::from_str_radix(&t[4..6], 16).ok()?,
+    ))
+}
+
+fn normalize_hex(hex: &str) -> Option<String> {
+    let (r, g, b) = parse_hex(hex)?;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
+/// Linear blend from `a` (t = 0) to `b` (t = 1).
+fn mix_hex(a: &str, b: &str, t: f64) -> String {
+    let (Some(x), Some(y)) = (parse_hex(a), parse_hex(b)) else {
+        return a.to_string();
+    };
+    let ch = |p: u8, q: u8| (p as f64 + (q as f64 - p as f64) * t).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", ch(x.0, y.0), ch(x.1, y.1), ch(x.2, y.2))
 }
 
 fn hex_to_rgba(hex: &str, alpha: f64) -> String {
@@ -386,7 +503,6 @@ pub fn generate_css(config: &Config, theme: &NamedTheme) -> String {
     let overlay_bg = hex_to_rgba(&p.bg, p.overlay_opacity);
     let surface_soft = hex_to_rgba(&p.surface, 0.78);
     let surface_tile = hex_to_rgba(&p.surface, 0.52);
-    let fg_soft = hex_to_rgba(&p.fg, 0.14);
     // Selection and icon chips: a light wash of the theme's own accent (never a computed hue).
     let fg_tile_sel = hex_to_rgba(&p.accent, 0.34);
     let sel_border = p.accent.clone();
@@ -455,9 +571,10 @@ window, .laishell-root {{
 .bar-pill {{
     background: transparent;
     border-radius: 999px;
-    padding: 0 3px;
+    padding: 0 5px;
     min-height: 0;
     color: {fg};
+    transition: background-color 120ms ease;
 }}
 
 .bar-pill:hover {{
@@ -495,15 +612,17 @@ window, .laishell-root {{
     background-color: {bg_alt};
     border: 1px solid {surface};
     color: {fg};
-    font-weight: 700;
+    font-weight: 800;
     border-radius: {r_sm}px;
-    padding: 0 5px;
+    padding: 0 6px;
     min-height: 0;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }}
 
 .bar-mode-pill:hover {{
     background-color: {accent};
-    color: {fg};
+    border-color: {accent};
+    color: {bg};
 }}
 
 /* Quickshell WorkspaceItem pill aesthetic */
@@ -563,46 +682,52 @@ window, .laishell-root {{
 }}
 
 .bar-clock {{
-    font-weight: 600;
+    font-weight: 700;
+    font-feature-settings: "tnum";
     color: {fg};
-    padding: 0 3px;
+    padding: 0 4px;
 }}
 
 .bar-separator {{
-    color: {border};
+    color: alpha({border}, 0.8);
     padding: 0 2px;
 }}
 
-/* Quickshell Battery alert tiers (warn <30%, low <15%, crit <10%) */
+/* Battery alert tiers (warn <30%, low <15%, crit <10%) */
 .bar-warn {{
-    background-color: {warning};
-    color: {fg};
+    background-color: alpha({warning}, 0.24);
+    border: 1px solid alpha({warning}, 0.6);
+    color: {warning};
     border-radius: 999px;
-    padding: 0 6px;
+    padding: 0 7px;
     font-weight: 700;
+    font-feature-settings: "tnum";
 }}
 
 .bar-danger {{
-    background-color: {danger};
-    color: {fg};
+    background-color: alpha({danger}, 0.24);
+    border: 1px solid alpha({danger}, 0.65);
+    color: {danger};
     border-radius: 999px;
-    padding: 0 6px;
+    padding: 0 7px;
     font-weight: 700;
+    font-feature-settings: "tnum";
 }}
 
 .bar-crit {{
-    background-color: #ff0022;
-    color: {fg};
+    background-color: {danger};
+    color: {bg};
     border-radius: 999px;
-    padding: 0 10px;
+    padding: 0 9px;
     font-weight: 800;
+    font-feature-settings: "tnum";
 }}
 
 .bar-muted {{
     color: {fg_muted};
 }}
 
-/* ================= VIM COMMAND OVERLAY (GNOME Launcher + Quickshell palette) ================= */
+/* ================= VIM COMMAND OVERLAY ================= */
 .overlay-backdrop {{
     background-color: transparent;
 }}
@@ -622,8 +747,9 @@ window, .laishell-root {{
     border-radius: 999px;
     padding: 4px 12px;
     min-height: 0;
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 800;
+    letter-spacing: 0.4px;
     color: {bg};
     background-color: {fg};
 }}
@@ -635,23 +761,23 @@ window, .laishell-root {{
 
 .mode-badge.mode-command {{
     background-color: {accent};
-    color: {fg};
+    color: {bg};
 }}
 
 .mode-badge.mode-prompt {{
     background-color: {warning};
-    color: {fg};
+    color: {bg};
 }}
 
 .mode-badge.mode-confirm {{
     background-color: {danger};
-    color: {fg};
+    color: {bg};
 }}
 
 .crumb-link {{
     font-weight: 600;
     color: {fg_muted};
-    transition: color 100ms ease;
+    transition: color 120ms ease;
 }}
 
 .crumb-link:hover {{
@@ -664,7 +790,7 @@ window, .laishell-root {{
 }}
 
 .crumb-sep {{
-    color: {border};
+    color: alpha({border}, 0.85);
     font-weight: 700;
 }}
 
@@ -678,24 +804,25 @@ window, .laishell-root {{
 .header-count {{
     color: {fg_muted};
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 700;
+    font-feature-settings: "tnum";
 }}
 
-/* GNOME-style centered pill search / command bar */
+/* Centered pill search / command bar */
 .search-bar-wrap {{
-    padding: 8px 24px 12px 24px;
+    padding: 6px 24px 12px 24px;
 }}
 
 .search-pill {{
     background-color: {bg_alt};
     border: 1px solid {surface};
     border-radius: 999px;
-    padding: 10px 18px;
-    transition: all 140ms ease;
+    padding: 9px 18px;
+    transition: background-color 140ms ease, border-color 140ms ease;
 }}
 
 .search-pill.inline {{
-    padding: 6px 18px;
+    padding: 6px 16px;
 }}
 
 .search-pill:hover {{
@@ -704,8 +831,8 @@ window, .laishell-root {{
 
 .search-pill.focused {{
     background-color: {bg};
-    border: 1px solid {fg_border};
-    box-shadow: 0 0 0 2px {fg_soft};
+    border-color: {accent};
+    box-shadow: 0 0 0 2px alpha({accent}, 0.22);
 }}
 
 .search-pill-icon {{
@@ -725,28 +852,30 @@ window, .laishell-root {{
     font-weight: 400;
 }}
 
-/* Calculator Hero Banner (shown above the GNOME app grid) */
+/* Calculator Hero Banner (shown above the app grid) */
 .calc-hero {{
     background-color: {bg_alt};
     border: 1px solid {surface};
     border-radius: {r_tile}px;
     padding: 14px 20px;
-    margin: 4px 2px 10px 2px;
+    margin: 4px 4px 10px 4px;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
 .calc-hero.selected {{
     background-color: {fg_tile_sel};
-    border: 1px solid {sel_border};
+    border-color: {sel_border};
 }}
 
 .calc-hero-icon {{
-    font-size: 28px;
+    font-size: 26px;
     color: {accent2};
 }}
 
 .calc-hero-value {{
     font-size: 22px;
     font-weight: 800;
+    font-feature-settings: "tnum";
     color: {fg};
 }}
 
@@ -755,13 +884,13 @@ window, .laishell-root {{
     color: {fg_muted};
 }}
 
-/* GNOME-style App Launcher Icon Grid */
+/* App Launcher Icon Grid */
 .app-tile {{
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: {r_tile}px;
     padding: 16px 10px 14px 10px;
-    transition: all 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
 .app-tile:hover {{
@@ -771,7 +900,7 @@ window, .laishell-root {{
 
 .app-tile.selected {{
     background-color: {fg_tile_sel};
-    border: 1px solid {sel_border};
+    border-color: {sel_border};
 }}
 
 .app-tile-glyph {{
@@ -808,32 +937,10 @@ window, .laishell-root {{
     font-size: 28px;
 }}
 
-/* Leader menu: one card per section, cards flowing into which-key columns */
+/* Leader menu: framed section cards flowing into which-key columns */
 flowboxchild {{
     padding: 0;
     background: transparent;
-}}
-
-.leader-section {{
-    background-color: {bg_alt};
-    border: 1px solid {surface};
-    border-radius: {r_tile}px;
-    padding: 16px 10px 10px 10px;
-}}
-
-.leader-section-head {{
-    padding: 0 12px 10px 12px;
-}}
-
-.leader-section-icon {{
-    font-size: 16px;
-    color: {fg_muted};
-}}
-
-.leader-section-title {{
-    font-size: 15px;
-    font-weight: 700;
-    color: {fg};
 }}
 
 .leader-greeting-title {{
@@ -851,7 +958,7 @@ flowboxchild {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: {r_sm}px;
-    padding: 10px 12px;
+    padding: 9px 12px;
     transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
@@ -859,49 +966,49 @@ flowboxchild {{
     background-color: alpha({fg}, 0.05);
 }}
 
-/* Same subtle accent highlight as list rows and app tiles, so "selected" reads the same everywhere */
 .leader-row.selected {{
     background-color: {fg_tile_sel};
     border-color: {sel_border};
 }}
 
-/* Single-letter shortcut drawn as a physical keycap (matches the footer hints) */
+/* Single-letter shortcut drawn as a physical keycap */
 .leader-key {{
-    background-color: {surface_soft};
+    background-color: alpha({surface}, 0.85);
     color: {fg};
     border: 1px solid {fg_border};
     border-bottom-width: 3px;
     border-radius: 7px;
-    font-size: 15px;
+    font-size: 14px;
     font-weight: 800;
-    min-width: 34px;
-    min-height: 30px;
+    min-width: 32px;
+    min-height: 28px;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }}
 
 .leader-row.selected .leader-key {{
-    background-color: {fg};
+    background-color: {accent};
     color: {bg};
-    border-color: {fg};
+    border-color: {accent};
 }}
 
-/* Same round accent-wash chip as list-row icons; it fills with the accent on hover/selection */
 .leader-row-icon {{
-    font-size: 20px;
-    min-width: 42px;
-    min-height: 42px;
+    font-size: 19px;
+    min-width: 38px;
+    min-height: 38px;
     border-radius: 999px;
     background-color: {chip_bg};
     color: {fg};
-    transition: background-color 120ms ease;
+    transition: background-color 120ms ease, color 120ms ease;
 }}
 
 .leader-row:hover .leader-row-icon,
 .leader-row.selected .leader-row-icon {{
     background-color: {accent};
+    color: {bg};
 }}
 
 .leader-title {{
-    font-size: 15px;
+    font-size: 14px;
     font-weight: 700;
     color: {fg};
 }}
@@ -911,42 +1018,7 @@ flowboxchild {{
     font-size: 12px;
 }}
 
-/* Module List Rows */
-.item-row {{
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: {r_sm}px;
-    padding: 8px 12px;
-    margin: 1px 4px;
-    min-height: 40px;
-}}
-
-.item-row:hover {{
-    background-color: alpha({fg}, 0.04);
-}}
-
-.item-row.selected {{
-    background-color: {fg_tile_sel};
-    border-color: {sel_border};
-    /* Accent bar on the left edge so the current row is obvious at a glance */
-    box-shadow: inset 3px 0 0 0 {accent2};
-}}
-
-/* Followed container logs: dense rows, one log line each */
-.item-row.log-row {{
-    padding: 2px 10px;
-    margin: 0 4px;
-    min-height: 0;
-    border-radius: 4px;
-}}
-
-.item-row.log-row .item-title {{
-    font-family: monospace;
-    font-size: 12px;
-    font-weight: 400;
-}}
-
-/* Vim-style relative line-number gutter on list rows */
+/* Vim-style relative line-number gutter */
 .line-number {{
     min-width: 22px;
     font-size: 12px;
@@ -957,26 +1029,6 @@ flowboxchild {{
 .line-number.current {{
     color: {fg};
     font-weight: 700;
-}}
-
-/* Round icon chip on the left of each list row; tinted by the row's state */
-.item-icon {{
-    font-size: 18px;
-    min-width: 36px;
-    min-height: 36px;
-    border-radius: 999px;
-    background-color: {chip_bg};
-    color: {fg};
-}}
-
-.item-icon.active {{
-    background-color: alpha({success}, 0.22);
-    color: {success};
-}}
-
-.item-icon.danger {{
-    background-color: alpha({danger}, 0.22);
-    color: {danger};
 }}
 
 .item-title {{
@@ -990,68 +1042,21 @@ flowboxchild {{
     font-size: 12px;
 }}
 
-/* Group headings inside list views (e.g. "Connected", "Saved networks") */
-.list-section {{
-    padding: 16px 16px 4px 16px;
-}}
-
-.list-section.first {{
-    padding-top: 4px;
-}}
-
-.item-badge {{
-    background-color: {surface};
-    color: {fg};
-    border-radius: 999px;
-    padding: 3px 10px;
-    font-size: 11px;
-    font-weight: 700;
-}}
-
-.item-badge.active {{
-    background-color: {success};
-    color: {bg};
-}}
-
-.item-badge.warning {{
-    background-color: {warning};
-    color: {fg};
-}}
-
-.item-badge.danger {{
-    background-color: {danger};
-    color: {fg};
-}}
-
-/* Informational badges stay a soft tint so status badges (active / warning / danger) stand out */
-.item-badge.accent {{
-    background-color: alpha({accent2}, 0.16);
-    color: {accent2};
-}}
-
-.item-bar-track {{
-    background-color: {bg_alt};
-    border: 1px solid {surface};
-    border-radius: 999px;
-    min-height: 6px;
-}}
-
-.item-bar-fill {{
-    background-color: {fg};
-    border-radius: 999px;
-    min-height: 6px;
-}}
-
-/* Wallpaper Thumbnail Cards */
+/* Wallpaper & Theme Thumbnail Cards */
 .thumb-card {{
     background-color: {bg_alt};
-    border: 2px solid {surface};
+    border: 1px solid {surface};
     border-radius: {r_tile}px;
     padding: 8px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.thumb-card:hover {{
+    border-color: {border};
 }}
 
 .thumb-card.selected {{
-    border: 2px solid {fg};
+    border-color: {sel_border};
     background-color: {fg_tile_sel};
 }}
 
@@ -1106,6 +1111,7 @@ flowboxchild {{
     padding: 0 6px;
     font-size: 12px;
     font-weight: 800;
+    font-feature-settings: "tnum";
 }}
 
 .display-stage-title {{
@@ -1120,30 +1126,6 @@ flowboxchild {{
     color: {fg_muted};
 }}
 
-.display-stage-pill {{
-    background-color: {surface};
-    color: {fg_muted};
-    border-radius: 999px;
-    padding: 3px 10px;
-    font-size: 11px;
-    font-weight: 700;
-}}
-
-.display-stage-pill.accent {{
-    background-color: alpha({accent2}, 0.16);
-    color: {accent2};
-}}
-
-.display-stage-pill.active {{
-    background-color: alpha({success}, 0.20);
-    color: {success};
-}}
-
-.display-stage-pill.danger {{
-    background-color: alpha({danger}, 0.20);
-    color: {danger};
-}}
-
 .display-stage-hint {{
     font-size: 11px;
     font-weight: 600;
@@ -1156,15 +1138,15 @@ flowboxchild {{
 }}
 
 .display-stage-btn {{
-    background-color: {surface};
+    background-color: alpha({surface}, 0.85);
     color: {fg};
     border: 1px solid {border};
     border-radius: 999px;
-    padding: 4px 11px;
+    padding: 4px 12px;
     min-height: 0;
     font-size: 12px;
     font-weight: 700;
-    transition: all 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
 .display-stage-btn:hover {{
@@ -1185,7 +1167,7 @@ flowboxchild {{
     border: 1px solid {surface};
     border-radius: 999px;
     padding: 5px 11px;
-    transition: all 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
 .display-stage-tab:hover {{
@@ -1210,6 +1192,7 @@ flowboxchild {{
     min-height: 20px;
     font-size: 11px;
     font-weight: 800;
+    font-feature-settings: "tnum";
 }}
 
 .display-stage-tab.selected .display-stage-tab-num {{
@@ -1225,80 +1208,8 @@ flowboxchild {{
 
 .display-stage-tab-meta {{
     font-size: 11px;
+    font-feature-settings: "tnum";
     color: {fg_muted};
-}}
-
-/* Display Settings: grouped section cards (matched to Wi-Fi card/row scale) */
-.display-section-card {{
-    background-color: {bg_alt};
-    border: 1px solid {surface};
-    border-radius: {r_tile}px;
-    margin: 0 4px;
-    padding: 0;
-}}
-
-.display-section-card.compact {{
-    padding: 5px;
-}}
-
-.display-card-header {{
-    padding: 9px 16px 7px 16px;
-    border-bottom: 1px solid alpha({surface}, 0.85);
-}}
-
-.display-card-icon {{
-    font-size: 14px;
-    color: {accent2};
-}}
-
-.display-card-title {{
-    font-size: 12px;
-    font-weight: 800;
-    color: {fg_muted};
-}}
-
-.display-card-rows {{
-    padding: 5px;
-}}
-
-.display-section-card.compact .display-card-rows {{
-    padding: 0;
-}}
-
-.display-card-row {{
-    margin: 0;
-    padding: 8px 12px;
-    min-height: 36px;
-}}
-
-.display-card-row .item-icon {{
-    min-width: 36px;
-    min-height: 36px;
-    font-size: 18px;
-}}
-
-.display-card-row .item-title {{
-    font-size: 14px;
-}}
-
-.display-card-row .item-subtitle {{
-    font-size: 12px;
-}}
-
-.display-card-row .item-badge {{
-    padding: 3px 10px;
-    font-size: 11px;
-}}
-
-.display-card-sep {{
-    background-color: alpha({surface}, 0.65);
-    min-height: 1px;
-    margin: 1px 12px;
-}}
-
-.display-section-card .item-bar-track {{
-    background-color: alpha({fg}, 0.09);
-    border-color: {surface};
 }}
 
 /* Multi-monitor Identify OSD badge */
@@ -1322,6 +1233,7 @@ flowboxchild {{
     min-height: 44px;
     font-size: 24px;
     font-weight: 900;
+    font-feature-settings: "tnum";
 }}
 
 .display-identify-name {{
@@ -1333,6 +1245,7 @@ flowboxchild {{
 .display-identify-sub {{
     font-size: 13px;
     font-weight: 600;
+    font-feature-settings: "tnum";
     color: {fg_muted};
 }}
 
@@ -1356,10 +1269,10 @@ flowboxchild {{
 
 .action-chip {{
     background-color: {bg_alt};
-    border: 2px solid {surface};
+    border: 1px solid {surface};
     border-radius: 999px;
     padding: 8px 18px;
-    transition: all 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
 .action-chip:hover {{
@@ -1374,6 +1287,23 @@ flowboxchild {{
 .action-chip-icon {{
     font-size: 20px;
     color: {accent2};
+}}
+
+/* Now-playing media cards (bottom of the launcher) */
+.media-bar {{
+    padding: 8px 16px 12px 16px;
+}}
+
+.media-card {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    padding: 8px 12px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.media-card.playing {{
+    border-color: alpha({accent}, 0.55);
 }}
 
 .media-card.selected {{
@@ -1395,23 +1325,8 @@ flowboxchild {{
 
 .media-time {{
     font-size: 10px;
+    font-feature-settings: "tnum";
     color: {fg_muted};
-}}
-
-/* Now-playing media cards (bottom of the launcher) */
-.media-bar {{
-    padding: 8px 16px 12px 16px;
-}}
-
-.media-card {{
-    background-color: {bg_alt};
-    border: 1px solid {surface};
-    border-radius: {r_tile}px;
-    padding: 8px 10px;
-}}
-
-.media-card.playing {{
-    border-color: {fg_border};
 }}
 
 .media-art {{
@@ -1445,6 +1360,7 @@ flowboxchild {{
     padding: 6px 9px;
     color: {fg};
     font-size: 15px;
+    transition: background-color 120ms ease;
 }}
 
 .media-btn:hover {{
@@ -1463,7 +1379,7 @@ flowboxchild {{
     color: {fg_muted};
 }}
 
-/* Footer key hints rendered as keycaps */
+/* Footer key hints rendered as tactile keycaps */
 .keycap {{
     background-color: {surface};
     color: {fg};
@@ -1488,7 +1404,6 @@ flowboxchild {{
     box-shadow: 0 2px 6px alpha(black, 0.35);
 }}
 
-/* A label whose first key was typed: its remaining key, in the second accent */
 .jump-label.partial {{
     background-color: {accent2};
 }}
@@ -1508,27 +1423,6 @@ flowboxchild {{
     font-weight: 700;
 }}
 
-.empty-state {{
-    padding: 48px 24px;
-}}
-
-.empty-icon {{
-    font-size: 34px;
-    color: {fg_muted};
-    opacity: 0.6;
-}}
-
-.empty-title {{
-    font-size: 15px;
-    font-weight: 800;
-    color: {fg};
-}}
-
-.empty-hint {{
-    font-size: 12px;
-    color: {fg_muted};
-}}
-
 /* Confirmation modal (y/N) over the dimmed overlay */
 .confirm-scrim {{
     background-color: alpha({bg}, 0.62);
@@ -1544,8 +1438,8 @@ flowboxchild {{
 
 .confirm-icon {{
     font-size: 20px;
-    min-width: 42px;
-    min-height: 42px;
+    min-width: 44px;
+    min-height: 44px;
     border-radius: 999px;
     background-color: alpha({danger}, 0.16);
     color: {danger};
@@ -1567,13 +1461,13 @@ flowboxchild {{
     border-radius: {r_sm}px;
     border: 1px solid {surface};
     color: {fg_muted};
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
 .confirm-choice:hover {{
     background-color: alpha({fg}, 0.05);
 }}
 
-/* The default answer (No) is the one Enter picks */
 .confirm-choice.default {{
     border-color: {fg_border};
     background-color: {surface};
@@ -1592,14 +1486,13 @@ flowboxchild {{
         fg_muted = p.fg_muted,
         accent = p.accent,
         accent2 = p.accent2,
-        success = p.success,
         warning = p.warning,
         danger = p.danger,
     );
 
+    css.push_str(&components_css(theme));
     css.push_str(&lock_and_polkit_css(config, theme));
     css.push_str(&notification_css(theme));
-    css.push_str(&wifi_css(theme));
 
     let custom_css_path = config_dir().join("custom.css");
     if let Ok(extra) = fs::read_to_string(custom_css_path) {
@@ -1804,7 +1697,8 @@ window.polkit-window {{
     background: {bg};
     border: 1px solid {surface};
     border-radius: {radius_lg}px;
-    padding: 22px 24px 18px 24px;
+    padding: 0;
+    box-shadow: 0 18px 48px alpha(black, 0.45);
 }}
 
 window.polkit-fail .polkit-card {{
@@ -1812,10 +1706,18 @@ window.polkit-fail .polkit-card {{
     animation: lock-shake 400ms ease-in-out;
 }}
 
+.polkit-header {{
+    padding: 18px 22px 14px 22px;
+    border-bottom: 1px solid alpha({surface}, 0.85);
+}}
+
 .polkit-icon {{
-    font-size: 26px;
+    font-size: 22px;
     color: {accent};
-    min-width: 32px;
+    min-width: 44px;
+    min-height: 44px;
+    border-radius: 999px;
+    background-color: alpha({accent}, 0.18);
 }}
 
 .polkit-title {{
@@ -1826,22 +1728,41 @@ window.polkit-fail .polkit-card {{
 
 .polkit-message {{
     font-size: 13px;
-    color: {fg};
+    color: {fg_muted};
 }}
 
 .polkit-details {{
     font-size: 11px;
     color: {fg_muted};
     background: {bg_alt};
+    border: 1px solid alpha({surface}, 0.85);
     border-radius: {radius}px;
-    padding: 8px 10px;
+    padding: 8px 12px;
+    margin: 12px 22px 0 22px;
+}}
+
+.polkit-detail-row {{
+    padding: 2px 0;
+}}
+
+.polkit-detail-key {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.polkit-detail-value {{
+    font-size: 12px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg};
 }}
 
 .polkit-who, .polkit-prompt {{
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 700;
     color: {fg_muted};
-    margin-top: 4px;
+    margin: 10px 22px 0 22px;
 }}
 
 .polkit-entry {{
@@ -1849,14 +1770,21 @@ window.polkit-fail .polkit-card {{
     color: {fg};
     border: 1px solid {surface};
     border-radius: {radius}px;
-    min-height: 34px;
-    padding: 0 10px;
+    min-height: 36px;
+    padding: 0 12px;
+    margin: 4px 22px 0 22px;
     box-shadow: none;
     outline: none;
+    transition: border-color 120ms ease;
 }}
 
 .polkit-entry:focus-within {{
     border-color: {accent};
+    box-shadow: 0 0 0 2px alpha({accent}, 0.22);
+}}
+
+.polkit-identity {{
+    margin: 4px 22px 0 22px;
 }}
 
 .polkit-identity button {{
@@ -1870,23 +1798,31 @@ window.polkit-fail .polkit-card {{
 .polkit-status {{
     font-size: 12px;
     font-weight: 600;
+    margin: 6px 22px 0 22px;
 }}
 
 .polkit-status-info {{ color: {fg_muted}; }}
 .polkit-status-fail {{ color: {danger}; }}
 
+.polkit-footer {{
+    padding: 4px 22px 18px 22px;
+    margin-top: 4px;
+}}
+
 .polkit-btn {{
-    background: {bg_alt};
+    background: {surface};
     color: {fg};
-    border: 1px solid {surface};
+    border: 1px solid {border};
     border-radius: {radius}px;
-    padding: 6px 16px;
+    padding: 6px 14px;
     font-weight: 700;
     box-shadow: none;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
 .polkit-btn:hover {{
-    background: {surface};
+    background: alpha({fg}, 0.10);
+    border-color: {fg_muted};
 }}
 
 .polkit-btn-primary {{
@@ -1897,7 +1833,7 @@ window.polkit-fail .polkit-card {{
 
 .polkit-btn-primary:hover {{
     background: {accent};
-    opacity: 0.9;
+    opacity: 0.92;
 }}
 
 .polkit-btn:disabled {{
@@ -1907,6 +1843,7 @@ window.polkit-fail .polkit-card {{
         bg = p.bg,
         bg_alt = p.bg_alt,
         surface = p.surface,
+        border = p.border,
         fg = p.fg,
         fg_muted = p.fg_muted,
         accent = p.accent,
@@ -1924,13 +1861,13 @@ window.polkit-fail .polkit-card {{
         fail = color(&input.fail_color),
         caps = color(&input.capslock_color),
         rounding = rounding,
-        backdrop = hex_to_rgba(&p.bg, 0.55),
-        radius = p.radius,
-        radius_lg = p.radius + 4,
+        backdrop = hex_to_rgba(&p.bg, 0.58),
+        radius = (p.radius * 3 / 4).max(6),
+        radius_lg = (p.radius + 4).max(14),
     )
 }
 
-/// Notification pop-ups (`notif-*`): the overlay's card look, theme colours only.
+/// Notification pop-ups (`notif-*`): framed-card anatomy with header band and theme colours only.
 fn notification_css(theme: &NamedTheme) -> String {
     let p = &theme.palette;
     format!(
@@ -1942,54 +1879,91 @@ window.notif-window {{
 
 .notif-card {{
     background: {card_bg};
-    border: 1px solid {border};
+    border: 1px solid {surface};
     border-radius: {radius}px;
-    padding: 10px 12px 12px 12px;
+    padding: 0;
+    box-shadow: 0 12px 32px alpha(black, 0.35);
+    transition: border-color 120ms ease;
+}}
+
+.notif-card:hover {{
+    border-color: {border};
 }}
 
 .notif-card.notif-critical {{
     border-color: {danger};
 }}
 
+.notif-header {{
+    padding: 8px 12px 7px 12px;
+    border-bottom: 1px solid alpha({surface}, 0.85);
+}}
+
+.notif-app-chip {{
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 999px;
+    background-color: alpha({accent}, 0.22);
+    color: {accent};
+}}
+
+.notif-card.notif-critical .notif-app-chip {{
+    background-color: alpha({danger}, 0.22);
+    color: {danger};
+}}
+
 .notif-app {{
     font-size: 11px;
-    font-weight: 600;
+    font-weight: 800;
     color: {fg_muted};
 }}
 
 .notif-time {{
     font-size: 11px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
     color: {fg_muted};
 }}
 
 .notif-glyph {{
-    color: {fg_muted};
+    color: {accent2};
     font-size: 13px;
+}}
+
+.notif-card.notif-critical .notif-glyph {{
+    color: {danger};
 }}
 
 .notif-close {{
     background: transparent;
     border: none;
     box-shadow: none;
+    border-radius: 999px;
     color: {fg_muted};
-    min-height: 0;
-    min-width: 0;
+    min-height: 20px;
+    min-width: 20px;
     padding: 0 2px;
+    transition: background-color 120ms ease, color 120ms ease;
 }}
 
 .notif-close:hover {{
+    background-color: alpha({fg}, 0.08);
     color: {fg};
+}}
+
+.notif-body-wrap {{
+    padding: 10px 12px 12px 12px;
 }}
 
 .notif-summary {{
     font-size: 13px;
-    font-weight: 700;
+    font-weight: 800;
     color: {fg};
 }}
 
 .notif-body {{
     font-size: 12px;
-    color: {fg};
+    color: {fg_muted};
 }}
 
 .notif-image {{
@@ -1997,7 +1971,7 @@ window.notif-window {{
 }}
 
 .notif-actions {{
-    margin-top: 4px;
+    margin-top: 2px;
 }}
 
 .notif-action {{
@@ -2006,11 +1980,15 @@ window.notif-window {{
     border: 1px solid {surface};
     border-radius: {radius_sm}px;
     box-shadow: none;
-    min-height: 26px;
-    padding: 0 10px;
+    min-height: 28px;
+    padding: 0 12px;
+    font-size: 12px;
+    font-weight: 700;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
 .notif-action:hover {{
+    background: alpha({accent}, 0.20);
     border-color: {accent};
 }}
 
@@ -2018,16 +1996,17 @@ window.notif-window {{
     color: {accent};
 }}
 "#,
-        card_bg = hex_to_rgba(&p.bg, p.overlay_opacity.max(0.9)),
+        card_bg = hex_to_rgba(&p.bg_alt, p.overlay_opacity.max(0.94)),
         border = p.border,
         bg_alt = p.bg_alt,
         surface = p.surface,
         fg = p.fg,
         fg_muted = p.fg_muted,
         accent = p.accent,
+        accent2 = p.accent2,
         danger = p.danger,
-        radius = p.radius + 2,
-        radius_sm = (p.radius * 3 / 4).max(4),
+        radius = (p.radius + 4).max(14),
+        radius_sm = (p.radius * 3 / 4).max(6),
     )
 }
 
@@ -2063,102 +2042,168 @@ fn font_stack(font: &str) -> String {
     }
 }
 
-
-/// The Wi-Fi module's own layout (`ui::wifi_view`): status hero, action chips, network cards
-/// and detail tiles. Palette colours only; selection matches the regular list rows.
-fn wifi_css(theme: &NamedTheme) -> String {
+/// Unified design-system CSS for `ui::components` (`.ui-*`): framed hero cards, quick-action
+/// chips, sectioned cards, interactive rows, toggle switches, segmented gauges, signal bars,
+/// keycaps, and progressive-disclosure hints. Derived purely from the active `ThemePalette`.
+fn components_css(theme: &NamedTheme) -> String {
     let p = &theme.palette;
     let r = p.radius;
     format!(
         r#"
-/* ================= WI-FI ================= */
-.wifi-hero {{
-    background-color: {bg_alt};
-    border: 1px solid {surface};
-    border-radius: {r_tile}px;
-    margin: 0 4px;
-    transition: border-color 120ms ease;
-}}
+/* ================= SHARED UI COMPONENTS (ui::components) ================= */
 
-.wifi-hero.selected {{
-    border-color: {accent};
-}}
-
-.wifi-hero-top {{
-    padding: 18px 20px 16px 20px;
-}}
-
-.wifi-hero-mark {{
-    min-width: 64px;
-    min-height: 64px;
-    border-radius: {r_tile}px;
-    background-color: alpha({fg}, 0.06);
-}}
-
-.wifi-hero.on .wifi-hero-mark {{
-    background-color: alpha({accent}, 0.16);
-}}
-
-.wifi-hero-glyph {{
-    font-size: 30px;
-    color: {fg_muted};
-}}
-
-.wifi-hero-eyebrow {{
+/* Tactile physical keycaps */
+.ui-key {{
     font-size: 11px;
-    font-weight: 700;
-    color: {fg_muted};
-}}
-
-.wifi-hero-title {{
-    font-size: 21px;
     font-weight: 800;
+    font-feature-settings: "tnum";
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0 6px;
+    background-color: alpha({surface}, 0.85);
+    border: 1px solid alpha({fg}, 0.42);
+    border-bottom-width: 2px;
+    border-radius: 6px;
     color: {fg};
 }}
 
-.wifi-hero-sub {{
-    font-size: 13px;
-    color: {fg_muted};
+.ui-key.ui-key-primary {{
+    background-color: alpha({bg}, 0.22);
+    border-color: alpha({bg}, 0.45);
+    color: {bg};
 }}
 
-.wifi-hero-facts {{
-    border-top: 1px solid {surface};
-    padding: 11px 20px 13px 20px;
+/* Progressive-disclosure per-row key hints */
+.ui-hints {{
+    opacity: 0;
+    transition: opacity 120ms ease;
 }}
 
-.wifi-fact-key {{
+.ui-row.selected .ui-hints,
+.ui-hero.selected .ui-hints,
+.ui-hints.shown {{
+    opacity: 1;
+}}
+
+.ui-hint-text {{
     font-size: 11px;
     font-weight: 600;
     color: {fg_muted};
 }}
 
-.wifi-fact-value {{
-    font-size: 14px;
+/* Status badges & hardware spec pills */
+.ui-badge,
+.item-badge {{
+    background-color: {surface};
+    color: {fg};
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
     font-weight: 700;
     font-feature-settings: "tnum";
+}}
+
+.ui-badge.active,
+.item-badge.active {{
+    background-color: {success};
+    color: {bg};
+}}
+
+.ui-badge.accent,
+.item-badge.accent {{
+    background-color: alpha({accent2}, 0.18);
+    color: {accent2};
+}}
+
+.ui-badge.warning,
+.item-badge.warning {{
+    background-color: alpha({warning}, 0.22);
+    color: {warning};
+}}
+
+.ui-badge.danger,
+.item-badge.danger {{
+    background-color: alpha({danger}, 0.22);
+    color: {danger};
+}}
+
+.ui-pill {{
+    background-color: {surface};
+    color: {fg_muted};
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+}}
+
+.ui-pill.accent {{
+    background-color: alpha({accent2}, 0.16);
+    color: {accent2};
+}}
+
+.ui-pill.active {{
+    background-color: alpha({success}, 0.20);
+    color: {success};
+}}
+
+.ui-pill.warning {{
+    background-color: alpha({warning}, 0.20);
+    color: {warning};
+}}
+
+.ui-pill.danger {{
+    background-color: alpha({danger}, 0.20);
+    color: {danger};
+}}
+
+/* Live activity pulse & status dot */
+@keyframes ui-pulse {{
+    0%   {{ opacity: 1; }}
+    50%  {{ opacity: 0.22; }}
+    100% {{ opacity: 1; }}
+}}
+
+.ui-pulse {{
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: {accent};
+    animation: ui-pulse 1.1s ease-in-out infinite;
+}}
+
+.ui-pulse.active {{ background-color: {success}; }}
+.ui-pulse.warning {{ background-color: {warning}; }}
+.ui-pulse.danger {{ background-color: {danger}; }}
+
+.ui-dot {{
+    min-width: 7px;
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: {fg_muted};
+}}
+
+.ui-dot.active {{ background-color: {success}; }}
+.ui-dot.accent {{ background-color: {accent2}; }}
+.ui-dot.warning {{ background-color: {warning}; }}
+.ui-dot.danger {{ background-color: {danger}; }}
+
+/* In-flight background operation pill */
+.ui-pending {{
+    padding: 3px 10px;
+    border-radius: 999px;
+    background-color: alpha({accent}, 0.18);
+    border: 1px solid alpha({accent}, 0.45);
+}}
+
+.ui-pending-text {{
+    font-size: 11px;
+    font-weight: 700;
     color: {fg};
 }}
 
-/* Signal bars */
-.wifi-bar {{
-    background-color: alpha({fg}, 0.16);
-    border-radius: 2px;
-}}
-
-.wifi-bars.large .wifi-bar {{
-    border-radius: 3px;
-}}
-
-.wifi-bar.lit {{
-    background-color: {fg};
-}}
-
-.wifi-hero.on .wifi-bar.lit {{
-    background-color: {accent};
-}}
-
-/* Back to the parent page */
-.wifi-back {{
+/* Back-to-parent pill on sub-pages */
+.ui-back {{
     margin: 0 4px;
     padding: 5px 10px 5px 8px;
     border: 1px solid transparent;
@@ -2166,33 +2211,129 @@ fn wifi_css(theme: &NamedTheme) -> String {
     transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
-.wifi-back:hover {{
+.ui-back:hover {{
     background-color: {bg_alt};
     border-color: {surface};
 }}
 
-.wifi-back-arrow {{
+.ui-back-arrow {{
     font-size: 16px;
     color: {fg_muted};
 }}
 
-.wifi-back-text {{
+.ui-back-text {{
     font-size: 13px;
     font-weight: 700;
     color: {fg_muted};
 }}
 
-.wifi-back .wifi-key {{
+.ui-back:hover .ui-back-text,
+.ui-back:hover .ui-back-arrow {{
+    color: {fg};
+}}
+
+.ui-back .ui-key {{
     font-size: 10px;
     min-height: 18px;
 }}
 
-/* Quick actions */
-.wifi-chips {{
+/* Framed hero status card */
+.ui-hero {{
+    background-color: {bg_alt};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    margin: 0 4px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.ui-hero.selectable:hover {{
+    border-color: {border};
+}}
+
+.ui-hero.selected {{
+    background-color: alpha({accent}, 0.22);
+    border-color: {accent};
+}}
+
+.ui-hero-top {{
+    padding: 13px 16px;
+}}
+
+.ui-hero-mark {{
+    min-width: 52px;
+    min-height: 52px;
+    border-radius: 999px;
+    background-color: alpha({fg}, 0.08);
+    color: {fg_muted};
+}}
+
+.ui-hero-glyph {{
+    font-size: 24px;
+    color: inherit;
+}}
+
+.ui-hero.on .ui-hero-mark {{
+    background-color: alpha({accent}, 0.24);
+    color: {fg};
+}}
+
+.ui-hero.connected .ui-hero-mark {{
+    background-color: alpha({success}, 0.22);
+    color: {success};
+}}
+
+.ui-hero.warning .ui-hero-mark {{
+    background-color: alpha({warning}, 0.20);
+    color: {warning};
+}}
+
+.ui-hero.blocked .ui-hero-mark {{
+    background-color: alpha({danger}, 0.20);
+    color: {danger};
+}}
+
+.ui-hero-context {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {fg_muted};
+}}
+
+.ui-hero-title {{
+    font-size: 17px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.ui-hero-sub {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.ui-hero-facts {{
+    border-top: 1px solid alpha({surface}, 0.85);
+    padding: 9px 16px 11px 16px;
+}}
+
+.ui-fact-key {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.ui-fact-value {{
+    font-size: 13px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+/* Quick-action single-key shortcut chips */
+.ui-chips {{
     margin: 0 4px;
 }}
 
-.wifi-chip {{
+.ui-chip {{
     background-color: {bg_alt};
     border: 1px solid {surface};
     border-radius: {r_sm}px;
@@ -2200,175 +2341,504 @@ fn wifi_css(theme: &NamedTheme) -> String {
     transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
-.wifi-chip:hover {{
+.ui-chip:hover {{
+    background-color: alpha({surface}, 0.65);
     border-color: {border};
 }}
 
-.wifi-chip-icon {{
-    font-size: 17px;
-    color: {fg_muted};
+.ui-chip.scanning {{
+    border-color: {accent};
 }}
 
-.wifi-chip.on .wifi-chip-icon {{
-    color: {accent};
+.ui-chip .ui-key {{
+    min-width: 28px;
+    min-height: 28px;
+    font-size: 13px;
 }}
 
-.wifi-chip.danger .wifi-chip-icon {{
-    color: {danger};
-}}
-
-.wifi-chip-title {{
+.ui-chip-title {{
     font-size: 13px;
     font-weight: 700;
     color: {fg};
 }}
 
-.wifi-chip-sub {{
+.ui-chip-sub {{
     font-size: 11px;
     color: {fg_muted};
 }}
 
-/* Network cards */
-.wifi-card {{
+.ui-chip-icon {{
+    font-size: 17px;
+    color: {fg_muted};
+}}
+
+.ui-chip.on .ui-chip-icon,
+.ui-chip.accent .ui-chip-icon {{
+    color: {accent};
+}}
+
+.ui-chip.active .ui-chip-icon {{
+    color: {success};
+}}
+
+.ui-chip.warning .ui-chip-icon {{
+    color: {warning};
+}}
+
+.ui-chip.danger .ui-chip-icon {{
+    color: {danger};
+}}
+
+/* Framed empty / off-state panel */
+.ui-panel {{
+    background-color: {bg_alt};
+    margin: 4px 4px 2px 4px;
+    padding: 34px 24px;
+    border: 1px dashed {border};
+    border-radius: {r_tile}px;
+}}
+
+.ui-panel-glyph {{
+    font-size: 32px;
+    min-width: 56px;
+    min-height: 56px;
+    border-radius: 999px;
+    background-color: alpha({fg}, 0.07);
+    color: {fg_muted};
+}}
+
+.ui-panel-title {{
+    font-size: 16px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.ui-panel-sub {{
+    font-size: 13px;
+    color: {fg_muted};
+}}
+
+/* Pill tab strip (category / monitor switcher) */
+.ui-tabs {{
+    padding: 4px 4px 2px 4px;
+}}
+
+.ui-tab {{
+    background-color: transparent;
+    border: 1px solid {surface};
+    border-radius: 999px;
+    padding: 5px 12px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.ui-tab:hover {{
+    background-color: alpha({surface}, 0.60);
+    border-color: {border};
+}}
+
+.ui-tab.selected {{
+    background-color: alpha({accent}, 0.24);
+    border-color: {accent};
+}}
+
+.ui-tab-icon {{
+    font-size: 15px;
+    color: {fg_muted};
+}}
+
+.ui-tab.selected .ui-tab-icon {{
+    color: {accent};
+}}
+
+.ui-tab-name {{
+    font-size: 12px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.ui-tab-meta {{
+    font-size: 11px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+/* Sectioned framed cards */
+.ui-card {{
     background-color: {bg_alt};
     border: 1px solid {surface};
     border-radius: {r_tile}px;
     margin: 0 4px;
 }}
 
-.wifi-card-header {{
+.ui-card-header {{
     padding: 9px 16px 7px 16px;
     border-bottom: 1px solid alpha({surface}, 0.85);
 }}
 
-.wifi-card-title {{
+.ui-card-icon {{
+    font-size: 14px;
+    color: {accent2};
+}}
+
+.ui-card.active .ui-card-icon,
+.ui-card.connected .ui-card-icon {{
+    color: {success};
+}}
+
+.ui-card.warning .ui-card-icon {{
+    color: {warning};
+}}
+
+.ui-card.danger .ui-card-icon {{
+    color: {danger};
+}}
+
+.ui-card-title {{
     font-size: 12px;
     font-weight: 800;
     color: {fg_muted};
 }}
 
-.wifi-card-note {{
+.ui-card-note {{
     font-size: 11px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {accent};
+}}
+
+.ui-card-count {{
+    font-size: 11px;
+    font-weight: 700;
     font-feature-settings: "tnum";
     color: {fg_muted};
 }}
 
-.wifi-card-body {{
+.ui-card-body {{
     padding: 5px;
 }}
 
-.wifi-row {{
+.ui-card.compact .ui-card-body {{
+    padding: 5px;
+}}
+
+.ui-card-sep {{
+    background-color: alpha({surface}, 0.65);
+    min-height: 1px;
+    margin: 1px 12px;
+}}
+
+/* Interactive list, control & detail rows */
+.ui-row {{
     border: 1px solid transparent;
     border-radius: {r_sm}px;
     padding: 8px 12px;
     min-height: 36px;
-    transition: background-color 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
-.wifi-row:hover {{
+.ui-row.connected {{
+    padding: 10px 12px;
+}}
+
+.ui-row:hover {{
     background-color: alpha({fg}, 0.04);
 }}
 
-.wifi-row.selected {{
-    background-color: alpha({accent}, 0.34);
+/* Crisp full-perimeter accent selection without one-sided inset bars clipping rounded corners */
+.ui-row.selected {{
+    background-color: alpha({accent}, 0.24);
     border-color: {accent};
-    box-shadow: inset 3px 0 0 0 {accent2};
 }}
 
-.wifi-row-lead {{
-    min-width: 30px;
+.ui-row.log-row {{
+    padding: 2px 10px;
+    min-height: 0;
+    border-radius: 4px;
 }}
 
-.wifi-row-glyph {{
+.ui-row.log-row .ui-row-title {{
+    font-family: monospace;
+    font-size: 12px;
+    font-weight: 400;
+}}
+
+.ui-row-lead,
+.ui-detail-icon {{
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 999px;
     font-size: 18px;
+    background-color: alpha({accent}, 0.22);
     color: {fg};
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
-.wifi-row-glyph.on {{
+.ui-row-lead.active,
+.ui-row-lead.connected {{
+    background-color: alpha({success}, 0.22);
     color: {success};
 }}
 
-.wifi-row-title {{
+.ui-row-lead.connected {{
+    min-width: 40px;
+    min-height: 40px;
+    font-size: 20px;
+}}
+
+.ui-row-lead.warning {{
+    background-color: alpha({warning}, 0.22);
+    color: {warning};
+}}
+
+.ui-row-lead.danger {{
+    background-color: alpha({danger}, 0.22);
+    color: {danger};
+}}
+
+.ui-row-lead.nearby {{
+    background-color: transparent;
+    border: 1px dashed {border};
+    color: {fg_muted};
+}}
+
+.ui-row.selected .ui-row-lead.nearby {{
+    border-style: solid;
+    border-color: {accent};
+    background-color: alpha({accent}, 0.22);
+    color: {fg};
+}}
+
+.ui-row-title {{
     font-size: 14px;
     font-weight: 700;
     color: {fg};
 }}
 
-.wifi-row.away .wifi-row-title {{
+.ui-row.connected .ui-row-title {{
+    font-size: 15px;
+    font-weight: 800;
+}}
+
+.ui-row.away .ui-row-title {{
     color: {fg_muted};
 }}
 
-.wifi-row-lock {{
+.ui-row.anonymous .ui-row-title {{
+    color: {fg_muted};
+    font-style: italic;
+}}
+
+.ui-row-lock {{
     font-size: 11px;
     color: {fg_muted};
 }}
 
-.wifi-row-sub {{
+.ui-row-sub {{
     font-size: 12px;
     color: {fg_muted};
 }}
 
-/* Keycaps: on shortcut buttons and in the highlighted item's key hints */
-.wifi-key {{
+/* Toggle switch & value pill on control rows */
+.ui-switch-state {{
     font-size: 12px;
-    font-weight: 800;
-    min-width: 22px;
-    min-height: 22px;
-    padding: 0 5px;
-    border: 1px solid alpha({fg}, 0.48);
-    border-bottom-width: 2px;
-    border-radius: 6px;
+    font-weight: 700;
+    color: {fg_muted};
+}}
+
+.ui-switch-state.on {{
     color: {fg};
 }}
 
-.wifi-chip .wifi-key {{
-    min-width: 28px;
-    min-height: 28px;
-    font-size: 14px;
+.ui-switch-state.danger {{
+    color: {danger};
 }}
 
-/* The keys acting on an item: only on the highlighted one */
-.wifi-hints {{
-    opacity: 0;
-    transition: opacity 120ms ease;
+.ui-switch-track {{
+    min-width: 40px;
+    min-height: 22px;
+    padding: 0 3px;
+    border-radius: 999px;
+    background-color: alpha({fg}, 0.16);
+    transition: background-color 160ms ease;
 }}
 
-.wifi-row.selected .wifi-hints,
-.wifi-hero.selected .wifi-hints {{
-    opacity: 1;
+.ui-switch-track.on {{
+    background-color: {accent};
 }}
 
-.wifi-hint-text {{
+.ui-switch-track.on.danger {{
+    background-color: {danger};
+}}
+
+.ui-switch-knob {{
+    min-width: 16px;
+    min-height: 16px;
+    border-radius: 999px;
+    background-color: {fg_muted};
+    transition: margin-left 160ms ease;
+}}
+
+.ui-switch-track.on .ui-switch-knob {{
+    margin-left: 18px;
+    background-color: {bg};
+}}
+
+.ui-value-pill {{
+    font-size: 12px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg};
+    background-color: alpha({fg}, 0.08);
+    border: 1px solid alpha({surface}, 0.9);
+    border-radius: {r_sm}px;
+    padding: 3px 10px;
+}}
+
+/* Inline progress bar */
+.ui-bar-track {{
+    background-color: alpha({fg}, 0.10);
+    border: 1px solid alpha({surface}, 0.9);
+    border-radius: 999px;
+    min-height: 6px;
+}}
+
+.ui-bar-fill {{
+    background-color: {accent};
+    border-radius: 999px;
+    min-height: 6px;
+}}
+
+.ui-bar-fill.active {{ background-color: {success}; }}
+.ui-bar-fill.accent {{ background-color: {accent2}; }}
+.ui-bar-fill.warning {{ background-color: {warning}; }}
+.ui-bar-fill.danger {{ background-color: {danger}; }}
+
+/* Segmented 5-cell battery gauge */
+.ui-gauge {{
+    padding: 3px 8px;
+    border-radius: {r_sm}px;
+    background-color: alpha({fg}, 0.06);
+}}
+
+.ui-gauge-cell {{
+    min-width: 6px;
+    min-height: 13px;
+    border-radius: 2px;
+    background-color: alpha({fg}, 0.18);
+}}
+
+.ui-gauge-cell.lit {{
+    background-color: {success};
+}}
+
+.ui-gauge.warn .ui-gauge-cell.lit {{
+    background-color: {warning};
+}}
+
+.ui-gauge.low .ui-gauge-cell.lit {{
+    background-color: {danger};
+}}
+
+.ui-gauge-pct {{
+    font-size: 12px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.ui-gauge.warn .ui-gauge-pct {{
+    color: {warning};
+}}
+
+.ui-gauge.low .ui-gauge-pct {{
+    color: {danger};
+}}
+
+/* Compact cached battery pill */
+.ui-bat-pill {{
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: alpha({fg}, 0.07);
+}}
+
+.ui-bat-pill-icon {{
+    font-size: 13px;
+    color: {fg_muted};
+}}
+
+.ui-bat-pill-text {{
     font-size: 11px;
-    font-weight: 600;
+    font-weight: 700;
+    font-feature-settings: "tnum";
     color: {fg_muted};
 }}
 
-/* Network details: one `key  value` line each */
-.wifi-detail {{
-    min-height: 26px;
-    padding: 6px 12px;
+.ui-bat-pill.warn .ui-bat-pill-icon,
+.ui-bat-pill.warn .ui-bat-pill-text {{
+    color: {warning};
 }}
 
-.wifi-detail-icon {{
-    font-size: 15px;
-    min-width: 30px;
-    color: {fg_muted};
+.ui-bat-pill.low .ui-bat-pill-icon,
+.ui-bat-pill.low .ui-bat-pill-text {{
+    color: {danger};
 }}
 
-.wifi-detail-key {{
+/* Rising signal / RSSI bars */
+.ui-bars {{
+    padding: 0 2px;
+}}
+
+.ui-bar {{
+    background-color: alpha({fg}, 0.22);
+    border-radius: 2px;
+}}
+
+.ui-bar.lit {{
+    background-color: {fg};
+}}
+
+.ui-bars.active .ui-bar.lit {{
+    background-color: {success};
+}}
+
+.ui-bars.accent .ui-bar.lit {{
+    background-color: {accent2};
+}}
+
+.ui-bars.warning .ui-bar.lit {{
+    background-color: {warning};
+}}
+
+.ui-bars.danger .ui-bar.lit {{
+    background-color: {danger};
+}}
+
+/* Key/value detail rows */
+.ui-detail {{
+    min-height: 36px;
+    padding: 8px 12px;
+}}
+
+.ui-detail-icon {{
+    font-size: 16px;
+    color: {fg};
+}}
+
+.ui-detail-key {{
     font-size: 12px;
     font-weight: 600;
     color: {fg_muted};
 }}
 
-.wifi-detail-value {{
+.ui-detail-value {{
     font-size: 13px;
     font-weight: 700;
     font-feature-settings: "tnum";
     color: {fg};
 }}
 "#,
+        bg = p.bg,
         bg_alt = p.bg_alt,
         surface = p.surface,
         border = p.border,
@@ -2377,11 +2847,13 @@ fn wifi_css(theme: &NamedTheme) -> String {
         accent = p.accent,
         accent2 = p.accent2,
         success = p.success,
+        warning = p.warning,
         danger = p.danger,
         r_sm = (r * 3 / 4).max(6),
         r_tile = (r + 4).max(14),
     )
 }
+
 #[cfg(test)]
 mod font_tests {
     use super::font_stack;
@@ -2398,4 +2870,39 @@ mod font_tests {
         );
         assert_eq!(font_stack("Inter"), "\"Inter\"");
     }
+}
+
+#[cfg(test)]
+mod pywal_tests {
+    use super::pywal_palette;
+
+    #[test]
+    fn maps_pywal_colors_json() {
+        let raw = r##"{
+            "wallpaper": "/tmp/w.png",
+            "special": { "background": "#101010", "foreground": "#F0F0F0", "cursor": "#f0f0f0" },
+            "colors": {
+                "color0": "#101010", "color1": "#aa3333", "color2": "#33aa33",
+                "color3": "#aaaa33", "color4": "#3333aa", "color5": "#aa33aa",
+                "color6": "#33aaaa", "color7": "#cccccc", "color8": "#555555",
+                "color15": "#f0f0f0"
+            }
+        }"##;
+        let p = pywal_palette(raw).unwrap();
+        assert_eq!(p.bg, "#101010");
+        assert_eq!(p.fg, "#f0f0f0");
+        assert_eq!(p.accent, "#3333aa");
+        assert_eq!(p.accent2, "#33aaaa");
+        assert_eq!(p.danger, "#aa3333");
+        assert_eq!(p.success, "#33aa33");
+        assert_eq!(p.warning, "#aaaa33");
+        assert_eq!(p.bg_alt, "#0c0c0c");
+    }
+
+    #[test]
+    fn rejects_unusable_input() {
+        assert!(pywal_palette("not json").is_none());
+        assert!(pywal_palette("{}").is_none());
+    }
+
 }

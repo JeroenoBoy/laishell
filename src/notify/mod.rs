@@ -535,17 +535,24 @@ impl NotificationDaemon {
     }
 
     fn build_card(&self, n: &Notification, cfg: &NotificationsConfig) -> gtk4::Box {
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         card.add_css_class("notif-card");
         if n.urgency == Urgency::Critical {
             card.add_css_class("notif-critical");
         }
         card.set_size_request(cfg.width.max(200), -1);
 
+        // Header zone: app chip, app name, time, close.
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        header.add_css_class("notif-header");
+        let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        chip.add_css_class("notif-app-chip");
+        chip.set_halign(gtk4::Align::Center);
+        chip.set_valign(gtk4::Align::Center);
         let app_icon = icon_widget(n.icon_name().as_deref(), &n.app_icon, 16);
         app_icon.add_css_class("notif-app-icon");
-        header.append(&app_icon);
+        chip.append(&app_icon);
+        header.append(&chip);
         let app = gtk4::Label::new(Some(&n.app_label()));
         app.add_css_class("notif-app");
         app.set_xalign(0.0);
@@ -565,6 +572,9 @@ impl NotificationDaemon {
         header.append(&close);
         card.append(&header);
 
+        // Body zone: image + text, then the action row.
+        let body_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        body_wrap.add_css_class("notif-body-wrap");
         let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         if cfg.show_images {
             if let Some(img) = image_widget(n.image.as_ref()) {
@@ -600,7 +610,7 @@ impl NotificationDaemon {
             text.append(&body);
         }
         content.append(&text);
-        card.append(&content);
+        body_wrap.append(&content);
 
         let buttons: Vec<(String, String)> = n.buttons().cloned().collect();
         if !buttons.is_empty() {
@@ -614,8 +624,9 @@ impl NotificationDaemon {
                 b.connect_clicked(move |_| store::invoke(id, &key));
                 row.append(&b);
             }
-            card.append(&row);
+            body_wrap.append(&row);
         }
+        card.append(&body_wrap);
 
         // Clicking the card runs the default action, or just dismisses it.
         let click = gtk4::GestureClick::new();

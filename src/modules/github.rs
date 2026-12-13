@@ -15,6 +15,9 @@ use crate::modules::{
 };
 use crate::system::github::{self, ago, Item, Kind};
 use crate::system::spawn_detached;
+use crate::ui::components::{
+    back_item, bit, chip_item, detail_item, format_facts, format_keys, hero_item, panel_item,
+};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -84,6 +87,8 @@ pub struct GithubModule {
     /// Repositories hidden with `d` (loaded from the cache on first use).
     hidden: Mutex<Option<Vec<String>>>,
     shared: Arc<Shared>,
+    /// Header items (back pill, hero card, chips) of the page `items` last built.
+    header: Mutex<Vec<ModuleItem>>,
 }
 
 impl Default for GithubModule {
@@ -190,6 +195,10 @@ fn list_row(item: &Item, kind: Kind, tab: &str, reason: &str) -> ModuleItem {
         item.author.login,
         labels.join(" ")
     ))
+    .with_meta(
+        "keys",
+        format_keys(&[("↵", "inspect"), ("Space", "open"), ("d", "hide repo")]),
+    )
     .with_meta("tab", tab)
     .with_meta(
         "tab_icon",
@@ -309,7 +318,12 @@ impl GithubModule {
             showing_hidden: std::sync::atomic::AtomicBool::new(false),
             hidden: Mutex::new(None),
             shared: Arc::new(Shared::default()),
+            header: Mutex::new(Vec::new()),
         }
+    }
+
+    fn set_header(&self, header: Vec<ModuleItem>) {
+        *self.header.lock().unwrap_or_else(|e| e.into_inner()) = header;
     }
 
     fn target(&self) -> Option<Target> {
@@ -419,6 +433,7 @@ impl GithubModule {
         let Ok(lists) = self.shared.lists.lock() else {
             return Vec::new();
         };
+        let mut counts = Counts::default();
         let mut items = Vec::new();
         for (kind, tab, sections) in [
             (Kind::Pr, TAB_PRS, &lists.prs),
@@ -456,6 +471,15 @@ impl GithubModule {
             let (rows, too_old, hidden_count) = collect_rows(sections, &hidden, max_age);
             for (item, reason) in &rows {
                 items.push(list_row(item, kind, tab, reason));
+                counts.repos.insert(item.repository.name_with_owner.clone());
+                match kind {
+                    Kind::Pr => {
+                        counts.prs += 1;
+                        counts.drafts += usize::from(item.is_draft);
+                        counts.reviews += usize::from(*reason == "Review requested");
+                    }
+                    Kind::Issue => counts.issues += 1,
+                }
             }
 
             if rows.is_empty() && !lists.loading && sections.iter().all(|(_, r)| r.is_ok()) {
@@ -500,11 +524,41 @@ impl GithubModule {
                 ));
             }
         }
+        let failed = lists
+            .prs
+            .iter()
+            .chain(lists.issues.iter())
+            .any(|(_, r)| r.is_err());
+        let header = lists_header(&counts, lists.loading, failed, lists.loaded_at, self.shared.me.lock().ok().and_then(|m| m.clone()));
+        drop(lists);
+        self.set_header(header);
         items
     }
 
     /// The hidden repositories, each to show again with Enter.
     fn hidden_items(&self, cfg: &GithubConfig) -> Vec<ModuleItem> {
+        let runtime_count = self.runtime_hidden().len();
+        let config_count = cfg.hidden_repos.len();
+        self.set_header(vec![
+            back_item("GitHub"),
+            hero_item(
+                "__hero",
+                "Hidden repositories",
+                "Enter or d shows a repository again",
+                "󰘓",
+            )
+            .with_meta("eyebrow", "GitHub · Hidden")
+            .with_meta("on", "1")
+            .with_meta(
+                "facts",
+                format_facts(&[
+                    ("Hidden here", &runtime_count.to_string()),
+                    ("In config", &config_count.to_string()),
+                    ("Total", &(runtime_count + config_count).to_string()),
+                    ("Status", if runtime_count + config_count == 0 { "None hidden" } else { "Filtering" }),
+                ]),
+            ),
+        ]);
         let runtime = self.runtime_hidden();
         let mut items: Vec<ModuleItem> = runtime
             .iter()
@@ -513,6 +567,7 @@ impl GithubModule {
                     .with_subtitle("Enter or d shows it again")
                     .with_icon("󰘓")
                     .with_section("Hidden here")
+                    .with_meta("keys", format_keys(&[("↵", "show again"), ("d", "show again")]))
                     .with_meta("unhide", r.clone())
             })
             .collect();
@@ -571,11 +626,30 @@ impl GithubModule {
         let v = match detail {
             Some(Detail::Ready(v)) => v,
             Some(Detail::Failed(e)) => {
+                self.set_header(vec![
+                    back_item("GitHub"),
+                    panel_item("__panel", "Could not load this page", e.clone(), "󰅚")
+                        .with_meta("keys", format_keys(&[("r", "try again")])),
+                    refresh_chip(),
+                ]);
                 return vec![ModuleItem::new("failed", e.clone())
                     .with_subtitle("r tries again · Esc goes back")
                     .with_icon("󰅚")]
             }
             _ => {
+                self.set_header(vec![
+                    back_item("GitHub"),
+                    hero_item(
+                        "__hero",
+                        format!("{}#{}", target.repo, target.number),
+                        "Loading from GitHub…",
+                        if target.kind == Kind::Pr { PR_ICON } else { ISSUE_ICON },
+                    )
+                    .with_meta("eyebrow", "GitHub · Loading")
+                    .with_meta("scanning", "1")
+                    .with_meta("on", "1"),
+                    refresh_chip(),
+                ]);
                 return vec![ModuleItem::new("loading", "Loading…")
                     .with_subtitle(format!("{}#{}", target.repo, target.number))
                     .with_icon("󰔟")]
@@ -589,13 +663,15 @@ impl GithubModule {
         let mine = me.as_deref() == Some(author.as_str());
         let draft = v["isDraft"].as_bool().unwrap_or(false);
 
+        let check_list = if is_pr {
+            checks(&v["statusCheckRollup"])
+        } else {
+            Vec::new()
+        };
+        let (checks_label, checks_failed) = checks_summary(&check_list);
         let sec = if is_pr { "Pull request" } else { "Issue" };
         let info = |id: &str, key: &str, value: String, icon: &str| {
-            ModuleItem::new(id, value.clone())
-                .with_subtitle(key)
-                .with_icon(icon)
-                .with_section(sec)
-                .with_meta("copy", value)
+            detail_item(id, key, value.clone(), icon, sec).with_meta("copy", value)
         };
         let (state_label, state_style) = match (state, draft) {
             ("OPEN", true) => ("Draft", BadgeStyle::Normal),
@@ -680,7 +756,7 @@ impl GithubModule {
         }
 
         if is_pr {
-            let list = checks(&v["statusCheckRollup"]);
+            let list = check_list;
             let failed = list.iter().filter(|c| c.1 == "Failed").count();
             let heading = if list.is_empty() {
                 String::new()
@@ -737,6 +813,7 @@ impl GithubModule {
                 .with_subtitle(sub)
                 .with_icon(icon)
                 .with_section("Actions")
+                .with_meta("keys", format_keys(&[("↵", "run")]))
                 .with_meta("url", url.clone())
         };
         items.push(act("open", "Open in browser", &url, "󰖟"));
@@ -775,7 +852,122 @@ impl GithubModule {
                 act("reopen", "Reopen", "Asks first", "󰑐")
             });
         }
+        let review = review_decision(str_at(v, &["reviewDecision"]));
+        let conflicts = is_pr && str_at(v, &["mergeable"]) == "CONFLICTING";
+        let problem = checks_failed
+            || conflicts
+            || review.is_some_and(|(_, s)| s == BadgeStyle::Danger);
+        let comment_count = v["comments"].as_array().map_or(0, Vec::len);
+        let branch = if is_pr {
+            format!(
+                "{} → {}",
+                str_at(v, &["headRefName"]),
+                str_at(v, &["baseRefName"])
+            )
+        } else {
+            format!("{comment_count} comments")
+        };
+        let (last_key, last_val) = if is_pr {
+            ("Branch", branch)
+        } else {
+            ("Comments", branch)
+        };
+        let mut sub = vec![
+            format!("{}#{}", target.repo, target.number),
+            format!("opened {}", ago(str_at(v, &["createdAt"]))),
+            format!("updated {}", ago(str_at(v, &["updatedAt"]))),
+        ];
+        if let Some((label, _)) = review {
+            sub.push(label.to_string());
+        }
+        let mut header = vec![
+            back_item("GitHub"),
+            hero_item(
+                "__hero",
+                str_at(v, &["title"]).to_string(),
+                sub.join(" · "),
+                if is_pr { PR_ICON } else { ISSUE_ICON },
+            )
+            .with_meta("eyebrow", format!("{sec} · {state_label}"))
+            .with_meta("on", bit(open))
+            .with_meta("connected", bit(open && !problem && !draft))
+            .with_meta("tone", if problem { "warning" } else { "" })
+            .with_meta(
+                "facts",
+                format_facts(&[
+                    ("Status", state_label),
+                    (if is_pr { "Checks" } else { "Labels" }, &if is_pr { checks_label.clone() } else { labels.len().to_string() }),
+                    ("Author", &author),
+                    (last_key, &last_val),
+                ]),
+            )
+            .with_badge(state_label, state_style),
+            chip_item("__k:open", 'o', "Open", "In your browser", ICON_BROWSER, false)
+                .with_meta("url", url.clone()),
+            chip_item("__k:comment", 'c', "Comment", "Write a reply", ICON_COMMENT, false),
+        ];
+        if is_pr && open && !mine {
+            header.push(chip_item("__k:approve", 'a', "Approve", "Submit a review", ICON_CHECK, false));
+        }
+        if state != "MERGED" {
+            header.push(
+                chip_item(
+                    if open { "__k:close" } else { "__k:reopen" },
+                    'x',
+                    if open { "Close" } else { "Reopen" },
+                    "Asks first",
+                    if open { ICON_CLOSE } else { "󰑐" },
+                    false,
+                )
+                .with_meta("tone", if open { "danger" } else { "" }),
+            );
+        }
+        header.push(refresh_chip());
+        self.set_header(header);
         items
+    }
+
+    /// A header chip: `r` refresh, `s` jump, and on a detail page `o` `c` `a` `x`.
+    fn chip(&self, kind: &str, url: &str, ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        if kind == "refresh" {
+            match self.target() {
+                Some(t) => self.fetch_detail(t),
+                None => self.fetch_lists(ctx.config, true),
+            }
+            return ModuleOutcome::Refresh(Some("Fetching from GitHub…".to_string()));
+        }
+        if kind == "jump" {
+            return ModuleOutcome::Prompt {
+                prompt: "Open (owner/repo#12 or a GitHub link):".to_string(),
+                secret: false,
+                context_id: "jump".to_string(),
+            };
+        }
+        let Some(target) = self.target() else {
+            return ModuleOutcome::Stay(None);
+        };
+        match kind {
+            "open" => open_url(url),
+            "comment" => ModuleOutcome::Prompt {
+                prompt: format!("Comment on {}#{}:", target.repo, target.number),
+                secret: false,
+                context_id: "comment".to_string(),
+            },
+            "approve" => ModuleOutcome::Confirm {
+                prompt: format!("Approve {}#{}? [y/N]", target.repo, target.number),
+                action_id: "approve".to_string(),
+            },
+            "close" | "reopen" => ModuleOutcome::Confirm {
+                prompt: format!(
+                    "{} {}#{}? [y/N]",
+                    if kind == "close" { "Close" } else { "Reopen" },
+                    target.repo,
+                    target.number
+                ),
+                action_id: kind.to_string(),
+            },
+            _ => ModuleOutcome::Stay(None),
+        }
     }
 
     /// Runs a `gh` write action on a worker thread, then refreshes the open page.
@@ -806,6 +998,141 @@ impl GithubModule {
             shared.bump();
         });
         ModuleOutcome::Stay(Some(format!("{what}…")))
+    }
+}
+
+const ICON_GITHUB: &str = "\u{f09b}";
+const ICON_REFRESH: &str = "󰑓";
+const ICON_BROWSER: &str = "󰖟";
+const ICON_COMMENT: &str = "󰆉";
+const ICON_CHECK: &str = "󰄬";
+const ICON_CLOSE: &str = "󰅙";
+const ICON_JUMP: &str = "󰍉";
+
+/// Tallies for the list page's hero card.
+#[derive(Default)]
+struct Counts {
+    prs: usize,
+    issues: usize,
+    reviews: usize,
+    drafts: usize,
+    repos: std::collections::BTreeSet<String>,
+}
+
+fn since(t: Instant) -> String {
+    match t.elapsed().as_secs() {
+        0..=9 => "just now".to_string(),
+        s @ 10..=59 => format!("{s}s ago"),
+        s @ 60..=3599 => format!("{}m ago", s / 60),
+        s => format!("{}h ago", s / 3600),
+    }
+}
+
+fn refresh_chip() -> ModuleItem {
+    chip_item(
+        "__k:refresh",
+        'r',
+        "Refresh",
+        "Fetch from GitHub again",
+        ICON_REFRESH,
+        false,
+    )
+}
+
+/// Hero card (inbox summary) and chips for the pull request / issue lists.
+fn lists_header(
+    counts: &Counts,
+    loading: bool,
+    failed: bool,
+    loaded_at: Option<Instant>,
+    me: Option<String>,
+) -> Vec<ModuleItem> {
+    let status = if loading {
+        "Syncing…".to_string()
+    } else if failed {
+        "Error".to_string()
+    } else if let Some(t) = loaded_at {
+        format!("Synced {}", since(t))
+    } else {
+        "Not loaded".to_string()
+    };
+    let (badge, style) = if loading {
+        ("Syncing…".to_string(), BadgeStyle::Accent)
+    } else if failed {
+        ("Error".to_string(), BadgeStyle::Warning)
+    } else if counts.reviews > 0 {
+        (format!("{} to review", counts.reviews), BadgeStyle::Accent)
+    } else {
+        ("Up to date".to_string(), BadgeStyle::Active)
+    };
+    let sub = if counts.prs + counts.issues == 0 {
+        if loading {
+            "Asking GitHub through the gh CLI…".to_string()
+        } else {
+            "Nothing open · add repositories to watch under github.repos".to_string()
+        }
+    } else {
+        let mut parts = Vec::new();
+        if counts.reviews > 0 {
+            parts.push(format!("{} awaiting your review", counts.reviews));
+        }
+        if counts.drafts > 0 {
+            parts.push(format!("{} drafts", counts.drafts));
+        }
+        parts.push("Tab switches pull requests / issues".to_string());
+        parts.join(" · ")
+    };
+    let hero = hero_item(
+        "__hero",
+        me.map_or_else(|| "GitHub".to_string(), |m| format!("@{m}")),
+        sub,
+        ICON_GITHUB,
+    )
+    .with_meta(
+        "eyebrow",
+        if loading { "GitHub · Syncing" } else { "GitHub" },
+    )
+    .with_meta("on", "1")
+    .with_meta("scanning", if loading { "1" } else { "0" })
+    .with_meta("tone", if failed { "warning" } else { "" })
+    .with_meta(
+        "facts",
+        format_facts(&[
+            ("PRs", &counts.prs.to_string()),
+            ("Issues", &counts.issues.to_string()),
+            ("Repos", &counts.repos.len().to_string()),
+            ("Status", &status),
+        ]),
+    )
+    .with_badge(badge, style);
+
+    vec![
+        hero,
+        refresh_chip(),
+        chip_item(
+            "__k:jump",
+            's',
+            "Jump to",
+            "owner/repo#12 or a link",
+            ICON_JUMP,
+            false,
+        ),
+    ]
+}
+
+/// Short summary of a pull request's checks, and whether any failed.
+fn checks_summary(list: &[(String, &'static str, BadgeStyle)]) -> (String, bool) {
+    if list.is_empty() {
+        return ("None".to_string(), false);
+    }
+    let failed = list.iter().filter(|c| c.1 == "Failed").count();
+    let running = list.iter().filter(|c| c.1 == "Running").count();
+    if failed > 0 {
+        (format!("{failed} failed"), true)
+    } else if running > 0 {
+        (format!("{running} running"), false)
+    } else {
+        (format!("{} passed", list.len()), false)
     }
 }
 
@@ -887,12 +1214,18 @@ impl CommandModule for GithubModule {
         (!n.is_empty()).then(|| n.remove(0))
     }
 
+    fn header_items(&self) -> Vec<ModuleItem> {
+        self.header.lock().map(|h| h.clone()).unwrap_or_default()
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.target().is_some() {
             vec![
                 ("j/k", "move"),
                 ("Enter", "run / copy"),
                 ("Space", "browser"),
+                ("o", "open"),
+                ("c", "comment"),
                 ("r", "reload"),
                 ("Esc", "back"),
             ]
@@ -903,6 +1236,7 @@ impl CommandModule for GithubModule {
                 ("Enter", "open"),
                 ("Space", "browser"),
                 ("d", "hide repo"),
+                ("s", "jump to"),
                 ("r", "refresh"),
                 ("Esc", "back"),
             ]
@@ -939,6 +1273,13 @@ impl CommandModule for GithubModule {
             return ModuleOutcome::Stay(None);
         };
         let url = item.meta.get("url").cloned().unwrap_or_default();
+
+        // Header chips (single keys above the list) arrive as `Select` on a `__k:` item.
+        if action == ItemAction::Select {
+            if let Some(kind) = item.id.strip_prefix("__k:") {
+                return self.chip(kind, &url, ctx);
+            }
+        }
 
         if self.target().is_none() && self.showing_hidden.load(Ordering::SeqCst) {
             let Some(repo) = item.meta.get("unhide") else {
@@ -1034,6 +1375,23 @@ impl CommandModule for GithubModule {
         input: &str,
         _ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome {
+        if context_id == "jump" {
+            let input = input.trim();
+            return match github::parse_ref(input) {
+                Some((repo, number)) => self.open_target(Target {
+                    kind: if input.contains("/issues/") {
+                        Kind::Issue
+                    } else {
+                        Kind::Pr
+                    },
+                    repo,
+                    number,
+                }),
+                None => ModuleOutcome::Error(format!(
+                    "Expected owner/repo#12 or a GitHub link (got `{input}`)"
+                )),
+            };
+        }
         let (Some(target), "comment") = (self.target(), context_id) else {
             return ModuleOutcome::Stay(None);
         };

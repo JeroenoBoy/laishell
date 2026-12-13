@@ -10,6 +10,9 @@ use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
 use crate::system::docker::{self, ComposeProject, Container, LogStream, PruneKind};
+use crate::ui::components::{
+    back_item, bit, chip_item, detail_item, format_facts, format_keys, hero_item, panel_item,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -88,6 +91,8 @@ pub struct DockerModule {
     /// Log view frozen with `t` (the stream keeps collecting, the list stops moving).
     paused: AtomicBool,
     jobs: Arc<Jobs>,
+    /// Header items (back pill, hero card, chips, panel) of the page `items` last built.
+    header: Mutex<Vec<ModuleItem>>,
 }
 
 impl Default for DockerModule {
@@ -103,6 +108,7 @@ impl DockerModule {
             logs: Mutex::new(None),
             paused: AtomicBool::new(false),
             jobs: Arc::new(Jobs::default()),
+            header: Mutex::new(Vec::new()),
         }
     }
 
@@ -112,6 +118,68 @@ impl DockerModule {
             .ok()
             .and_then(|s| s.last().cloned())
             .unwrap_or(View::Overview)
+    }
+
+    /// Title of the page `Esc` returns to (for the back pill).
+    fn parent_title(&self) -> String {
+        let Ok(s) = self.stack.lock() else {
+            return "Docker".to_string();
+        };
+        match s.len().checked_sub(2).and_then(|i| s.get(i)) {
+            Some(View::Overview) | None => "Docker".to_string(),
+            Some(v) => v.crumb(),
+        }
+    }
+
+    /// A header chip (`r`, `n`, `s`, `R`, `o`, `x`…): see the `__k:` items in the page builders.
+    fn chip(&self, kind: &str, item: &ModuleItem, ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        let view = self.view();
+        let meta = |k: &str| item.meta.get(k).cloned().unwrap_or_default();
+        match kind {
+            "refresh" => ModuleOutcome::Refresh(Some("Refreshed".to_string())),
+            "new" => ModuleOutcome::Prompt {
+                prompt: "docker run -d".to_string(),
+                secret: false,
+                context_id: "run".to_string(),
+            },
+            "pull" => ModuleOutcome::Prompt {
+                prompt: "docker pull".to_string(),
+                secret: false,
+                context_id: "pull".to_string(),
+            },
+            "cleanup" => {
+                self.push(View::Cleanup);
+                ModuleOutcome::Refresh(None)
+            }
+            // Log view
+            "pause" => self.activate(None, ItemAction::Toggle, ctx),
+            "terminal" => self.activate(None, ItemAction::Increment, ctx),
+            "refollow" => self.activate(None, ItemAction::Refresh, ctx),
+            // Container / project detail
+            "toggle" | "restart" | "logs" | "remove" => {
+                if let Some(project) = item.meta.get("project") {
+                    let proj = ModuleItem::new(format!("proj:{project}"), project.clone())
+                        .with_meta("project", project.clone());
+                    return match kind {
+                        "toggle" => self.toggle_project(project),
+                        "restart" => self.project_job(project.clone(), &["restart"]),
+                        "logs" => self.open_logs(&proj),
+                        _ => self.confirm_remove(&proj),
+                    };
+                }
+                let ctr = ModuleItem::new(format!("ctr:{}", meta("id")), meta("name"))
+                    .with_meta("id", meta("id"))
+                    .with_meta("name", meta("name"))
+                    .with_meta("state", meta("state"));
+                match (kind, &view) {
+                    ("toggle", _) => self.toggle_container(&ctr),
+                    ("restart", _) => self.container_job("restart", meta("id"), meta("name")),
+                    ("logs", _) => self.open_logs(&ctr),
+                    _ => self.confirm_remove(&ctr),
+                }
+            }
+            _ => ModuleOutcome::Stay(None),
+        }
     }
 
     fn push(&self, v: View) {
@@ -361,6 +429,16 @@ fn container_item(c: &Container, section: &str, in_project: bool) -> ModuleItem 
             c.compose_project().unwrap_or_default(),
             c.short_id()
         ))
+        .with_meta(
+            "keys",
+            format_keys(&[
+                ("↵", "open"),
+                ("t", "start/stop"),
+                ("l", "logs"),
+                ("h", "restart"),
+                ("d", "remove"),
+            ]),
+        )
         .with_meta("id", c.id.clone())
         .with_meta("name", c.name.clone())
         .with_meta("state", c.state.clone())
@@ -390,6 +468,16 @@ fn project_item(p: &ComposeProject, section: &str) -> ModuleItem {
             p.name,
             p.working_dir.as_deref().unwrap_or_default()
         ))
+        .with_meta(
+            "keys",
+            format_keys(&[
+                ("↵", "open"),
+                ("t", "start/stop"),
+                ("l", "logs"),
+                ("h", "restart"),
+                ("d", "down"),
+            ]),
+        )
         .with_meta("project", p.name.clone())
         .with_meta("running", running.to_string())
 }
@@ -403,18 +491,37 @@ fn tilde(path: &str) -> String {
     }
 }
 
+/// A page: header items (back pill, hero card, chips, panel) and the list rows below them.
+type Page = (Vec<ModuleItem>, Vec<ModuleItem>);
+
+const ICON_DOCKER: &str = "󰡨";
+const ICON_CONTAINER: &str = "󰆧";
+const ICON_STOPPED: &str = "󰆦";
+const ICON_IMAGE: &str = "󰋩";
+const ICON_VOLUME: &str = "󰋊";
+const ICON_NETWORK: &str = "󰛳";
+const ICON_REFRESH: &str = "󰑓";
+const ICON_LOGS: &str = "󰦪";
+const ICON_START: &str = "󰐊";
+const ICON_STOP: &str = "󰓛";
+const ICON_TRASH: &str = "󰆴";
+const ICON_NEW: &str = "󰐕";
+const ICON_CLEAN: &str = "󰃢";
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 fn action(id: &str, title: &str, sub: &str, icon: &str, section: &str) -> ModuleItem {
     ModuleItem::new(id, title)
         .with_subtitle(sub)
         .with_icon(icon)
         .with_section(section)
+        .with_meta("keys", format_keys(&[("↵", "run")]))
 }
 
 fn detail(key: &str, value: &str, icon: &str) -> ModuleItem {
-    ModuleItem::new(format!("detail:{key}"), value)
-        .with_subtitle(key)
-        .with_icon(icon)
-        .with_section("Details")
+    detail_item(format!("detail:{key}"), key, value, icon, "Details")
         .with_search(format!("{key} {value}"))
         .with_meta("copy", value)
 }
@@ -423,27 +530,145 @@ fn info(id: &str, title: &str, sub: &str) -> ModuleItem {
     ModuleItem::new(id, title).with_subtitle(sub).with_icon("󰋼")
 }
 
-fn overview_items() -> Vec<ModuleItem> {
+/// `Refresh` chip shared by every page.
+fn refresh_chip() -> ModuleItem {
+    chip_item(
+        "__k:refresh",
+        'r',
+        "Refresh",
+        "Reload from Docker",
+        ICON_REFRESH,
+        false,
+    )
+}
+
+/// Hero card with an eyebrow, status badge and facts strip.
+fn hero(
+    title: impl Into<String>,
+    sub: impl Into<String>,
+    icon: &str,
+    eyebrow: &str,
+    badge: (&str, BadgeStyle),
+    facts: &[(&str, &str)],
+) -> ModuleItem {
+    hero_item("__hero", title, sub, icon)
+        .with_meta("eyebrow", eyebrow)
+        .with_meta("on", "1")
+        .with_meta("facts", format_facts(facts))
+        .with_badge(badge.0, badge.1)
+}
+
+/// Header + no rows for a page that cannot show anything (Docker down, a failed query, nothing yet).
+fn panel_page(back: Option<&str>, icon: &str, title: &str, sub: &str, chips: bool) -> Page {
+    let mut header = Vec::new();
+    if let Some(parent) = back {
+        header.push(back_item(parent));
+    }
+    let mut panel = panel_item("__panel", title, sub, icon);
+    if chips {
+        panel = panel.with_meta("keys", format_keys(&[("r", "refresh")]));
+    }
+    header.push(panel);
+    if chips {
+        header.push(refresh_chip());
+    }
+    (header, Vec::new())
+}
+
+fn overview_page() -> Page {
     if let Some(reason) = docker::unavailable_reason() {
-        return vec![info(
-            "__unavailable",
+        return panel_page(
+            None,
+            ICON_DOCKER,
             "Docker is not available",
             &format!("{reason} · press r to try again"),
-        )];
+            true,
+        );
     }
     let containers = match docker::list_containers() {
         Ok(c) => c,
-        Err(e) => return vec![info("__unavailable", "Could not list containers", &e)],
+        Err(e) => {
+            return panel_page(None, ICON_DOCKER, "Could not list containers", &e, true);
+        }
     };
     let total = containers.len();
     let running = containers.iter().filter(|c| c.is_running()).count();
+    let unhealthy = containers
+        .iter()
+        .filter(|c| c.is_running() && c.health() == Some("unhealthy"))
+        .count();
     let (projects, _) = docker::group_by_project(containers);
     let projects_up = projects.iter().filter(|p| p.running() > 0).count();
-    let plural =
-        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let image_count = docker::count(&["image", "ls", "-q"]);
+
+    let status = if unhealthy > 0 {
+        format!("{unhealthy} unhealthy")
+    } else if running > 0 {
+        "Healthy".to_string()
+    } else {
+        "Idle".to_string()
+    };
+    let (badge, badge_style) = if unhealthy > 0 {
+        (status.clone(), BadgeStyle::Warning)
+    } else if running > 0 {
+        (format!("{running} running"), BadgeStyle::Active)
+    } else {
+        ("Idle".to_string(), BadgeStyle::Normal)
+    };
+    let sub = if total == 0 {
+        "No containers yet · press n to start one".to_string()
+    } else {
+        format!(
+            "{} · {}",
+            plural(total, "container", "containers"),
+            plural(projects.len(), "compose project", "compose projects")
+        )
+    };
+    let hero_card = hero(
+        "Docker",
+        sub,
+        ICON_DOCKER,
+        if running > 0 {
+            "Docker · Running"
+        } else {
+            "Docker · Idle"
+        },
+        (&badge, badge_style),
+        &[
+            ("Running", &running.to_string()),
+            ("Stopped", &(total - running).to_string()),
+            ("Images", &image_count.to_string()),
+            ("Status", &status),
+        ],
+    )
+    .with_meta("connected", bit(running > 0 && unhealthy == 0))
+    .with_meta("tone", if unhealthy > 0 { "warning" } else { "" });
+
+    let header = vec![
+        hero_card,
+        refresh_chip(),
+        chip_item(
+            "__k:new",
+            'n',
+            "New container",
+            "docker run -d",
+            ICON_NEW,
+            false,
+        ),
+        chip_item(
+            "__k:cleanup",
+            'x',
+            "Clean up",
+            "Prune unused data",
+            ICON_CLEAN,
+            false,
+        ),
+    ];
+
     // A submenu row: what it holds, with a badge when something is running.
     let page = |id: &str, title: &str, sub: String, icon: &str, up: usize| {
-        let it = action(id, title, &sub, icon, "Docker");
+        let it = action(id, title, &sub, icon, "Docker")
+            .with_meta("keys", format_keys(&[("↵", "open")]));
         if up > 0 {
             it.with_badge(format!("{up} running"), BadgeStyle::Active)
         } else {
@@ -459,7 +684,7 @@ fn overview_items() -> Vec<ModuleItem> {
                 "{} · start, stop, logs, shell",
                 plural(total, "container", "containers")
             ),
-            "󰆧",
+            ICON_CONTAINER,
             running,
         )
         .with_search("containers all ps list"),
@@ -470,7 +695,7 @@ fn overview_items() -> Vec<ModuleItem> {
                 "{} · up, down, restart, logs",
                 plural(projects.len(), "project", "projects")
             ),
-            "󰡨",
+            ICON_DOCKER,
             projects_up,
         )
         .with_search("compose projects stacks namespaces"),
@@ -479,16 +704,16 @@ fn overview_items() -> Vec<ModuleItem> {
             "Images",
             format!(
                 "{} · pull, run, remove",
-                plural(docker::count(&["image", "ls", "-q"]), "image", "images")
+                plural(image_count, "image", "images")
             ),
-            "󰋩",
+            ICON_IMAGE,
             0,
         ),
         page(
             "__volumes",
             "Volumes",
             plural(docker::count(&["volume", "ls", "-q"]), "volume", "volumes"),
-            "󰋊",
+            ICON_VOLUME,
             0,
         ),
         page(
@@ -499,7 +724,7 @@ fn overview_items() -> Vec<ModuleItem> {
                 "network",
                 "networks",
             ),
-            "󰛳",
+            ICON_NETWORK,
             0,
         ),
     ];
@@ -509,9 +734,10 @@ fn overview_items() -> Vec<ModuleItem> {
             "__new",
             "New container…",
             "docker run -d with your options, e.g. --name web -p 8080:80 nginx",
-            "󰐕",
+            ICON_NEW,
             "Actions",
         )
+        .with_meta("keys", format_keys(&[("↵", "run"), ("n", "new")]))
         .with_search("new create run container docker run"),
     );
     items.push(
@@ -519,28 +745,83 @@ fn overview_items() -> Vec<ModuleItem> {
             "__cleanup",
             "Clean up",
             "Prune stopped containers, unused images, volumes, networks and build cache",
-            "󰃢",
+            ICON_CLEAN,
             "Actions",
         )
+        .with_meta("keys", format_keys(&[("↵", "open"), ("x", "clean up")]))
         .with_search("clean up prune remove unused images containers volumes networks cache"),
     );
-    items
+    (header, items)
 }
 
-fn containers_items() -> Vec<ModuleItem> {
+fn containers_page(back: &str) -> Page {
     let containers = match docker::list_containers() {
         Ok(c) => c,
-        Err(e) => return vec![info("__err", "Could not list containers", &e)],
+        Err(e) => {
+            return panel_page(Some(back), ICON_CONTAINER, "Could not list containers", &e, true)
+        }
     };
     if containers.is_empty() {
-        return vec![info(
-            "__empty",
+        let (mut header, items) = panel_page(
+            Some(back),
+            ICON_CONTAINER,
             "No containers yet",
-            "Use New container on the previous page, or run one from Images",
-        )];
+            "Press n to run one, or start one from Images",
+            true,
+        );
+        header.push(chip_item(
+            "__k:new",
+            'n',
+            "New container",
+            "docker run -d",
+            ICON_NEW,
+            false,
+        ));
+        return (header, items);
     }
+    let running = containers.iter().filter(|c| c.is_running()).count();
+    let paused = containers.iter().filter(|c| c.is_paused()).count();
+    let stopped = containers.len() - running - paused;
+    let projects = containers
+        .iter()
+        .filter_map(|c| c.compose_project())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+
+    let (running_badge, running_style) = if running > 0 {
+        (format!("{running} running"), BadgeStyle::Active)
+    } else {
+        ("None running".to_string(), BadgeStyle::Normal)
+    };
+    let header = vec![
+        back_item(back),
+        hero(
+            "Containers",
+            plural(containers.len(), "container", "containers"),
+            ICON_CONTAINER,
+            "Docker · Containers",
+            (&running_badge, running_style),
+            &[
+                ("Running", &running.to_string()),
+                ("Stopped", &stopped.to_string()),
+                ("Paused", &paused.to_string()),
+                ("Projects", &projects.to_string()),
+            ],
+        )
+        .with_meta("connected", bit(running > 0)),
+        refresh_chip(),
+        chip_item(
+            "__k:new",
+            'n',
+            "New container",
+            "docker run -d",
+            ICON_NEW,
+            false,
+        ),
+    ];
+
     // `list_containers` already sorts running ones first
-    containers
+    let items = containers
         .iter()
         .map(|c| {
             let section = if c.is_running() || c.is_paused() {
@@ -550,23 +831,64 @@ fn containers_items() -> Vec<ModuleItem> {
             };
             container_item(c, section, false)
         })
-        .collect()
+        .collect();
+    (header, items)
 }
 
-fn projects_items() -> Vec<ModuleItem> {
+fn projects_page(back: &str) -> Page {
     let containers = match docker::list_containers() {
         Ok(c) => c,
-        Err(e) => return vec![info("__err", "Could not list containers", &e)],
+        Err(e) => {
+            return panel_page(Some(back), ICON_DOCKER, "Could not list containers", &e, true)
+        }
     };
     let (projects, _) = docker::group_by_project(containers);
     if projects.is_empty() {
-        return vec![info(
-            "__empty",
+        return panel_page(
+            Some(back),
+            ICON_DOCKER,
             "No compose projects",
             "Projects appear here once docker compose has created their containers",
-        )];
+            true,
+        );
     }
-    projects
+    let up = projects
+        .iter()
+        .filter(|p| p.running() == p.containers.len())
+        .count();
+    let partial = projects
+        .iter()
+        .filter(|p| p.running() > 0 && p.running() < p.containers.len())
+        .count();
+    let down = projects.iter().filter(|p| p.running() == 0).count();
+    let services: usize = projects.iter().map(|p| p.containers.len()).sum();
+
+    let header = vec![
+        back_item(back),
+        hero(
+            "Compose projects",
+            plural(projects.len(), "project", "projects"),
+            ICON_DOCKER,
+            "Docker · Compose",
+            if partial > 0 {
+                ("Partly running", BadgeStyle::Warning)
+            } else if up > 0 {
+                ("Running", BadgeStyle::Active)
+            } else {
+                ("Stopped", BadgeStyle::Normal)
+            },
+            &[
+                ("Up", &up.to_string()),
+                ("Partial", &partial.to_string()),
+                ("Down", &down.to_string()),
+                ("Services", &services.to_string()),
+            ],
+        )
+        .with_meta("connected", bit(up > 0 && partial == 0))
+        .with_meta("tone", if partial > 0 { "warning" } else { "" }),
+        refresh_chip(),
+    ];
+    let items = projects
         .iter()
         .map(|p| {
             project_item(
@@ -578,19 +900,23 @@ fn projects_items() -> Vec<ModuleItem> {
                 },
             )
         })
-        .collect()
+        .collect();
+    (header, items)
 }
 
-fn container_menu(id: &str) -> Vec<ModuleItem> {
+/// Back pill, container hero card and the `s` / `R` / `o` / `x` chips for one container.
+fn container_menu(id: &str, back: &str) -> Page {
     let Some(c) = docker::list_containers()
         .ok()
         .and_then(|l| l.into_iter().find(|c| c.id == id))
     else {
-        return vec![info(
-            "__gone",
+        return panel_page(
+            Some(back),
+            ICON_CONTAINER,
             "This container no longer exists",
             "Press Esc to go back",
-        )];
+            false,
+        );
     };
     let a = "Actions";
     let mut items = Vec::new();
@@ -604,7 +930,7 @@ fn container_menu(id: &str) -> Vec<ModuleItem> {
             "__stop",
             "Stop",
             "Send SIGTERM, then SIGKILL after 10 s",
-            "󰓛",
+            ICON_STOP,
             a,
         )));
         items.push(with(action(
@@ -626,14 +952,14 @@ fn container_menu(id: &str) -> Vec<ModuleItem> {
             "__unpause",
             "Resume",
             "Unfreeze the container",
-            "󰐊",
+            ICON_START,
             a,
         )));
         items.push(with(action(
             "__stop",
             "Stop",
             "Send SIGTERM, then SIGKILL after 10 s",
-            "󰓛",
+            ICON_STOP,
             a,
         )));
     } else {
@@ -641,7 +967,7 @@ fn container_menu(id: &str) -> Vec<ModuleItem> {
             "__start",
             "Start",
             "Start the container",
-            "󰐊",
+            ICON_START,
             a,
         )));
     }
@@ -649,7 +975,7 @@ fn container_menu(id: &str) -> Vec<ModuleItem> {
         "__logs",
         "Follow logs",
         "Live output here · Enter on a line copies it",
-        "󰦪",
+        ICON_LOGS,
         a,
     )));
     items.push(with(action(
@@ -683,33 +1009,132 @@ fn container_menu(id: &str) -> Vec<ModuleItem> {
         } else {
             "Delete the container (asks first)"
         },
-        "󰆴",
+        ICON_TRASH,
         a,
     )));
 
-    let (badge, _) = state_badge(&c);
+    let (badge, badge_style) = state_badge(&c);
     items.push(detail("Status", &format!("{badge} · {}", c.status), "󰋼"));
-    items.push(detail("Image", &c.image, "󰋩"));
+    items.push(detail("Image", &c.image, ICON_IMAGE));
     items.push(detail("ID", c.short_id(), "󰻾"));
-    items.push(detail("Name", &c.name, "󰆧"));
+    items.push(detail("Name", &c.name, ICON_CONTAINER));
     if !c.ports.is_empty() {
-        items.push(detail("Ports", &c.ports, "󰛳"));
+        items.push(detail("Ports", &c.ports, ICON_NETWORK));
     }
     items.push(detail("Created", &c.created, "󰃰"));
     if let Some(p) = c.compose_project() {
         let svc = c.compose_service().unwrap_or_default();
-        items.push(detail("Compose", &format!("{p} › {svc}"), "󰡨"));
+        items.push(detail("Compose", &format!("{p} › {svc}"), ICON_DOCKER));
     }
-    items
+
+    // Header: hero + chips
+    let ports = short_ports(&c.ports);
+    let image = match c.image.strip_prefix("sha256:") {
+        Some(hash) => format!("image {}", &hash[..hash.len().min(12)]),
+        None => c.image.clone(),
+    };
+    let (uptime_key, uptime) = if c.is_running() {
+        (
+            "Uptime",
+            c.status
+                .strip_prefix("Up ")
+                .unwrap_or(&c.status)
+                .to_string(),
+        )
+    } else {
+        ("Last state", c.status.clone())
+    };
+    let mut sub = vec![c.short_id().to_string()];
+    if let Some(p) = c.compose_project() {
+        sub.push(format!("compose {p}"));
+    }
+    let tone = match (c.state.as_str(), c.health()) {
+        ("dead", _) | ("running", Some("unhealthy")) => "warning",
+        _ => "",
+    };
+    let hero_card = hero(
+        c.name.clone(),
+        sub.join(" · "),
+        if c.is_running() {
+            ICON_CONTAINER
+        } else {
+            ICON_STOPPED
+        },
+        "Container",
+        (badge, badge_style),
+        &[
+            ("Status", badge),
+            ("Image", &image),
+            ("Ports", if ports.is_empty() { "None" } else { &ports }),
+            (uptime_key, &uptime),
+        ],
+    )
+    .with_meta("on", bit(c.is_running() || c.is_paused()))
+    .with_meta("connected", bit(c.is_running() && tone.is_empty()))
+    .with_meta("tone", tone);
+
+    let mut header = vec![back_item(back), hero_card];
+    header.push(with(chip_item(
+        "__k:toggle",
+        's',
+        if c.is_running() {
+            "Stop"
+        } else if c.is_paused() {
+            "Resume"
+        } else {
+            "Start"
+        },
+        if c.is_running() {
+            "Send SIGTERM"
+        } else if c.is_paused() {
+            "Unfreeze"
+        } else {
+            "Start the container"
+        },
+        if c.is_running() { ICON_STOP } else { ICON_START },
+        c.is_running(),
+    )));
+    if c.is_running() {
+        header.push(with(chip_item(
+            "__k:restart",
+            'R',
+            "Restart",
+            "Stop and start again",
+            ICON_REFRESH,
+            false,
+        )));
+    }
+    header.push(with(chip_item(
+        "__k:logs",
+        'o',
+        "Logs",
+        "Follow live output",
+        ICON_LOGS,
+        false,
+    )));
+    header.push(
+        with(chip_item(
+            "__k:remove",
+            'x',
+            "Remove",
+            "Asks first",
+            ICON_TRASH,
+            false,
+        ))
+        .with_meta("tone", "danger"),
+    );
+    (header, items)
 }
 
-fn project_menu(name: &str) -> Vec<ModuleItem> {
+fn project_menu(name: &str, back: &str) -> Page {
     let Some(p) = docker::find_project(name) else {
-        return vec![info(
-            "__gone",
+        return panel_page(
+            Some(back),
+            ICON_DOCKER,
             "This project has no containers any more",
             "Press Esc to go back",
-        )];
+            false,
+        );
     };
     let a = "Project";
     let files = docker::has_compose_files(&p);
@@ -724,12 +1149,12 @@ fn project_menu(name: &str) -> Vec<ModuleItem> {
             } else {
                 "docker compose start (the compose file is gone)"
             },
-            "󰐊",
+            ICON_START,
             a,
         ));
     }
     if running > 0 {
-        items.push(action("__stop", "Stop", "docker compose stop", "󰓛", a));
+        items.push(action("__stop", "Stop", "docker compose stop", ICON_STOP, a));
         items.push(action(
             "__restart",
             "Restart",
@@ -748,7 +1173,7 @@ fn project_menu(name: &str) -> Vec<ModuleItem> {
         ));
     }
     items.push(
-        action("__logs", "Follow logs", "All services, live here", "󰦪", a)
+        action("__logs", "Follow logs", "All services, live here", ICON_LOGS, a)
             .with_meta("project", p.name.clone()),
     );
     items.push(action(
@@ -762,7 +1187,7 @@ fn project_menu(name: &str) -> Vec<ModuleItem> {
         "__down",
         "Down",
         "Remove the containers and networks, keep volumes (asks first)",
-        "󰆴",
+        ICON_TRASH,
         a,
     ));
     items.push(action(
@@ -775,12 +1200,84 @@ fn project_menu(name: &str) -> Vec<ModuleItem> {
     for c in &p.containers {
         items.push(container_item(c, "Services", true));
     }
-    if !p.config_files.is_empty() {
-        for f in &p.config_files {
-            items.push(detail("Compose file", &tilde(f), "󰈙"));
-        }
+    for f in &p.config_files {
+        items.push(detail("Compose file", &tilde(f), "󰈙"));
     }
-    items
+
+    let total = p.containers.len();
+    let (badge, badge_style) = if running == 0 {
+        ("Stopped", BadgeStyle::Normal)
+    } else if running == total {
+        ("Running", BadgeStyle::Active)
+    } else {
+        ("Partly running", BadgeStyle::Warning)
+    };
+    let dir = p
+        .working_dir
+        .as_deref()
+        .map(tilde)
+        .unwrap_or_else(|| "—".to_string());
+    let hero_card = hero(
+        p.name.clone(),
+        format!("{running}/{total} services running"),
+        ICON_DOCKER,
+        "Compose project",
+        (badge, badge_style),
+        &[
+            ("Status", badge),
+            ("Services", &total.to_string()),
+            ("Running", &running.to_string()),
+            ("Directory", &dir),
+        ],
+    )
+    .with_meta("on", bit(running > 0))
+    .with_meta("connected", bit(running == total))
+    .with_meta("tone", if running > 0 && running < total { "warning" } else { "" });
+
+    let with = |it: ModuleItem| it.with_meta("project", p.name.clone());
+    let mut header = vec![back_item(back), hero_card];
+    header.push(with(chip_item(
+        "__k:toggle",
+        's',
+        if running > 0 { "Stop" } else { "Start" },
+        if running > 0 {
+            "docker compose stop"
+        } else {
+            "docker compose up"
+        },
+        if running > 0 { ICON_STOP } else { ICON_START },
+        running > 0,
+    )));
+    if running > 0 {
+        header.push(with(chip_item(
+            "__k:restart",
+            'R',
+            "Restart",
+            "docker compose restart",
+            ICON_REFRESH,
+            false,
+        )));
+    }
+    header.push(with(chip_item(
+        "__k:logs",
+        'o',
+        "Logs",
+        "All services, live",
+        ICON_LOGS,
+        false,
+    )));
+    header.push(
+        with(chip_item(
+            "__k:remove",
+            'x',
+            "Down",
+            "Asks first",
+            ICON_TRASH,
+            false,
+        ))
+        .with_meta("tone", "danger"),
+    );
+    (header, items)
 }
 
 /// `2026-12-08T17:09:42.123456789Z rest` → (`17:09:42`, `rest`) in local time.
@@ -799,15 +1296,39 @@ fn split_timestamp(line: &str) -> (Option<String>, &str) {
     }
 }
 
-fn log_items(stream: Option<&LogStream>, target: &LogTarget) -> Vec<ModuleItem> {
+fn log_page(
+    stream: Option<&LogStream>,
+    target: &LogTarget,
+    paused: bool,
+    back: &str,
+) -> Page {
+    let (kind, label) = match target {
+        LogTarget::Container { name, .. } => ("Container", name.clone()),
+        LogTarget::Project(p) => ("Compose project", p.clone()),
+    };
     let Some(stream) = stream else {
-        return vec![info(
-            "__nolog",
-            "Not following",
-            "Press r to start following again",
-        )];
+        let header = vec![
+            back_item(back),
+            hero(
+                label,
+                "Not following · press r to start following again",
+                ICON_LOGS,
+                "Logs",
+                ("Stopped", BadgeStyle::Normal),
+                &[
+                    ("Target", kind),
+                    ("Lines", "0"),
+                    ("Mode", "Not following"),
+                    ("Window", &format!("last {LOG_ROWS}")),
+                ],
+            )
+            .with_meta("on", "0"),
+            chip_item("__k:refollow", 'r', "Follow", "Start again", ICON_REFRESH, false),
+        ];
+        return (header, Vec::new());
     };
     let lines = stream.snapshot();
+    let total_lines = lines.len();
     let mut items: Vec<ModuleItem> = Vec::new();
     let skip = lines.len().saturating_sub(LOG_ROWS);
     for (n, raw) in lines.into_iter().skip(skip) {
@@ -837,7 +1358,8 @@ fn log_items(stream: Option<&LogStream>, target: &LogTarget) -> Vec<ModuleItem> 
                 .with_meta("copy", text.to_string()),
         );
     }
-    if stream.has_ended() {
+    let ended = stream.has_ended();
+    if ended {
         items.push(info(
             "__ended",
             "The log stream ended",
@@ -850,10 +1372,76 @@ fn log_items(stream: Option<&LogStream>, target: &LogTarget) -> Vec<ModuleItem> 
             "New lines appear here as they are written",
         ));
     }
-    items
+
+    let (mode, badge_style) = if ended {
+        ("Ended", BadgeStyle::Normal)
+    } else if paused {
+        ("Paused", BadgeStyle::Warning)
+    } else {
+        ("Following", BadgeStyle::Active)
+    };
+    let shown = total_lines.min(LOG_ROWS);
+    let hero_card = hero(
+        label,
+        if paused {
+            "Paused · new lines are kept, t resumes"
+        } else {
+            "Live output · Enter copies a line · / filters"
+        },
+        ICON_LOGS,
+        if ended { "Logs · Ended" } else { "Logs · Live" },
+        (mode, badge_style),
+        &[
+            ("Target", kind),
+            ("Lines", &total_lines.to_string()),
+            ("Mode", mode),
+            ("Window", &format!("last {shown}")),
+        ],
+    )
+    .with_meta("on", bit(!ended))
+    .with_meta("scanning", bit(!ended && !paused))
+    .with_meta("tone", if paused { "warning" } else { "" });
+
+    let header = vec![
+        back_item(back),
+        hero_card,
+        chip_item(
+            "__k:pause",
+            't',
+            if paused { "Resume" } else { "Pause" },
+            if paused {
+                "Follow new lines"
+            } else {
+                "Freeze the list"
+            },
+            if paused { ICON_START } else { "󰏤" },
+            paused,
+        ),
+        chip_item(
+            "__k:terminal",
+            'o',
+            "Terminal",
+            "Open in your terminal",
+            "󰆍",
+            false,
+        ),
+        chip_item(
+            "__k:refollow",
+            'r',
+            "Re-follow",
+            "Restart the stream",
+            ICON_REFRESH,
+            false,
+        ),
+    ];
+    (header, items)
 }
 
-fn images_items() -> Vec<ModuleItem> {
+fn images_page(back: &str) -> Page {
+    let list = match docker::list_images() {
+        Ok(l) => l,
+        Err(e) => return panel_page(Some(back), ICON_IMAGE, "Could not list images", &e, true),
+    };
     let mut items = vec![action(
         "__pull",
         "Pull an image…",
@@ -861,95 +1449,200 @@ fn images_items() -> Vec<ModuleItem> {
         "󰇚",
         "Images",
     )
+    .with_meta("keys", format_keys(&[("↵", "pull"), ("p", "pull")]))
     .with_search("pull download image")];
-    match docker::list_images() {
-        Ok(list) => {
-            for img in list {
-                let reference = img.reference();
-                let mut sub = vec![img.size.clone(), img.created.clone()];
-                if img.containers > 0 {
-                    sub.push(format!(
-                        "{} container{}",
-                        img.containers,
-                        if img.containers == 1 { "" } else { "s" }
-                    ));
-                }
-                let mut it = ModuleItem::new(format!("img:{}", img.id), reference.clone())
-                    .with_subtitle(sub.join(" · "))
-                    .with_icon("󰋩")
-                    .with_section(if img.is_dangling() {
-                        "Dangling"
-                    } else {
-                        "Images"
-                    })
-                    .with_search(format!("{reference} {}", img.id))
-                    .with_meta(
-                        "ref",
-                        if img.is_dangling() {
-                            img.id.clone()
-                        } else {
-                            reference
-                        },
-                    );
-                if img.containers > 0 {
-                    it = it.with_badge("In use", BadgeStyle::Active);
-                }
-                items.push(it);
-            }
+
+    let in_use = list.iter().filter(|i| i.containers > 0).count();
+    let dangling = list.iter().filter(|i| i.is_dangling()).count();
+    let unused = list.len() - in_use;
+
+    for img in list {
+        let reference = img.reference();
+        let mut sub = vec![img.size.clone(), img.created.clone()];
+        if img.containers > 0 {
+            sub.push(format!(
+                "{} container{}",
+                img.containers,
+                if img.containers == 1 { "" } else { "s" }
+            ));
         }
-        Err(e) => items.push(info("__err", "Could not list images", &e)),
-    }
-    items
-}
-
-fn volumes_items() -> Vec<ModuleItem> {
-    match docker::list_volumes() {
-        Ok(list) if list.is_empty() => vec![info("__empty", "No volumes", "")],
-        Ok(list) => list
-            .into_iter()
-            .map(|v| {
-                let section = match &v.compose_project {
-                    Some(p) => format!("Compose · {p}"),
-                    None => "Volumes".to_string(),
-                };
-                ModuleItem::new(format!("vol:{}", v.name), v.name.clone())
-                    .with_subtitle(format!("{} driver · Enter copies the name", v.driver))
-                    .with_icon("󰋊")
-                    .with_section(section)
-                    .with_meta("name", v.name.clone())
-                    .with_meta("copy", v.name)
+        let mut it = ModuleItem::new(format!("img:{}", img.id), reference.clone())
+            .with_subtitle(sub.join(" · "))
+            .with_icon(ICON_IMAGE)
+            .with_section(if img.is_dangling() {
+                "Dangling"
+            } else {
+                "Images"
             })
-            .collect(),
-        Err(e) => vec![info("__err", "Could not list volumes", &e)],
+            .with_search(format!("{reference} {}", img.id))
+            .with_meta(
+                "keys",
+                format_keys(&[("↵", "run"), ("l", "pull again"), ("d", "remove")]),
+            )
+            .with_meta(
+                "ref",
+                if img.is_dangling() {
+                    img.id.clone()
+                } else {
+                    reference
+                },
+            );
+        if img.containers > 0 {
+            it = it.with_badge("In use", BadgeStyle::Active);
+        }
+        items.push(it);
     }
+
+    let (use_badge, use_style) = if in_use > 0 {
+        (format!("{in_use} in use"), BadgeStyle::Active)
+    } else {
+        ("None in use".to_string(), BadgeStyle::Normal)
+    };
+    let header = vec![
+        back_item(back),
+        hero(
+            "Images",
+            "Enter runs an image · l pulls it again · d removes it",
+            ICON_IMAGE,
+            "Docker · Images",
+            (&use_badge, use_style),
+            &[
+                ("Images", &(in_use + unused).to_string()),
+                ("In use", &in_use.to_string()),
+                ("Unused", &unused.to_string()),
+                ("Dangling", &dangling.to_string()),
+            ],
+        ),
+        refresh_chip(),
+        chip_item(
+            "__k:pull",
+            'p',
+            "Pull image",
+            "docker pull",
+            "󰇚",
+            false,
+        ),
+    ];
+    (header, items)
 }
 
-fn networks_items() -> Vec<ModuleItem> {
-    match docker::list_networks() {
-        Ok(list) => list
-            .into_iter()
-            .map(|n| {
-                let mut it = ModuleItem::new(format!("net:{}", n.id), n.name.clone())
-                    .with_subtitle(format!("{} · {} · {}", n.driver, n.scope, n.id))
-                    .with_icon("󰛳")
-                    .with_section(if n.is_builtin() {
-                        "Built in"
+fn volumes_page(back: &str) -> Page {
+    let list = match docker::list_volumes() {
+        Ok(l) => l,
+        Err(e) => return panel_page(Some(back), ICON_VOLUME, "Could not list volumes", &e, true),
+    };
+    if list.is_empty() {
+        return panel_page(
+            Some(back),
+            ICON_VOLUME,
+            "No volumes",
+            "Volumes appear here once a container stores data in one",
+            true,
+        );
+    }
+    let compose = list.iter().filter(|v| v.compose_project.is_some()).count();
+    let drivers = list
+        .iter()
+        .map(|v| v.driver.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let header = vec![
+        back_item(back),
+        hero(
+            "Volumes",
+            "Enter copies the name · d deletes (asks first)",
+            ICON_VOLUME,
+            "Docker · Volumes",
+            ("Persistent", BadgeStyle::Normal),
+            &[
+                ("Volumes", &list.len().to_string()),
+                ("Compose", &compose.to_string()),
+                ("Standalone", &(list.len() - compose).to_string()),
+                ("Drivers", &drivers.to_string()),
+            ],
+        ),
+        refresh_chip(),
+    ];
+    let items = list
+        .into_iter()
+        .map(|v| {
+            let section = match &v.compose_project {
+                Some(p) => format!("Compose · {p}"),
+                None => "Volumes".to_string(),
+            };
+            ModuleItem::new(format!("vol:{}", v.name), v.name.clone())
+                .with_subtitle(format!("{} driver", v.driver))
+                .with_icon(ICON_VOLUME)
+                .with_section(section)
+                .with_meta("keys", format_keys(&[("↵", "copy name"), ("d", "remove")]))
+                .with_meta("name", v.name.clone())
+                .with_meta("copy", v.name)
+        })
+        .collect();
+    (header, items)
+}
+
+fn networks_page(back: &str) -> Page {
+    let list = match docker::list_networks() {
+        Ok(l) => l,
+        Err(e) => {
+            return panel_page(Some(back), ICON_NETWORK, "Could not list networks", &e, true)
+        }
+    };
+    let builtin = list.iter().filter(|n| n.is_builtin()).count();
+    let drivers = list
+        .iter()
+        .map(|n| n.driver.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let header = vec![
+        back_item(back),
+        hero(
+            "Networks",
+            "Enter copies the name · d removes (asks first)",
+            ICON_NETWORK,
+            "Docker · Networks",
+            ("Bridge & overlay", BadgeStyle::Normal),
+            &[
+                ("Networks", &list.len().to_string()),
+                ("Custom", &(list.len() - builtin).to_string()),
+                ("Built in", &builtin.to_string()),
+                ("Drivers", &drivers.to_string()),
+            ],
+        ),
+        refresh_chip(),
+    ];
+    let items = list
+        .into_iter()
+        .map(|n| {
+            let mut it = ModuleItem::new(format!("net:{}", n.id), n.name.clone())
+                .with_subtitle(format!("{} · {} · {}", n.driver, n.scope, n.id))
+                .with_icon(ICON_NETWORK)
+                .with_section(if n.is_builtin() {
+                    "Built in"
+                } else {
+                    "Networks"
+                })
+                .with_meta(
+                    "keys",
+                    if n.is_builtin() {
+                        format_keys(&[("↵", "copy name")])
                     } else {
-                        "Networks"
-                    })
-                    .with_meta("name", n.name.clone())
-                    .with_meta("copy", n.name.clone());
-                if n.is_builtin() {
-                    it = it.with_meta("builtin", "1");
-                }
-                it
-            })
-            .collect(),
-        Err(e) => vec![info("__err", "Could not list networks", &e)],
-    }
+                        format_keys(&[("↵", "copy name"), ("d", "remove")])
+                    },
+                )
+                .with_meta("name", n.name.clone())
+                .with_meta("copy", n.name.clone());
+            if n.is_builtin() {
+                it = it.with_meta("builtin", "1");
+            }
+            it
+        })
+        .collect();
+    (header, items)
 }
 
-fn cleanup_items() -> Vec<ModuleItem> {
+fn cleanup_page(back: &str) -> Page {
     let mut items: Vec<ModuleItem> = PruneKind::ALL
         .into_iter()
         .map(|k| {
@@ -957,6 +1650,7 @@ fn cleanup_items() -> Vec<ModuleItem> {
                 .with_subtitle(k.description())
                 .with_icon(k.icon())
                 .with_section("Prune")
+                .with_meta("keys", format_keys(&[("↵", "prune")]))
                 .with_search(format!("prune {} {}", k.title(), k.description()));
             if k.is_destructive() {
                 it = it.with_badge("Deletes data", BadgeStyle::Warning);
@@ -964,15 +1658,36 @@ fn cleanup_items() -> Vec<ModuleItem> {
             it
         })
         .collect();
-    for (kind, size, reclaimable) in docker::disk_usage() {
+    let usage = docker::disk_usage();
+    for (kind, size, reclaimable) in &usage {
         items.push(
             ModuleItem::new(format!("df:{kind}"), kind.clone())
                 .with_subtitle(format!("{size} in total · {reclaimable} reclaimable"))
-                .with_icon("󰋊")
+                .with_icon(ICON_VOLUME)
                 .with_section("Disk usage"),
         );
     }
-    items
+    let mut facts: Vec<(&str, &str)> = usage
+        .iter()
+        .take(4)
+        .map(|(kind, _, reclaimable)| (kind.as_str(), reclaimable.as_str()))
+        .collect();
+    if facts.is_empty() {
+        facts.push(("Disk usage", "Unavailable"));
+    }
+    let header = vec![
+        back_item(back),
+        hero(
+            "Clean up",
+            "Reclaimable space per kind · Enter prunes (asks first)",
+            ICON_CLEAN,
+            "Docker · Disk usage",
+            ("Reclaimable", BadgeStyle::Accent),
+            &facts,
+        ),
+        refresh_chip(),
+    ];
+    (header, items)
 }
 
 // ── Module ─────────────────────────────────────────────────────────────────────────────────
@@ -1071,6 +1786,8 @@ impl CommandModule for DockerModule {
             View::Overview => vec![
                 ("j/k", "move"),
                 ("Enter", "open"),
+                ("n", "new"),
+                ("x", "clean up"),
                 ("/", "filter"),
                 ("r", "refresh"),
                 ("Esc", "back"),
@@ -1085,8 +1802,10 @@ impl CommandModule for DockerModule {
             ],
             View::Container { .. } => vec![
                 ("Enter", "run / copy"),
-                ("t", "start/stop"),
-                ("l", "logs"),
+                ("s/t", "start/stop"),
+                ("R", "restart"),
+                ("o/l", "logs"),
+                ("x", "remove"),
                 ("Esc", "back"),
             ],
             View::Logs(_) => vec![
@@ -1094,7 +1813,7 @@ impl CommandModule for DockerModule {
                 ("t", "pause"),
                 ("/", "filter"),
                 ("Enter", "copy line"),
-                ("l", "in terminal"),
+                ("o/l", "in terminal"),
                 ("Esc", "back"),
             ],
             View::Images => vec![
@@ -1115,21 +1834,34 @@ impl CommandModule for DockerModule {
     }
 
     fn items(&self, _ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
-        match self.view() {
-            View::Overview => overview_items(),
-            View::Containers => containers_items(),
-            View::Projects => projects_items(),
-            View::Container { id, .. } => container_menu(&id),
-            View::Project(name) => project_menu(&name),
+        let back = self.parent_title();
+        let (header, items) = match self.view() {
+            View::Overview => overview_page(),
+            View::Containers => containers_page(&back),
+            View::Projects => projects_page(&back),
+            View::Container { id, .. } => container_menu(&id, &back),
+            View::Project(name) => project_menu(&name, &back),
             View::Logs(target) => {
                 let guard = self.logs.lock().ok();
-                log_items(guard.as_ref().and_then(|g| g.as_ref()), &target)
+                let paused = self.paused.load(Ordering::SeqCst);
+                log_page(
+                    guard.as_ref().and_then(|g| g.as_ref()),
+                    &target,
+                    paused,
+                    &back,
+                )
             }
-            View::Images => images_items(),
-            View::Volumes => volumes_items(),
-            View::Networks => networks_items(),
-            View::Cleanup => cleanup_items(),
-        }
+            View::Images => images_page(&back),
+            View::Volumes => volumes_page(&back),
+            View::Networks => networks_page(&back),
+            View::Cleanup => cleanup_page(&back),
+        };
+        *self.header.lock().unwrap_or_else(|e| e.into_inner()) = header;
+        items
+    }
+
+    fn header_items(&self) -> Vec<ModuleItem> {
+        self.header.lock().map(|h| h.clone()).unwrap_or_default()
     }
 
     fn activate(
@@ -1146,6 +1878,14 @@ impl CommandModule for DockerModule {
                 return ModuleOutcome::Refresh(Some("Following logs again".to_string()));
             }
             return ModuleOutcome::Refresh(Some("Refreshed".to_string()));
+        }
+
+        // Header chips (single-key shortcuts above the list) arrive as `Select` on a `__k:` item.
+        if let Some(kind) = item
+            .filter(|_| action == ItemAction::Select)
+            .and_then(|i| i.id.strip_prefix("__k:").map(|k| (i, k)))
+        {
+            return self.chip(kind.1, kind.0, ctx);
         }
 
         // Log view: t pauses, Enter copies, l opens a terminal.

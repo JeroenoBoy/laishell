@@ -3,8 +3,11 @@ use crate::modules::{
 };
 use crate::system::apps::discover_apps;
 use crate::system::hyprland::{active_workspace_id, focus_window, list_clients, HyprClient};
+use crate::ui::components::{bit, chip_item, format_facts, format_keys, hero_item, panel_item};
 use std::collections::HashMap;
 use std::sync::Mutex;
+
+const ICON_WINDOW: &str = "󱂬";
 
 /// Window finder: fuzzy-search every open Hyprland window and jump to it (`:fw <query>`).
 /// Windows are grouped per workspace (in workspace order, scratchpads last); the window you
@@ -13,6 +16,18 @@ use std::sync::Mutex;
 pub struct WindowsModule {
     /// Address of the previously focused window, picked as the starting selection.
     previous: Mutex<Option<String>>,
+    /// Framed header (hero card + refresh chip) built by the last `items()` call.
+    header: Mutex<Vec<ModuleItem>>,
+}
+
+impl WindowsModule {
+    /// Single-key quick actions from the header chips (`header_items` with a `key` meta).
+    fn trigger_shortcut(&self, key: char, _ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        match key {
+            'r' => ModuleOutcome::Refresh(None),
+            _ => ModuleOutcome::Stay(None),
+        }
+    }
 }
 
 impl CommandModule for WindowsModule {
@@ -49,6 +64,7 @@ impl CommandModule for WindowsModule {
             ("j/k", "move"),
             ("/", "search"),
             ("Enter", "go to window"),
+            ("r", "refresh"),
             ("Esc", "back"),
         ]
     }
@@ -62,14 +78,14 @@ impl CommandModule for WindowsModule {
         if let Ok(mut prev) = self.previous.lock() {
             *prev = previous_window(&clients);
         }
+        let current_ws = active_workspace_id();
+        *self.header.lock().unwrap_or_else(|e| e.into_inner()) =
+            window_header(&clients, current_ws);
         if clients.is_empty() {
-            return vec![ModuleItem::new("__none", "No open windows")
-                .with_subtitle("Nothing to switch to (or Hyprland is not running)")
-                .with_icon("󱂬")];
+            return Vec::new();
         }
 
         group_by_workspace(&mut clients);
-        let current_ws = active_workspace_id();
         let apps = AppLookup::new();
         clients
             .iter()
@@ -83,12 +99,25 @@ impl CommandModule for WindowsModule {
             .collect()
     }
 
+    fn header_items(&self) -> Vec<ModuleItem> {
+        self.header
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
     fn activate(
         &self,
         item: Option<&ModuleItem>,
         action: ItemAction,
-        _ctx: &mut ModuleContext<'_>,
+        ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome {
+        if let Some(key) = item
+            .and_then(|i| i.id.strip_prefix("__chip:"))
+            .and_then(|k| k.chars().next())
+        {
+            return self.trigger_shortcut(key, ctx);
+        }
         match action {
             ItemAction::Refresh => ModuleOutcome::Refresh(None),
             ItemAction::Select => {
@@ -139,11 +168,113 @@ fn window_item(c: &HyprClient, apps: &AppLookup) -> ModuleItem {
             "{title} {app_name} {class} {} workspace {}",
             c.initial_class, c.workspace.name
         ))
-        .with_meta("address", c.address.clone());
+        .with_meta("address", c.address.clone())
+        .with_meta("keys", format_keys(&[("↵", "go to window")]));
     if c.focus_history_id == 0 {
         item = item.with_badge("Current", BadgeStyle::Normal);
     }
     item
+}
+
+/// Framed hero card (window / workspace counts, the focused window, scratchpads) plus the
+/// refresh chip for the window finder.
+fn window_header(clients: &[HyprClient], current_ws: i32) -> Vec<ModuleItem> {
+    let mut workspaces: Vec<i32> = Vec::new();
+    let mut scratchpads = 0usize;
+    for c in clients {
+        if c.workspace.id < 0 || c.workspace.name.starts_with("special:") {
+            scratchpads += 1;
+        } else if !workspaces.contains(&c.workspace.id) {
+            workspaces.push(c.workspace.id);
+        }
+    }
+    let count = clients.len().to_string();
+    let ws_count = workspaces.len().to_string();
+    let active = clients
+        .iter()
+        .find(|c| c.focus_history_id == 0)
+        .map(|c| {
+            if c.title.trim().is_empty() {
+                prettify_class(&c.class)
+            } else {
+                c.title.clone()
+            }
+        })
+        .unwrap_or_else(|| format!("Workspace {current_ws}"));
+    let scratch = if scratchpads > 0 {
+        scratchpads.to_string()
+    } else {
+        "none".to_string()
+    };
+
+    let (title, subtitle, badge, style) = if clients.is_empty() {
+        (
+            "No open windows".to_string(),
+            "Nothing to switch to — is Hyprland running?".to_string(),
+            "Empty".to_string(),
+            BadgeStyle::Normal,
+        )
+    } else {
+        (
+            format!(
+                "{} open window{}",
+                clients.len(),
+                if clients.len() == 1 { "" } else { "s" }
+            ),
+            format!(
+                "Across {} workspace{} · Enter jumps to a window",
+                workspaces.len(),
+                if workspaces.len() == 1 { "" } else { "s" }
+            ),
+            format!("Workspace {current_ws}"),
+            BadgeStyle::Accent,
+        )
+    };
+
+    let mut header = vec![
+        hero_item("__hero", title, subtitle, ICON_WINDOW)
+            .with_meta("eyebrow", "Window finder · live")
+            .with_meta("on", bit(!clients.is_empty()))
+            .with_meta(
+                "facts",
+                format_facts(&[
+                    ("Windows", &count),
+                    ("Workspaces", &ws_count),
+                    ("Active", &truncate(&active, 26)),
+                    ("Scratchpad", &scratch),
+                ]),
+            )
+            .with_badge(badge, style),
+        chip_item(
+            "__chip:r",
+            'r',
+            "Refresh",
+            "Re-read open windows",
+            "󰑓",
+            false,
+        ),
+    ];
+    if clients.is_empty() {
+        header.push(
+            panel_item(
+                "__panel:empty",
+                "Nothing to switch to",
+                "Open a window, or start Hyprland and reopen this finder",
+                ICON_WINDOW,
+            )
+            .with_meta("keys", format_keys(&[("r", "refresh")])),
+        );
+    }
+    header
+}
+
+/// `text` cut to `max` characters, with an ellipsis when it did not fit.
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
 }
 
 /// The window focused before the current one (the Alt-Tab target), else the first window.
@@ -326,5 +457,31 @@ mod tests {
             workspace_section(&list[4], 1, 3),
             "Scratchpad magic · 1 window"
         );
+    }
+
+    fn role(item: &ModuleItem) -> Option<&str> {
+        item.meta.get("role").map(String::as_str)
+    }
+
+    #[test]
+    fn header_summarises_windows_and_workspaces() {
+        let empty = window_header(&[], 2);
+        assert_eq!(role(&empty[0]), Some("hero"));
+        assert_eq!(empty[0].title, "No open windows");
+        assert!(empty.iter().any(|i| role(i) == Some("panel")));
+        assert!(empty.iter().any(|i| i.meta.contains_key("key")));
+
+        let clients = vec![client("a", 3, "3", 0), client("b", -98, "special:magic", 2)];
+        let header = window_header(&clients, 3);
+        assert_eq!(role(&header[0]), Some("hero"));
+        assert_eq!(header[0].title, "2 open windows");
+        let facts = header[0].meta.get("facts").cloned().unwrap_or_default();
+        assert!(facts.contains("Windows\t2"), "{facts}");
+        assert!(facts.contains("Workspaces\t1"), "{facts}");
+        assert!(facts.contains("Scratchpad\t1"), "{facts}");
+        assert!(header
+            .iter()
+            .any(|i| i.meta.get("key").map(String::as_str) == Some("r")));
+        assert!(!header.iter().any(|i| role(i) == Some("panel")));
     }
 }

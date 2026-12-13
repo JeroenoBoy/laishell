@@ -291,6 +291,12 @@ pub trait CommandModule: Send + Sync {
     fn view_mode(&self) -> ModuleViewMode {
         ModuleViewMode::List
     }
+    /// A list-view module that draws its items as rows of tiles: each item's `cols` meta says
+    /// how many share a row in its `section`. `j/k` then move by row and `h/l` by item (as in
+    /// grid views), so `h/l` no longer reach `Increment` / `Decrement`.
+    fn shelf_navigation(&self) -> bool {
+        false
+    }
     /// Overrides the column count of a grid view (e.g. a wallpaper grid with fewer, larger cards).
     fn grid_columns(&self) -> Option<usize> {
         None
@@ -470,7 +476,7 @@ impl ModuleRegistry {
         reg.register(Box::new(files::FilesModule::new(config)));
         reg.register(Box::new(emoji::EmojiModule));
         reg.register(Box::new(wifi::WifiModule::default()));
-        reg.register(Box::new(bluetooth::BluetoothModule));
+        reg.register(Box::new(bluetooth::BluetoothModule::default()));
         reg.register(Box::new(audio::AudioModule::new()));
         reg.register(Box::new(display::DisplayModule::new()));
         reg.register(Box::new(monitor::MonitorModule::new()));

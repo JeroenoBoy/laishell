@@ -6,12 +6,14 @@
 //! Searches and preview downloads run on worker threads; the overlay polls
 //! [`CommandModule::live_generation`].
 
+use crate::config::AnimationMode;
 use crate::config::WallpaperConfig;
 use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome, ModuleViewMode,
 };
 use crate::system::wallhaven::{self, Wallpaper as WhWallpaper};
 use crate::system::{spawn_detached, wallpaper};
+use crate::ui::components::{back_item, chip_item, format_facts, hero_item};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +45,15 @@ pub struct WallpaperModule {
     /// Showing wallhaven.cc results instead of the collection.
     online: AtomicBool,
     shared: Arc<Shared>,
+    /// Header items (back pill, hero card, quick-action chips) for the page `items` last built.
+    header: Mutex<Vec<ModuleItem>>,
 }
+
+const ICON_WALL: &str = "󰸉";
+const ICON_SHUFFLE: &str = "󰒝";
+const ICON_SEARCH: &str = "󰍉";
+const ICON_MODE: &str = "󰕧";
+const ICON_RAPID: &str = "󰉁";
 
 impl WallpaperModule {
     pub fn new() -> Self {
@@ -141,10 +151,15 @@ impl WallpaperModule {
         )))
     }
 
+    fn set_header(&self, header: Vec<ModuleItem>) {
+        *self.header.lock().unwrap_or_else(|e| e.into_inner()) = header;
+    }
+
     fn online_items(&self) -> Vec<ModuleItem> {
         let Ok(s) = self.shared.search.lock() else {
             return Vec::new();
         };
+        self.set_header(online_header(&s));
         let mut items = vec![ModuleItem::new("__search", format!("Search: {}", s.query))
             .with_subtitle("Enter searches for something else")
             .with_icon("󰍉")
@@ -206,28 +221,11 @@ impl WallpaperModule {
         let mode = wallpaper::effective_animation_mode(&ctx.config.wallpaper, ctx.state);
         let active_id = ctx.state.active_wallpaper.as_deref();
 
-        let mut items = vec![
-            ModuleItem::new("__random", "Random Wallpaper")
-                .with_subtitle("Pick one from your collection")
-                .with_icon("󰒝")
-                .with_badge("Shuffle", BadgeStyle::Accent)
-                .with_search("random shuffle wallpaper")
-                .with_meta("bar", "1"),
-            ModuleItem::new("__wallhaven", "Search wallhaven.cc")
-                .with_subtitle("Find new wallpapers online (:wh <query>)")
-                .with_icon("󰍉")
-                .with_badge("Online", BadgeStyle::Accent)
-                .with_search("search wallhaven online download new")
-                .with_meta("bar", "1"),
-            ModuleItem::new("__mode", format!("Playback: {}", mode.label()))
-                .with_subtitle("Press t to change")
-                .with_icon("󰕧")
-                .with_badge(mode.label(), BadgeStyle::Normal)
-                .with_search("animation animated static auto mode mpvpaper hyprpaper")
-                .with_meta("bar", "1"),
-        ];
+        let library = wallpaper::discover_wallpapers(&ctx.config.wallpaper);
+        self.set_header(local_header(&library, active_id, mode, ctx));
 
-        for wp in wallpaper::discover_wallpapers(&ctx.config.wallpaper) {
+        let mut items = Vec::new();
+        for wp in library {
             let is_active = active_id == Some(wp.id.as_str());
             let kind = match (wp.static_path.is_some(), wp.video_path.is_some()) {
                 (true, true) => "Static + Animated",
@@ -378,7 +376,10 @@ impl CommandModule for WallpaperModule {
             vec![
                 ("h/j/k/l", "navigate"),
                 ("Enter", "apply"),
-                ("t", "playback: auto / animated / static"),
+                ("R", "random"),
+                ("f", "rapid fire"),
+                ("a/t", "playback mode"),
+                ("w", "wallhaven"),
                 ("/", "filter"),
                 ("r", "rescan"),
             ]
@@ -391,6 +392,10 @@ impl CommandModule for WallpaperModule {
         } else {
             self.local_items(ctx)
         }
+    }
+
+    fn header_items(&self) -> Vec<ModuleItem> {
+        self.header.lock().map(|h| h.clone()).unwrap_or_default()
     }
 
     fn activate(
@@ -453,15 +458,17 @@ impl CommandModule for WallpaperModule {
                         Err(e) => ModuleOutcome::Error(e),
                     };
                 }
+                if item.id == "__rapid" {
+                    return match wallpaper::rapid_fire(&ctx.config.wallpaper) {
+                        Ok(msg) => ModuleOutcome::Stay(Some(msg)),
+                        Err(e) => ModuleOutcome::Error(e),
+                    };
+                }
                 if item.id == "__wallhaven" {
                     return Self::search_prompt();
                 }
                 if item.id == "__mode" {
-                    // Informational chip: Enter no longer cycles; `t` or `:wall toggle` does.
-                    return ModuleOutcome::Stay(Some(
-                        "Press t (or :wall toggle) to change static / animated playback"
-                            .to_string(),
-                    ));
+                    return cycle_mode_and_reapply(ctx);
                 }
                 let Some(wp_id) = item.meta.get("wp_id") else {
                     return ModuleOutcome::Stay(None);
@@ -501,6 +508,172 @@ impl CommandModule for WallpaperModule {
     }
 }
 
+/// Hero card (active wallpaper, mode, library, power) + quick-action chips for the collection.
+fn local_header(
+    library: &[wallpaper::WallpaperEntry],
+    active_id: Option<&str>,
+    mode: AnimationMode,
+    ctx: &ModuleContext<'_>,
+) -> Vec<ModuleItem> {
+    let active = active_id.and_then(|id| library.iter().find(|w| w.id == id));
+    let animated = library.iter().filter(|w| w.has_animation()).count();
+    let packs = {
+        let mut p: Vec<&str> = library.iter().map(|w| w.pack.as_str()).collect();
+        p.sort_unstable();
+        p.dedup();
+        p.len()
+    };
+    let mut library_fact = match (library.len(), animated) {
+        (0, _) => "Empty".to_string(),
+        (n, 0) => format!("{n} wallpapers"),
+        (n, a) => format!("{n} · {a} live"),
+    };
+    if packs > 1 {
+        library_fact.push_str(&format!(" · {packs} packs"));
+    }
+    let power = match mode {
+        AnimationMode::Auto => {
+            if wallpaper::should_use_animation(&ctx.config.wallpaper, ctx.state) {
+                "On AC · animated"
+            } else {
+                "On battery · static"
+            }
+        }
+        AnimationMode::Always => "Always animated",
+        AnimationMode::Never => "Always static",
+    };
+
+    let (title, subtitle, eyebrow) = match active {
+        Some(w) => (
+            w.name.clone(),
+            format!(
+                "{} · {}",
+                w.pack,
+                match (w.static_path.is_some(), w.video_path.is_some()) {
+                    (true, true) => "Static + Animated",
+                    (false, true) => "Animated only",
+                    _ => "Static",
+                }
+            ),
+            "Wallpaper · Active",
+        ),
+        None if library.is_empty() => (
+            "No wallpapers found".to_string(),
+            "Add images or videos to a wallpaper directory, or press w to search wallhaven.cc"
+                .to_string(),
+            "Wallpaper",
+        ),
+        None => (
+            "No wallpaper selected".to_string(),
+            "h/j/k/l to browse, Enter to apply, R for a random one".to_string(),
+            "Wallpaper",
+        ),
+    };
+
+    let hero = hero_item("__hero", title, subtitle, ICON_WALL)
+        .with_meta("eyebrow", eyebrow)
+        .with_meta("on", if active.is_some() { "1" } else { "0" })
+        .with_meta(
+            "facts",
+            format_facts(&[
+                ("Active", active.map_or("None", |w| w.name.as_str())),
+                ("Mode", mode.label()),
+                ("Library", &library_fact),
+                ("Power", power),
+            ]),
+        )
+        .with_badge(mode.label(), BadgeStyle::Accent);
+
+    vec![
+        hero,
+        chip_item(
+            "__random",
+            'R',
+            "Random",
+            "From your collection",
+            ICON_SHUFFLE,
+            false,
+        ),
+        chip_item(
+            "__rapid",
+            'f',
+            "Rapid fire",
+            "5 seconds of wallpapers",
+            ICON_RAPID,
+            false,
+        ),
+        chip_item(
+            "__mode",
+            'a',
+            "Playback",
+            mode.label(),
+            ICON_MODE,
+            mode == AnimationMode::Always,
+        ),
+        chip_item(
+            "__wallhaven",
+            'w',
+            "Wallhaven",
+            "Search online",
+            ICON_SEARCH,
+            false,
+        ),
+    ]
+}
+
+/// Back pill + hero card for the wallhaven.cc page.
+fn online_header(s: &Search) -> Vec<ModuleItem> {
+    let (eyebrow, badge, style) = if s.loading {
+        ("wallhaven.cc · Searching", "Searching…", BadgeStyle::Accent)
+    } else if s.error.is_some() {
+        ("wallhaven.cc", "Error", BadgeStyle::Danger)
+    } else {
+        ("wallhaven.cc", "Online", BadgeStyle::Active)
+    };
+    let query = if s.query.is_empty() {
+        "—"
+    } else {
+        s.query.as_str()
+    };
+    let results = s.results.len().to_string();
+    let page = if s.last_page > 0 {
+        format!("{} of {}", s.page.max(1), s.last_page)
+    } else {
+        "—".to_string()
+    };
+    let status = if s.loading {
+        "Loading"
+    } else if s.error.is_some() {
+        "Failed"
+    } else if s.results.is_empty() {
+        "No results"
+    } else {
+        "Ready"
+    };
+    vec![
+        back_item("Wallpapers"),
+        hero_item(
+            "__hero",
+            format!("“{query}”"),
+            "Enter downloads & applies · Space opens the page in your browser",
+            ICON_SEARCH,
+        )
+        .with_meta("eyebrow", eyebrow)
+        .with_meta("on", "1")
+        .with_meta("scanning", if s.loading { "1" } else { "0" })
+        .with_meta(
+            "facts",
+            format_facts(&[
+                ("Query", query),
+                ("Results", &results),
+                ("Page", &page),
+                ("Status", status),
+            ]),
+        )
+        .with_badge(badge, style),
+    ]
+}
+
 fn cycle_mode_and_reapply(ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
     let curr = wallpaper::effective_animation_mode(&ctx.config.wallpaper, ctx.state);
     let next = curr.next();
@@ -516,4 +689,42 @@ fn cycle_mode_and_reapply(ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
         }
     }
     ModuleOutcome::Refresh(Some(format!("Wallpaper mode → {}", next.label())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, RuntimeState};
+
+    #[test]
+    fn local_header_has_a_hero_and_chips_on_free_keys() {
+        let cfg = Config::default();
+        let mut state = RuntimeState::default();
+        let ctx = ModuleContext {
+            config: &cfg,
+            state: &mut state,
+        };
+        let header = local_header(&[], None, AnimationMode::Auto, &ctx);
+        assert_eq!(header[0].meta.get("role").map(String::as_str), Some("hero"));
+        let facts = header[0].meta.get("facts").expect("facts");
+        for key in ["Active", "Mode", "Library", "Power"] {
+            assert!(facts.contains(key), "missing fact {key}");
+        }
+        let keys: Vec<char> = header
+            .iter()
+            .filter_map(|i| i.meta.get("key")?.chars().next())
+            .collect();
+        assert_eq!(keys, vec!['R', 'f', 'a', 'w']);
+        for reserved in ['j', 'k', 'h', 'l', 'g', 'G', 'm', 'q', '/', ':'] {
+            assert!(!keys.contains(&reserved));
+        }
+    }
+
+    #[test]
+    fn online_header_starts_with_a_back_pill() {
+        let header = online_header(&Search::default());
+        assert_eq!(header[0].meta.get("role").map(String::as_str), Some("back"));
+        assert_eq!(header[0].title, "Wallpapers");
+        assert_eq!(header[1].meta.get("role").map(String::as_str), Some("hero"));
+    }
 }

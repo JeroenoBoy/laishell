@@ -69,6 +69,7 @@ struct Inner {
     generation: Cell<u64>,
     /// Per-lock CSS for settings the overlay can change (dim).
     css: gtk4::CssProvider,
+    started: RefCell<Vec<Rc<dyn Fn()>>>,
     finished: RefCell<Vec<Rc<dyn Fn()>>>,
 }
 
@@ -92,6 +93,7 @@ impl LockScreen {
             session: RefCell::new(None),
             generation: Cell::new(0),
             css: gtk4::CssProvider::new(),
+            started: RefCell::new(Vec::new()),
             finished: RefCell::new(Vec::new()),
         });
 
@@ -131,6 +133,11 @@ impl LockScreen {
         self.inner.session.borrow().is_some()
     }
 
+    /// Calls `f` whenever a real session lock starts (after `ext-session-lock-v1` takes hold).
+    pub fn connect_started<F: Fn() + 'static>(&self, f: F) {
+        self.inner.started.borrow_mut().push(Rc::new(f));
+    }
+
     /// Calls `f` whenever a lock (or preview) ends: unlocked, or locking failed.
     pub fn connect_finished<F: Fn() + 'static>(&self, f: F) {
         self.inner.finished.borrow_mut().push(Rc::new(f));
@@ -149,6 +156,10 @@ impl LockScreen {
         if !self.inner.lock.lock() {
             self.end_session();
             return;
+        }
+        let callbacks = self.inner.started.borrow().clone();
+        for cb in callbacks {
+            cb();
         }
         self.start_fingerprint();
     }

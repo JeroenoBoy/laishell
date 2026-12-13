@@ -28,6 +28,8 @@ pub enum IpcRequest {
     },
     WallpaperRandom,
     WallpaperToggleAnimated,
+    /// Rapid-fire through random wallpapers (`laishell wallpaper rapid-fire`).
+    WallpaperRapidFire,
     /// Lock the session with the built-in lockscreen.
     Lock,
     /// Show the lockscreen without locking (on one monitor, or all).

@@ -9,6 +9,7 @@ use crate::modules::{
     BadgeStyle, CommandModule, Graph, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
 use crate::system::monitor::{self, bytes, duration, rate, Proc, Sampler, Snapshot, HISTORY};
+use crate::ui::components::{back_item, bit, chip_item, format_facts, format_keys, hero_item};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -74,6 +75,8 @@ pub struct MonitorModule {
     stack: Mutex<Vec<View>>,
     sort: Mutex<Sort>,
     live: Arc<Live>,
+    /// Framed header (hero card + chips) built by the last `items()` call.
+    header: Mutex<Vec<ModuleItem>>,
 }
 
 impl Default for MonitorModule {
@@ -94,6 +97,17 @@ fn load_style(v: f64) -> BadgeStyle {
         BadgeStyle::Warning
     } else {
         BadgeStyle::Accent
+    }
+}
+
+/// Row `tone` meta matching the badge style, so the lead glyph and bars follow the load.
+fn tone_name(v: f64) -> &'static str {
+    if v >= 90.0 {
+        "danger"
+    } else if v >= 75.0 {
+        "warning"
+    } else {
+        "neutral"
     }
 }
 
@@ -126,6 +140,7 @@ fn proc_row(p: &Proc, section: &str) -> ModuleItem {
         .with_search(format!("{} {} {} {}", p.name, p.pid, p.user, p.cmd))
         .with_meta("pid", p.pid.to_string())
         .with_meta("name", p.name.clone())
+        .with_meta("keys", format_keys(&[("↵", "details"), ("d", "terminate")]))
 }
 
 fn row(
@@ -146,6 +161,7 @@ impl MonitorModule {
         Self {
             stack: Mutex::new(vec![View::Overview]),
             sort: Mutex::new(Sort::Cpu),
+            header: Mutex::new(Vec::new()),
             live: Arc::new(Live {
                 interval_ms: AtomicU64::new(1000),
                 ..Live::default()
@@ -216,24 +232,7 @@ impl MonitorModule {
     fn overview(&self, s: &Snapshot, top: usize) -> Vec<ModuleItem> {
         let mut items = Vec::new();
 
-        let sec = "System";
-        items.push(
-            row(
-                "host",
-                if s.hostname.is_empty() {
-                    "This computer".to_string()
-                } else {
-                    s.hostname.clone()
-                },
-                format!("Linux {} · up {}", s.kernel, duration(s.uptime_secs)),
-                "󰌢",
-                sec,
-            )
-            .with_badge(
-                format!("load {:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2]),
-                BadgeStyle::Normal,
-            ),
-        );
+        // The host, kernel, uptime and load live in the hero card above the list.
 
         let sec = "CPU";
         let avg_freq = if s.freqs.is_empty() {
@@ -274,7 +273,8 @@ impl MonitorModule {
             )
             .with_badge(format!("busiest {}", pct(busiest)), BadgeStyle::Normal)
             .with_graph(Graph::bars(s.cores.iter().copied(), Some(100.0)))
-            .with_meta("open", "cores"),
+            .with_meta("open", "cores")
+            .with_meta("keys", format_keys(&[("↵", "every core")])),
         );
         items.push(
             row(
@@ -284,7 +284,8 @@ impl MonitorModule {
                 "󰒋",
                 sec,
             )
-            .with_meta("open", "processes"),
+            .with_meta("open", "processes")
+            .with_meta("keys", format_keys(&[("↵", "processes")])),
         );
 
         let sec = "Memory";
@@ -326,7 +327,8 @@ impl MonitorModule {
                     sec,
                 )
                 .with_badge(pct(used), load_style(used))
-                .with_progress(used / 100.0),
+                .with_progress(used / 100.0)
+                .with_meta("tone", tone_name(used)),
             );
         }
 
@@ -346,11 +348,12 @@ impl MonitorModule {
                     "GPU",
                 )
                 .with_badge(pct(g.busy), load_style(g.busy))
-                .with_progress(g.busy / 100.0),
+                .with_progress(g.busy / 100.0)
+                .with_meta("tone", tone_name(g.busy)),
             );
         }
 
-        let sec = "Disks";
+        let sec = "Storage";
         for d in &s.disks {
             let used = d.used as f64 / d.total as f64 * 100.0;
             items.push(
@@ -441,7 +444,17 @@ impl MonitorModule {
             items.push(
                 row(&format!("temp:{}", t.chip), t.chip.clone(), sub, "󰔏", sec)
                     .with_badge(format!("{:.0} °C", t.celsius), style)
-                    .with_progress(t.celsius / crit),
+                    .with_progress(t.celsius / crit)
+                    .with_meta(
+                        "tone",
+                        if style == BadgeStyle::Danger {
+                            "danger"
+                        } else if style == BadgeStyle::Warning {
+                            "warning"
+                        } else {
+                            "neutral"
+                        },
+                    ),
             );
         }
 
@@ -502,9 +515,240 @@ impl MonitorModule {
                 "󰒋",
                 &sec,
             )
-            .with_meta("open", "processes"),
+            .with_meta("open", "processes")
+            .with_meta("keys", format_keys(&[("↵", "open"), ("s", "sort")])),
         );
         items
+    }
+
+    /// Framed hero card + quick-action chips above the list: live system health on the
+    /// overview, the matching summary (and a back pill) on every sub-page.
+    fn build_header(&self, s: &Snapshot) -> Vec<ModuleItem> {
+        let sort = self.sort();
+        let mut header = Vec::new();
+        match self.view() {
+            View::Overview => {
+                let m = &s.mem;
+                let mem_fact = if m.total > 0 {
+                    format!("{} / {}", bytes(m.used as f64), bytes(m.total as f64))
+                } else {
+                    "—".to_string()
+                };
+                let load_fact = format!("{:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2]);
+                let temp_fact = s
+                    .sensors
+                    .iter()
+                    .map(|t| t.celsius)
+                    .reduce(f64::max)
+                    .map(|c| format!("{c:.0} °C"))
+                    .unwrap_or_else(|| "—".to_string());
+                header.push(
+                    hero_item(
+                        "__hero",
+                        if s.hostname.is_empty() {
+                            "This computer".to_string()
+                        } else {
+                            s.hostname.clone()
+                        },
+                        format!(
+                            "Linux {} · up {} · {} tasks",
+                            s.kernel,
+                            duration(s.uptime_secs),
+                            s.tasks
+                        ),
+                        "󰍹",
+                    )
+                    .with_meta("eyebrow", "System monitor · live")
+                    .with_meta("on", bit(s.cpu < 90.0))
+                    .with_meta("tone", tone_name(s.cpu))
+                    .with_meta(
+                        "facts",
+                        format_facts(&[
+                            ("CPU", &pct(s.cpu)),
+                            ("Memory", &mem_fact),
+                            ("Load", &load_fact),
+                            ("Temp", &temp_fact),
+                        ]),
+                    )
+                    .with_badge(pct(s.cpu), load_style(s.cpu)),
+                );
+                header.push(chip_item(
+                    "__chip:s",
+                    's',
+                    "Sort",
+                    format!("By {}", sort.label()),
+                    "󰒺",
+                    false,
+                ));
+                header.push(chip_item(
+                    "__chip:r",
+                    'r',
+                    "Refresh",
+                    "Take a new reading",
+                    "󰑓",
+                    false,
+                ));
+                header.push(chip_item(
+                    "__chip:p",
+                    'p',
+                    "Processes",
+                    format!("All {}", s.procs.len()),
+                    "󰒋",
+                    false,
+                ));
+            }
+            View::Processes => {
+                let mut procs = s.procs.clone();
+                sort.apply(&mut procs);
+                let cpu: f64 = procs.iter().map(|p| p.cpu).sum();
+                let rss: f64 = procs.iter().map(|p| p.rss as f64).sum();
+                header.push(back_item("Overview"));
+                header.push(
+                    hero_item(
+                        "__hero",
+                        format!("{} processes", procs.len()),
+                        format!(
+                            "{} running · {} CPU · {} resident",
+                            s.running,
+                            pct(cpu),
+                            bytes(rss)
+                        ),
+                        "󰒋",
+                    )
+                    .with_meta("eyebrow", "System monitor · Processes")
+                    .with_meta("on", bit(true))
+                    .with_meta(
+                        "facts",
+                        format_facts(&[
+                            ("Processes", &procs.len().to_string()),
+                            ("Running", &s.running.to_string()),
+                            ("CPU", &pct(cpu)),
+                            ("Resident", &bytes(rss)),
+                        ]),
+                    )
+                    .with_badge(format!("By {}", sort.label()), BadgeStyle::Accent),
+                );
+                header.push(chip_item(
+                    "__chip:s",
+                    's',
+                    "Sort",
+                    format!("By {}", sort.label()),
+                    "󰒺",
+                    false,
+                ));
+                header.push(chip_item(
+                    "__chip:r",
+                    'r',
+                    "Refresh",
+                    "Take a new reading",
+                    "󰑓",
+                    false,
+                ));
+            }
+            View::Cores => {
+                let busiest = s.cores.iter().copied().fold(0.0, f64::max);
+                let average = if s.cores.is_empty() {
+                    0.0
+                } else {
+                    s.cores.iter().sum::<f64>() / s.cores.len() as f64
+                };
+                let freq = if s.freqs.is_empty() {
+                    "—".to_string()
+                } else {
+                    format!(
+                        "{:.2} GHz",
+                        s.freqs.iter().sum::<f64>() / s.freqs.len() as f64 / 1000.0
+                    )
+                };
+                header.push(back_item("Overview"));
+                header.push(
+                    hero_item(
+                        "__hero",
+                        format!("{} threads", s.cores.len()),
+                        format!("Busiest {} · {} on average", pct(busiest), pct(average)),
+                        "󰻠",
+                    )
+                    .with_meta("eyebrow", "System monitor · Cores")
+                    .with_meta("on", bit(true))
+                    .with_meta("tone", tone_name(busiest))
+                    .with_meta(
+                        "facts",
+                        format_facts(&[
+                            ("Threads", &s.cores.len().to_string()),
+                            ("Busiest", &pct(busiest)),
+                            ("Average", &pct(average)),
+                            ("Clock", &freq),
+                        ]),
+                    )
+                    .with_badge(pct(s.cpu), load_style(s.cpu)),
+                );
+                header.push(chip_item(
+                    "__chip:r",
+                    'r',
+                    "Refresh",
+                    "Take a new reading",
+                    "󰑓",
+                    false,
+                ));
+            }
+            View::Process(pid) => {
+                let p = s.procs.iter().find(|p| p.pid == pid);
+                header.push(back_item("Overview"));
+                let hero = match p {
+                    Some(p) => hero_item("__hero", p.name.clone(), p.cmd.clone(), "󰘔")
+                        .with_meta("eyebrow", format!("Process {pid}"))
+                        .with_meta("on", bit(p.state == 'R'))
+                        .with_meta(
+                            "facts",
+                            format_facts(&[
+                                ("PID", &p.pid.to_string()),
+                                ("User", &p.user),
+                                ("CPU", &format!("{:.1}%", p.cpu)),
+                                ("Memory", &bytes(p.rss as f64)),
+                            ]),
+                        )
+                        .with_badge(state_label(p.state), BadgeStyle::Normal),
+                    None => hero_item(
+                        "__hero",
+                        format!("Process {pid} has exited"),
+                        "Esc goes back to the list",
+                        "󰅚",
+                    )
+                    .with_meta("eyebrow", "Process")
+                    .with_meta("on", "0")
+                    .with_badge("Gone", BadgeStyle::Warning),
+                };
+                header.push(hero);
+                header.push(chip_item(
+                    "__chip:r",
+                    'r',
+                    "Refresh",
+                    "Take a new reading",
+                    "󰑓",
+                    false,
+                ));
+            }
+        }
+        header
+    }
+
+    /// Single-key quick actions from the header chips (`header_items` with a `key` meta).
+    fn trigger_shortcut(&self, key: char, _ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        match key {
+            's' => {
+                let next = self.sort().step(true);
+                if let Ok(mut s) = self.sort.lock() {
+                    *s = next;
+                }
+                ModuleOutcome::Refresh(Some(format!("Sorted by {}", next.label())))
+            }
+            'p' => {
+                self.push(View::Processes);
+                ModuleOutcome::Refresh(None)
+            }
+            'r' => ModuleOutcome::Refresh(None),
+            _ => ModuleOutcome::Stay(None),
+        }
     }
 
     fn processes(&self, s: &Snapshot) -> Vec<ModuleItem> {
@@ -516,7 +760,8 @@ impl MonitorModule {
             "󰒺",
             "Processes",
         )
-        .with_badge(sort.label(), BadgeStyle::Accent)];
+        .with_badge(sort.label(), BadgeStyle::Accent)
+        .with_meta("keys", format_keys(&[("↵", "change"), ("h/l", "cycle")]))];
         let mut procs = s.procs.clone();
         sort.apply(&mut procs);
         let total_cpu: f64 = procs.iter().map(|p| p.cpu).sum();
@@ -543,6 +788,7 @@ impl MonitorModule {
                 row(&format!("core:{i}"), format!("CPU {i}"), sub, "󰻠", "Cores")
                     .with_badge(pct(*c), load_style(*c))
                     .with_progress(c / 100.0)
+                    .with_meta("tone", tone_name(*c))
             })
             .collect()
     }
@@ -559,7 +805,9 @@ impl MonitorModule {
         };
         let sec = "Process";
         let info = |id: &str, key: &str, value: String, icon: &str| {
-            row(id, value.clone(), key, icon, sec).with_meta("copy", value)
+            row(id, value.clone(), key, icon, sec)
+                .with_meta("copy", value)
+                .with_meta("keys", format_keys(&[("↵", "copy")]))
         };
         let mut items = vec![
             info("name", "Name", p.name.clone(), "󰘔"),
@@ -580,7 +828,8 @@ impl MonitorModule {
                     "󰁝",
                     sec,
                 )
-                .with_meta("goto", parent.pid.to_string()),
+                .with_meta("goto", parent.pid.to_string())
+                .with_meta("keys", format_keys(&[("↵", "open")])),
             );
         }
         items.push(info(
@@ -595,7 +844,9 @@ impl MonitorModule {
         }
 
         let act = |id: &str, title: &str, sub: &str, icon: &str| {
-            row(id, title, sub, icon, "Actions").with_meta("pid", p.pid.to_string())
+            row(id, title, sub, icon, "Actions")
+                .with_meta("pid", p.pid.to_string())
+                .with_meta("keys", format_keys(&[("↵", "run")]))
         };
         items.push(act("term", "Terminate", "Ask it to quit (SIGTERM)", "󰅙"));
         items.push(act("kill", "Kill", "Stop it at once (SIGKILL)", "󰚌"));
@@ -706,18 +957,19 @@ impl CommandModule for MonitorModule {
             View::Overview => vec![
                 ("j/k", "move"),
                 ("Enter", "open"),
-                ("Space", "sort"),
+                ("s", "sort"),
+                ("p", "processes"),
                 ("d", "terminate"),
                 ("Esc", "back"),
             ],
             View::Processes => vec![
                 ("/", "filter"),
-                ("Space", "sort"),
+                ("s", "sort"),
                 ("Enter", "details"),
                 ("d", "terminate"),
                 ("Esc", "back"),
             ],
-            View::Cores => vec![("j/k", "move"), ("Esc", "back")],
+            View::Cores => vec![("j/k", "move"), ("r", "refresh"), ("Esc", "back")],
             View::Process(_) => vec![("Enter", "run / copy"), ("d", "terminate"), ("Esc", "back")],
         }
     }
@@ -728,23 +980,35 @@ impl CommandModule for MonitorModule {
             .interval_ms
             .store(cfg.interval_ms.max(250), Ordering::SeqCst);
         let snap = self.snapshot();
-        match self.view() {
+        let items = match self.view() {
             View::Overview => self.overview(&snap, cfg.top_processes),
             View::Processes => self.processes(&snap),
             View::Cores => Self::cores(&snap),
             View::Process(pid) => Self::process(&snap, pid),
-        }
+        };
+        *self.header.lock().unwrap_or_else(|e| e.into_inner()) = self.build_header(&snap);
+        items
+    }
+
+    fn header_items(&self) -> Vec<ModuleItem> {
+        self.header
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     fn activate(
         &self,
         item: Option<&ModuleItem>,
         action: ItemAction,
-        _ctx: &mut ModuleContext<'_>,
+        ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome {
         let Some(item) = item else {
             return ModuleOutcome::Stay(None);
         };
+        if let Some(key) = item.id.strip_prefix("__chip:").and_then(|k| k.chars().next()) {
+            return self.trigger_shortcut(key, ctx);
+        }
         let pid: Option<u32> = item.meta.get("pid").and_then(|p| p.parse().ok());
         let name = item.meta.get("name").cloned().unwrap_or_default();
 
@@ -868,6 +1132,10 @@ impl CommandModule for MonitorModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::components::item_role;
+
+    /// Keys the overlay never hands to a module (movement, modes, counts).
+    const RESERVED: &str = "jklhgGmq/:- 0123456789";
 
     fn p(pid: u32, name: &str, cpu: f64, rss: u64) -> Proc {
         Proc {
@@ -909,6 +1177,48 @@ mod tests {
         );
         assert_eq!(Sort::Name.step(true), Sort::Cpu);
         assert_eq!(Sort::Cpu.step(false), Sort::Name);
+    }
+
+    #[test]
+    fn chips_use_free_keys_and_are_handled() {
+        let module = MonitorModule::new();
+        let cfg = crate::config::Config::default();
+        let mut state = crate::config::RuntimeState::default();
+        let mut ctx = ModuleContext {
+            config: &cfg,
+            state: &mut state,
+        };
+        let header = module.build_header(&Snapshot::default());
+        let chips: Vec<&ModuleItem> = header.iter().filter(|i| item_role(i) == "chip").collect();
+        assert_eq!(chips.len(), 3);
+        for chip in &chips {
+            let key = chip.meta["key"].chars().next().unwrap();
+            assert!(
+                !RESERVED.contains(key),
+                "chip key `{key}` shadows navigation"
+            );
+        }
+
+        let sort = chips.iter().find(|c| c.id == "__chip:s").unwrap();
+        assert!(matches!(
+            module.activate(Some(sort), ItemAction::Select, &mut ctx),
+            ModuleOutcome::Refresh(_)
+        ));
+        assert_eq!(module.sort(), Sort::Memory);
+
+        let processes = chips.iter().find(|c| c.id == "__chip:p").unwrap();
+        assert!(matches!(
+            module.activate(Some(processes), ItemAction::Select, &mut ctx),
+            ModuleOutcome::Refresh(_)
+        ));
+        assert_eq!(module.view(), View::Processes);
+
+        // Sub-pages keep a back pill; their chips still sort and refresh.
+        let header = module.build_header(&Snapshot::default());
+        assert_eq!(header[0].meta["role"], "back");
+        assert_eq!(header[0].title, "Overview");
+        assert!(header.iter().any(|i| i.id == "__chip:s"));
+        assert!(!header.iter().any(|i| i.id == "__chip:p"));
     }
 
     #[test]

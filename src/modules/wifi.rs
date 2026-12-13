@@ -461,7 +461,11 @@ impl WifiModule {
             "__rescan",
             'r',
             "Search",
-            if scanning { "Searching…" } else { "Scan again" },
+            if scanning {
+                "Searching…"
+            } else {
+                "Scan again"
+            },
             "󰑓",
             false,
         ));
@@ -702,12 +706,7 @@ fn network_page(ssid: &str, uuid: Option<&str>, back_to: &str) -> Page {
                 items.push(detail(CONN, "IPv6 address", ip6, "󰩟"));
             }
             if let Some(mac) = &link.mac {
-                items.push(detail(
-                    CONN,
-                    &format!("MAC ({})", link.device),
-                    mac,
-                    "󰌘",
-                ));
+                items.push(detail(CONN, &format!("MAC ({})", link.device), mac, "󰌘"));
             }
         }
     }
@@ -890,9 +889,7 @@ impl Setting {
 
     fn section(self) -> &'static str {
         match self {
-            Setting::Name | Setting::AutoJoin | Setting::Priority | Setting::Metered => {
-                "General"
-            }
+            Setting::Name | Setting::AutoJoin | Setting::Priority | Setting::Metered => "General",
             Setting::Hidden | Setting::Password => "Security",
             Setting::Ipv4Method | Setting::Ipv4Address | Setting::Ipv4Gateway | Setting::Dns => {
                 "IPv4"
@@ -1011,7 +1008,10 @@ impl Setting {
                     .collect::<Vec<_>>()
                     .join(",");
                 let ignore = if list.is_empty() { "no" } else { "yes" };
-                vec![("ipv4.dns", list), ("ipv4.ignore-auto-dns", ignore.to_string())]
+                vec![
+                    ("ipv4.dns", list),
+                    ("ipv4.ignore-auto-dns", ignore.to_string()),
+                ]
             }
             Setting::Ipv6Method => vec![("ipv6.method", v)],
             Setting::Mac => vec![("802-11-wireless.cloned-mac-address", v)],
@@ -1052,7 +1052,12 @@ fn settings_page(ssid: &str, uuid: &str) -> Page {
     let settings = match wifi::profile_settings(uuid) {
         Ok(s) => s,
         Err(e) => {
-            header.push(status_card("󰀦", "Settings", "Couldn't read the settings", &e));
+            header.push(status_card(
+                "󰀦",
+                "Settings",
+                "Couldn't read the settings",
+                &e,
+            ));
             return (header, Vec::new());
         }
     };
@@ -1135,7 +1140,9 @@ impl WifiModule {
 
         if setting.is_switch() {
             return match action {
-                ItemAction::Select | ItemAction::Toggle | ItemAction::Increment
+                ItemAction::Select
+                | ItemAction::Toggle
+                | ItemAction::Increment
                 | ItemAction::Decrement => {
                     apply_setting(uuid, setting, if raw == "yes" { "no" } else { "yes" })
                 }
@@ -1594,7 +1601,11 @@ impl CommandModule for WifiModule {
             } => network_page(
                 &ssid,
                 uuid.as_deref(),
-                if from_saved { "Saved networks" } else { "Wi-Fi" },
+                if from_saved {
+                    "Saved networks"
+                } else {
+                    "Wi-Fi"
+                },
             ),
             View::Edit { ssid, uuid, .. } => settings_page(&ssid, &uuid),
         };

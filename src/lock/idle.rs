@@ -27,6 +27,10 @@ struct Inner {
     /// logind "block" lid switch inhibitor: held while "keep running with the lid closed" is on.
     lid_inhibitor: RefCell<Option<gio::UnixFDList>>,
     screen_off: std::cell::Cell<bool>,
+    /// The shell overlay is open: nothing may lock, blank or suspend.
+    overlay_open: std::cell::Cell<bool>,
+    /// logind "block" idle inhibitor: held while the shell overlay is open.
+    overlay_inhibitor: RefCell<Option<gio::UnixFDList>>,
     /// logind signal subscriptions (dropping one unsubscribes).
     subscriptions: RefCell<Vec<gio::SignalSubscription>>,
 }
@@ -62,13 +66,27 @@ impl IdleController {
                 sleep_inhibitor: RefCell::new(None),
                 lid_inhibitor: RefCell::new(None),
                 screen_off: std::cell::Cell::new(false),
+                overlay_open: std::cell::Cell::new(false),
+                overlay_inhibitor: RefCell::new(None),
                 subscriptions: RefCell::new(Vec::new()),
             }),
         };
         ctl.push_timeouts();
 
+        // When the session locks, never let a stale or programmatic overlay_open keep idle paused.
+        {
+            let weak = Rc::downgrade(&ctl.inner);
+            ctl.inner.lock.connect_started(move || {
+                if let Some(inner) = weak.upgrade() {
+                    let ctl = IdleController { inner };
+                    ctl.push_timeouts();
+                    ctl.sync_overlay_inhibitor();
+                }
+            });
+        }
+
         // If the session unlocks without keyboard/mouse input (e.g. fingerprint) while the
-        // screen is off, make sure the displays wake back up.
+        // screen is off, make sure the displays wake back up; also re-sync overlay inhibition.
         {
             let weak = Rc::downgrade(&ctl.inner);
             ctl.inner.lock.connect_finished(move || {
@@ -77,6 +95,8 @@ impl IdleController {
                     if ctl.inner.screen_off.get() {
                         ctl.wake_screen();
                     }
+                    ctl.push_timeouts();
+                    ctl.sync_overlay_inhibitor();
                 }
             });
         }
@@ -108,6 +128,21 @@ impl IdleController {
         self.push_timeouts();
         self.sync_sleep_inhibitor();
         self.sync_lid_inhibitor();
+        self.sync_overlay_inhibitor();
+    }
+
+    /// While the shell overlay is open nothing may lock, blank the screens or suspend.
+    pub fn set_overlay_open(&self, open: bool) {
+        if self.inner.overlay_open.replace(open) == open {
+            return;
+        }
+        self.push_timeouts();
+        self.sync_overlay_inhibitor();
+    }
+
+    /// True only when the overlay is open AND the session is not locked.
+    fn overlay_blocks_idle(&self) -> bool {
+        self.inner.overlay_open.get() && !self.inner.lock.is_locked()
     }
 
     fn push_timeouts(&self) {
@@ -116,18 +151,7 @@ impl IdleController {
         };
         let next = {
             let s = self.inner.settings.borrow();
-            let mut stages = Vec::new();
-            if !s.keep_awake {
-                if s.auto_lock {
-                    stages.push((IdleStage::Lock, s.lock_after));
-                }
-                stages.push((IdleStage::ScreenOff, s.screen_off_after));
-                stages.push((IdleStage::Suspend, s.suspend_after));
-            }
-            IdleTimeouts {
-                stages,
-                respect_inhibitors: s.respect_inhibitors,
-            }
+            compute_timeouts(&s, self.inner.overlay_open.get(), self.inner.lock.is_locked())
         };
         let had_prev = {
             let mut prev = self.inner.last_timeouts.borrow_mut();
@@ -158,6 +182,10 @@ impl IdleController {
     }
 
     fn on_idle_event(&self, ev: IdleEvent) {
+        // An idle notification can already be in flight when the overlay opens.
+        if self.overlay_blocks_idle() && matches!(ev, IdleEvent::Idle(_)) {
+            return;
+        }
         match ev {
             IdleEvent::Idle(IdleStage::Lock) => self.lock_now(),
             IdleEvent::Idle(IdleStage::ScreenOff) => match hyprland::set_dpms("off", None) {
@@ -247,6 +275,7 @@ impl IdleController {
         }
 
         *self.inner.system_bus.borrow_mut() = Some(bus);
+        self.sync_overlay_inhibitor();
         self.sync_sleep_inhibitor();
         self.sync_lid_inhibitor();
         Ok(())
@@ -306,6 +335,48 @@ impl IdleController {
                 }
             }
         });
+    }
+
+    /// Holds an idle block inhibitor while the shell overlay is open (and the session is unlocked),
+    /// so logind's own idle action (and anything else watching inhibitors) stays out of the way.
+    fn sync_overlay_inhibitor(&self) {
+        if !self.overlay_blocks_idle() {
+            self.inner.overlay_inhibitor.borrow_mut().take();
+            return;
+        }
+        if self.inner.overlay_inhibitor.borrow().is_some() {
+            return;
+        }
+        let Some(bus) = self.inner.system_bus.borrow().clone() else {
+            return;
+        };
+        let weak = Rc::downgrade(&self.inner);
+        glib::MainContext::default().spawn_local(async move {
+            let fds = inhibit(&bus, "idle", "LaiShell overlay is open", "block").await;
+            // The overlay may have closed or the session may have locked while logind answered.
+            if let (Some(inner), Some(fds)) = (weak.upgrade(), fds) {
+                if inner.overlay_open.get() && !inner.lock.is_locked() {
+                    inner.overlay_inhibitor.borrow_mut().get_or_insert(fds);
+                }
+            }
+        });
+    }
+}
+
+/// Timeouts to watch for. "Keep awake" and an open shell overlay (while unlocked) pause every stage.
+fn compute_timeouts(settings: &IdleConfig, overlay_open: bool, locked: bool) -> IdleTimeouts {
+    let mut stages = Vec::new();
+    let paused_by_overlay = overlay_open && !locked;
+    if !settings.keep_awake && !paused_by_overlay {
+        if settings.auto_lock {
+            stages.push((IdleStage::Lock, settings.lock_after));
+        }
+        stages.push((IdleStage::ScreenOff, settings.screen_off_after));
+        stages.push((IdleStage::Suspend, settings.suspend_after));
+    }
+    IdleTimeouts {
+        stages,
+        respect_inhibitors: settings.respect_inhibitors,
     }
 }
 
@@ -376,4 +447,73 @@ async fn session_path(bus: &gio::DBusConnection) -> Option<String> {
     let display = reply.child_value(0).as_variant()?;
     let path = display.child_value(1);
     path.str().map(str::to_string).filter(|p| p != "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watches_every_stage_normally() {
+        let settings = IdleConfig::default();
+        let timeouts = compute_timeouts(&settings, false, false);
+        assert_eq!(
+            timeouts.stages,
+            vec![
+                (IdleStage::Lock, settings.lock_after),
+                (IdleStage::ScreenOff, settings.screen_off_after),
+                (IdleStage::Suspend, settings.suspend_after),
+            ]
+        );
+        assert!(timeouts.respect_inhibitors);
+    }
+
+    #[test]
+    fn keep_awake_watches_no_stage() {
+        let settings = IdleConfig {
+            keep_awake: true,
+            ..IdleConfig::default()
+        };
+        let timeouts = compute_timeouts(&settings, false, false);
+        assert!(timeouts.stages.is_empty());
+        assert!(timeouts.respect_inhibitors);
+    }
+
+    #[test]
+    fn open_overlay_watches_no_stage() {
+        let settings = IdleConfig::default();
+        let timeouts = compute_timeouts(&settings, true, false);
+        assert!(timeouts.stages.is_empty());
+        assert_eq!(timeouts.respect_inhibitors, settings.respect_inhibitors);
+    }
+
+    #[test]
+    fn locked_session_does_not_pause_idle_even_if_overlay_open() {
+        let settings = IdleConfig::default();
+        let timeouts = compute_timeouts(&settings, true, true);
+        assert_eq!(
+            timeouts.stages,
+            vec![
+                (IdleStage::Lock, settings.lock_after),
+                (IdleStage::ScreenOff, settings.screen_off_after),
+                (IdleStage::Suspend, settings.suspend_after),
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_lock_off_drops_the_lock_stage_only() {
+        let settings = IdleConfig {
+            auto_lock: false,
+            ..IdleConfig::default()
+        };
+        let timeouts = compute_timeouts(&settings, false, false);
+        assert_eq!(
+            timeouts.stages,
+            vec![
+                (IdleStage::ScreenOff, settings.screen_off_after),
+                (IdleStage::Suspend, settings.suspend_after),
+            ]
+        );
+    }
 }

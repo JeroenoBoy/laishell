@@ -73,6 +73,7 @@ wallpaper:
   animation_mode: auto # auto (animated on AC, static on battery) | always | never
   restore_on_start: true
   hyprpaper_fit_mode: cover # cover | contain | tile | fill
+  transition: random        # random | none | fade | zoom | circle | wipe | blinds | tiles | push
   mpvpaper_options: "no-audio --loop-file=inf --panscan=1.0"
   ac_power_supply: "ACAD"
   wallhaven:                 # online search (:wh <query>), see https://wallhaven.cc/help/api
@@ -179,7 +180,7 @@ polkit:
   show_details: true        # show the action id and requesting program
 
 # Auto lock / screen off / suspend after inactivity (replaces hypridle; turn that off).
-# Everything here can also be changed live from the overlay: leader `l` (Lock & Idle).
+# Everything here can also be changed live from the overlay: `o` › Modules › Lock & idle.
 # Changes made there are saved in ~/.config/laishell/overrides.yaml and win over this file.
 idle:
   enabled: true             # false = leave idle handling to hypridle or similar

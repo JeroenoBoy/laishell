@@ -278,6 +278,9 @@ pub struct WallpaperConfig {
     pub restore_on_start: bool,
     /// `hyprpaper` fit mode (`cover`, `contain`, `tile`, `fill`).
     pub hyprpaper_fit_mode: String,
+    /// Animation when the wallpaper changes: `random` (default), `none`, or one of `fade`,
+    /// `zoom`, `circle`, `wipe`, `blinds`, `tiles`, `push`.
+    pub transition: String,
     /// Extra options passed to `mpvpaper -o "..."`.
     pub mpvpaper_options: String,
     /// Optional power supply name in `/sys/class/power_supply/` (auto-detected if absent).
@@ -293,6 +296,7 @@ impl Default for WallpaperConfig {
             animation_mode: AnimationMode::Auto,
             restore_on_start: true,
             hyprpaper_fit_mode: "cover".to_string(),
+            transition: "random".to_string(),
             mpvpaper_options: "no-audio --loop-file=inf --panscan=1.0".to_string(),
             ac_power_supply: Some("ACAD".to_string()),
             wallhaven: WallhavenConfig::default(),
@@ -359,7 +363,7 @@ impl Default for PowerConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemePalette {
     pub bg: String,
@@ -482,14 +486,14 @@ pub struct RuntimeState {
     pub active_wallpaper: Option<String>,
     pub animation_mode: Option<AnimationMode>,
     pub app_launches: HashMap<String, u32>,
-    /// Lock & idle settings changed from the overlay (`l`); these win over config.yaml.
-    /// Only read from `state.yaml` to migrate older setups; saved in the overrides file.
-    #[serde(skip_serializing)]
-    pub lock_settings: LockSettingsState,
-    /// Settings changed from the overlay (`o`: bar, overlay, power); these win over config.yaml.
-    /// Only read from `state.yaml` to migrate older setups; saved in the overrides file.
+    /// Settings changed from the overlay (`o`), one group per module; these win over
+    /// config.yaml. Only read from `state.yaml` to migrate older setups; saved in the overrides
+    /// file.
     #[serde(skip_serializing, alias = "layout")]
     pub settings: SettingsState,
+    /// Lock & idle settings where older versions kept them; moved into `settings.lock` on load.
+    #[serde(skip_serializing, rename = "lock_settings")]
+    legacy_lock_settings: LockSettings,
 }
 
 /// Config options changed from the overlay. They live next to `config.yaml` instead of in the
@@ -497,10 +501,12 @@ pub struct RuntimeState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Overrides {
-    lock_settings: LockSettingsState,
     /// Was `layout` before the layout page became the settings page.
     #[serde(alias = "layout")]
     settings: SettingsState,
+    /// Lock & idle settings from before they became `settings.lock`.
+    #[serde(skip_serializing)]
+    lock_settings: LockSettings,
 }
 
 /// `~/.config/laishell/overrides.yaml`: where options edited in the overlay are saved.
@@ -520,10 +526,11 @@ impl RuntimeState {
         };
         // The overrides file wins; settings still in an older state.yaml are used until the
         // first save moves them over.
+        let legacy = std::mem::take(&mut state.legacy_lock_settings);
+        state.settings.adopt_legacy_lock(legacy);
         if let Ok(content) = fs::read_to_string(overrides_path()) {
             if let Ok(o) = serde_yaml::from_str::<Overrides>(&content) {
-                state.lock_settings = o.lock_settings;
-                state.settings = o.settings;
+                state.settings = o.into_settings();
             }
         }
         state
@@ -532,12 +539,12 @@ impl RuntimeState {
     pub fn save(&self) -> Result<(), String> {
         let overrides_file = overrides_path();
         // No empty overrides file is created, but an existing one is rewritten so a reset sticks.
-        if !(self.lock_settings.is_empty() && self.settings.is_empty()) || overrides_file.exists() {
+        if !self.settings.is_empty() || overrides_file.exists() {
             write_yaml(
                 &overrides_file,
                 &Overrides {
-                    lock_settings: self.lock_settings.clone(),
                     settings: self.settings.clone(),
+                    lock_settings: LockSettings::default(),
                 },
             )?;
         }
@@ -556,7 +563,7 @@ fn write_yaml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 /// Directory name used before the project was renamed to LaiShell.
 const LEGACY_DIR_NAME: &str = "vim-shell";
 
-fn xdg_base(var: &str, fallback: &str) -> PathBuf {
+pub fn xdg_base(var: &str, fallback: &str) -> PathBuf {
     match std::env::var(var) {
         Ok(xdg) if !xdg.is_empty() => PathBuf::from(xdg),
         _ => home_dir().join(fallback),
@@ -1196,10 +1203,64 @@ impl Default for IdleConfig {
     }
 }
 
-/// Lock and idle settings changed from the overlay. `None` = use config.yaml.
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// The bar (`o` › Bar, Size & spacing, Widgets).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct LockSettingsState {
+pub struct BarSettings {
+    pub enabled: Option<bool>,
+    pub position: Option<BarPosition>,
+    pub floating_islands: Option<bool>,
+    pub layer: Option<BarLayer>,
+    pub height: Option<i32>,
+    pub spacing: Option<i32>,
+    /// Gap between the bar and the screen edge it sits on (`margin_top` for a top bar).
+    pub edge_margin: Option<i32>,
+    /// `margin_left` and `margin_right` together.
+    pub side_margin: Option<i32>,
+    pub exclusive_zone: Option<bool>,
+    pub left: Option<Vec<String>>,
+    pub center: Option<Vec<String>>,
+    pub right: Option<Vec<String>>,
+}
+
+/// The overlay as a whole (`o` › Overlay): applies to every module's view.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlaySettings {
+    /// `vim.relative_numbers`.
+    pub relative_numbers: Option<bool>,
+    /// `vim.overlay_width`.
+    pub width: Option<i32>,
+    /// `vim.leader_columns`.
+    pub leader_columns: Option<u32>,
+}
+
+/// App launcher module (`apps`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppsSettings {
+    /// `vim.apps_grid`.
+    pub grid: Option<bool>,
+    /// `vim.app_grid_columns`.
+    pub grid_columns: Option<u32>,
+}
+
+/// Power module (`power`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PowerSettings {
+    /// Keep running with the lid closed (`idle.ignore_lid`).
+    pub ignore_lid: Option<bool>,
+}
+
+/// Lock & idle (`lock`): the `idle` and `lock` options the overlay can change.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockSettings {
     pub auto_lock: Option<bool>,
     pub lock_after: Option<u32>,
     pub screen_off_after: Option<u32>,
@@ -1215,55 +1276,171 @@ pub struct LockSettingsState {
     pub fingerprint: Option<bool>,
 }
 
-impl LockSettingsState {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-/// Bar, overlay and power settings changed from the overlay (`o`). `None` = use config.yaml.
+/// Leader keys and shortcuts (`o` › Keybinds).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SettingsState {
-    pub bar_enabled: Option<bool>,
-    pub position: Option<BarPosition>,
-    pub floating_islands: Option<bool>,
-    pub layer: Option<BarLayer>,
-    pub height: Option<i32>,
-    pub spacing: Option<i32>,
-    /// Gap between the bar and the screen edge it sits on (`margin_top` for a top bar).
-    pub edge_margin: Option<i32>,
-    /// `margin_left` and `margin_right` together.
-    pub side_margin: Option<i32>,
-    pub exclusive_zone: Option<bool>,
-    pub left: Option<Vec<String>>,
-    pub center: Option<Vec<String>>,
-    pub right: Option<Vec<String>>,
-    pub apps_grid: Option<bool>,
-    pub app_grid_columns: Option<u32>,
-    pub leader_columns: Option<u32>,
-    pub relative_numbers: Option<bool>,
-    pub overlay_width: Option<i32>,
-    /// Keep running with the lid closed (`idle.ignore_lid`).
-    pub ignore_lid: Option<bool>,
-    /// Leader keys changed on the Keybinds page, merged over `keybinds.modules`.
-    pub module_keys: Option<BTreeMap<String, String>>,
-    /// Shortcuts edited on the Keybinds page; replace `keybinds.shortcuts` as a whole.
+pub struct KeybindSettings {
+    /// Leader key per module id, merged over `keybinds.modules`.
+    pub modules: Option<BTreeMap<String, String>>,
+    /// Replaces `keybinds.shortcuts` as a whole.
     pub shortcuts: Option<Vec<ShortcutConfig>>,
+}
+
+/// Which group of [`SettingsState`] a settings page edits: one per module, plus the bar,
+/// the overlay as a whole and the keybinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsGroup {
+    Bar,
+    Overlay,
+    Apps,
+    Lock,
+    Power,
+    Keybinds,
+}
+
+/// Settings changed from the overlay, one group per module. `None` = use config.yaml.
+///
+/// Saved in `overrides.yaml` as `settings: { bar: …, apps: …, lock: … }`. The flat layout of
+/// older versions (`settings: { height: …, apps_grid: … }` and a top-level `lock_settings:`)
+/// still loads.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SettingsRepr")]
+pub struct SettingsState {
+    #[serde(skip_serializing_if = "is_default")]
+    pub bar: BarSettings,
+    #[serde(skip_serializing_if = "is_default")]
+    pub overlay: OverlaySettings,
+    #[serde(skip_serializing_if = "is_default")]
+    pub apps: AppsSettings,
+    #[serde(skip_serializing_if = "is_default")]
+    pub lock: LockSettings,
+    #[serde(skip_serializing_if = "is_default")]
+    pub power: PowerSettings,
+    #[serde(skip_serializing_if = "is_default")]
+    pub keybinds: KeybindSettings,
+}
+
+/// What a `settings:` mapping may hold: the per-module groups, or the older flat fields.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SettingsRepr {
+    bar: BarSettings,
+    overlay: OverlaySettings,
+    apps: AppsSettings,
+    lock: LockSettings,
+    power: PowerSettings,
+    keybinds: KeybindSettings,
+    // The flat layout from before the per-module groups.
+    bar_enabled: Option<bool>,
+    position: Option<BarPosition>,
+    floating_islands: Option<bool>,
+    layer: Option<BarLayer>,
+    height: Option<i32>,
+    spacing: Option<i32>,
+    edge_margin: Option<i32>,
+    side_margin: Option<i32>,
+    exclusive_zone: Option<bool>,
+    left: Option<Vec<String>>,
+    center: Option<Vec<String>>,
+    right: Option<Vec<String>>,
+    apps_grid: Option<bool>,
+    app_grid_columns: Option<u32>,
+    leader_columns: Option<u32>,
+    relative_numbers: Option<bool>,
+    overlay_width: Option<i32>,
+    ignore_lid: Option<bool>,
+    module_keys: Option<BTreeMap<String, String>>,
+    shortcuts: Option<Vec<ShortcutConfig>>,
+}
+
+impl From<SettingsRepr> for SettingsState {
+    fn from(r: SettingsRepr) -> Self {
+        // A value in its group wins over the same value in the flat layout.
+        let mut s = Self {
+            bar: r.bar,
+            overlay: r.overlay,
+            apps: r.apps,
+            lock: r.lock,
+            power: r.power,
+            keybinds: r.keybinds,
+        };
+        let bar = &mut s.bar;
+        bar.enabled = bar.enabled.or(r.bar_enabled);
+        bar.position = bar.position.or(r.position);
+        bar.floating_islands = bar.floating_islands.or(r.floating_islands);
+        bar.layer = bar.layer.or(r.layer);
+        bar.height = bar.height.or(r.height);
+        bar.spacing = bar.spacing.or(r.spacing);
+        bar.edge_margin = bar.edge_margin.or(r.edge_margin);
+        bar.side_margin = bar.side_margin.or(r.side_margin);
+        bar.exclusive_zone = bar.exclusive_zone.or(r.exclusive_zone);
+        bar.left = bar.left.take().or(r.left);
+        bar.center = bar.center.take().or(r.center);
+        bar.right = bar.right.take().or(r.right);
+        let ov = &mut s.overlay;
+        ov.relative_numbers = ov.relative_numbers.or(r.relative_numbers);
+        ov.width = ov.width.or(r.overlay_width);
+        ov.leader_columns = ov.leader_columns.or(r.leader_columns);
+        s.apps.grid = s.apps.grid.or(r.apps_grid);
+        s.apps.grid_columns = s.apps.grid_columns.or(r.app_grid_columns);
+        s.power.ignore_lid = s.power.ignore_lid.or(r.ignore_lid);
+        s.keybinds.modules = s.keybinds.modules.take().or(r.module_keys);
+        s.keybinds.shortcuts = s.keybinds.shortcuts.take().or(r.shortcuts);
+        s
+    }
 }
 
 impl SettingsState {
     pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+        is_default(self)
+    }
+
+    /// `true` when the group holds no changes.
+    pub fn group_is_empty(&self, group: SettingsGroup) -> bool {
+        match group {
+            SettingsGroup::Bar => is_default(&self.bar),
+            SettingsGroup::Overlay => is_default(&self.overlay),
+            SettingsGroup::Apps => is_default(&self.apps),
+            SettingsGroup::Lock => is_default(&self.lock),
+            SettingsGroup::Power => is_default(&self.power),
+            SettingsGroup::Keybinds => is_default(&self.keybinds),
+        }
+    }
+
+    /// Forgets the group's changes, so config.yaml applies again.
+    pub fn reset_group(&mut self, group: SettingsGroup) {
+        match group {
+            SettingsGroup::Bar => self.bar = BarSettings::default(),
+            SettingsGroup::Overlay => self.overlay = OverlaySettings::default(),
+            SettingsGroup::Apps => self.apps = AppsSettings::default(),
+            SettingsGroup::Lock => self.lock = LockSettings::default(),
+            SettingsGroup::Power => self.power = PowerSettings::default(),
+            SettingsGroup::Keybinds => self.keybinds = KeybindSettings::default(),
+        }
+    }
+
+    /// Takes lock settings saved under the old top-level `lock_settings:` key.
+    fn adopt_legacy_lock(&mut self, legacy: LockSettings) {
+        if is_default(&self.lock) {
+            self.lock = legacy;
+        }
+    }
+}
+
+impl Overrides {
+    fn into_settings(self) -> SettingsState {
+        let mut s = self.settings;
+        s.adopt_legacy_lock(self.lock_settings);
+        s
     }
 }
 
 impl Config {
-    /// Bar settings with the overlay's layout changes applied.
+    /// Bar settings with the overlay's changes applied.
     pub fn effective_bar(&self, state: &RuntimeState) -> BarConfig {
-        let s = &state.settings;
+        let s = &state.settings.bar;
         let mut bar = self.bar.clone();
-        bar.enabled = s.bar_enabled.unwrap_or(bar.enabled);
+        bar.enabled = s.enabled.unwrap_or(bar.enabled);
         bar.position = s.position.unwrap_or(bar.position);
         bar.floating_islands = s.floating_islands.unwrap_or(bar.floating_islands);
         bar.layer = s.layer.unwrap_or(bar.layer);
@@ -1302,23 +1479,23 @@ impl Config {
         cfg
     }
 
-    /// Overlay settings with the overlay's layout changes applied.
+    /// Overlay settings with the overlay's and the app launcher's changes applied.
     pub fn effective_vim(&self, state: &RuntimeState) -> VimConfig {
-        let s = &state.settings;
+        let (ov, apps) = (&state.settings.overlay, &state.settings.apps);
         let mut vim = self.vim.clone();
-        vim.apps_grid = s.apps_grid.unwrap_or(vim.apps_grid);
-        vim.app_grid_columns = s.app_grid_columns.unwrap_or(vim.app_grid_columns);
-        vim.leader_columns = s.leader_columns.unwrap_or(vim.leader_columns);
-        vim.relative_numbers = s.relative_numbers.unwrap_or(vim.relative_numbers);
-        vim.overlay_width = s.overlay_width.unwrap_or(vim.overlay_width);
+        vim.apps_grid = apps.grid.unwrap_or(vim.apps_grid);
+        vim.app_grid_columns = apps.grid_columns.unwrap_or(vim.app_grid_columns);
+        vim.leader_columns = ov.leader_columns.unwrap_or(vim.leader_columns);
+        vim.relative_numbers = ov.relative_numbers.unwrap_or(vim.relative_numbers);
+        vim.overlay_width = ov.width.unwrap_or(vim.overlay_width);
         vim
     }
 
     /// Keybinds with the Keybinds page's changes applied.
     pub fn effective_keybinds(&self, state: &RuntimeState) -> KeybindsConfig {
-        let s = &state.settings;
+        let s = &state.settings.keybinds;
         let mut kb = self.keybinds.clone();
-        if let Some(keys) = &s.module_keys {
+        if let Some(keys) = &s.modules {
             for (id, key) in keys {
                 kb.modules.insert(id.clone(), key.clone());
             }
@@ -1329,9 +1506,9 @@ impl Config {
         kb
     }
 
-    /// Idle settings with the overlay's changes applied.
+    /// Idle settings with the lock & idle and power changes applied.
     pub fn effective_idle(&self, state: &RuntimeState) -> IdleConfig {
-        let s = &state.lock_settings;
+        let s = &state.settings.lock;
         let mut idle = self.idle.clone();
         idle.auto_lock = s.auto_lock.unwrap_or(idle.auto_lock);
         idle.lock_after = s.lock_after.unwrap_or(idle.lock_after);
@@ -1340,13 +1517,13 @@ impl Config {
         idle.lock_before_sleep = s.lock_before_sleep.unwrap_or(idle.lock_before_sleep);
         idle.respect_inhibitors = s.respect_inhibitors.unwrap_or(idle.respect_inhibitors);
         idle.keep_awake = s.keep_awake.unwrap_or(idle.keep_awake);
-        idle.ignore_lid = state.settings.ignore_lid.unwrap_or(idle.ignore_lid);
+        idle.ignore_lid = state.settings.power.ignore_lid.unwrap_or(idle.ignore_lid);
         idle
     }
 
     /// Lockscreen settings with the overlay's changes applied.
     pub fn effective_lock(&self, state: &RuntimeState) -> LockConfig {
-        let s = &state.lock_settings;
+        let s = &state.settings.lock;
         let mut lock = self.lock.clone();
         lock.background = s.background.unwrap_or(lock.background);
         lock.blur = s.blur.unwrap_or(lock.blur);
@@ -1470,11 +1647,11 @@ lock:
         let mut state = RuntimeState::default();
         assert_eq!(cfg.effective_bar(&state).height, cfg.bar.height);
 
-        state.settings.position = Some(BarPosition::Bottom);
-        state.settings.edge_margin = Some(6);
-        state.settings.side_margin = Some(12);
-        state.settings.center = Some(vec!["clock".to_string()]);
-        state.settings.leader_columns = Some(4);
+        state.settings.bar.position = Some(BarPosition::Bottom);
+        state.settings.bar.edge_margin = Some(6);
+        state.settings.bar.side_margin = Some(12);
+        state.settings.bar.center = Some(vec!["clock".to_string()]);
+        state.settings.overlay.leader_columns = Some(4);
         let bar = cfg.effective_bar(&state);
         assert_eq!(bar.position, BarPosition::Bottom);
         assert_eq!((bar.margin_bottom, bar.margin_top), (6, 0));
@@ -1489,11 +1666,56 @@ lock:
 
         // Overrides saved before the layout page became the settings page still load.
         let o: Overrides = serde_yaml::from_str("layout:\n  height: 30\n").unwrap();
-        assert_eq!(o.settings.height, Some(30));
+        assert_eq!(o.settings.bar.height, Some(30));
 
-        state.settings.ignore_lid = Some(true);
+        state.settings.power.ignore_lid = Some(true);
         assert!(cfg.effective_idle(&state).ignore_lid);
         assert!(!cfg.idle.ignore_lid);
+    }
+
+    #[test]
+    fn settings_are_saved_per_module() {
+        let mut s = SettingsState::default();
+        s.apps.grid = Some(false);
+        s.lock.blur = Some(8);
+        let yaml = serde_yaml::to_string(&Overrides {
+            settings: s.clone(),
+            lock_settings: LockSettings::default(),
+        })
+        .unwrap();
+        assert!(yaml.contains("apps:\n    grid: false"), "{yaml}");
+        // Groups without changes are left out.
+        assert!(!yaml.contains("bar:"), "{yaml}");
+        let back: Overrides = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(back.into_settings(), s);
+
+        s.reset_group(SettingsGroup::Apps);
+        assert!(s.group_is_empty(SettingsGroup::Apps));
+        assert!(!s.group_is_empty(SettingsGroup::Lock));
+    }
+
+    #[test]
+    fn flat_overrides_move_into_their_module() {
+        let o: Overrides = serde_yaml::from_str(
+            "lock_settings:\n  blur: 4\nsettings:\n  apps_grid: false\n  ignore_lid: true\n  \
+             overlay_width: 960\n  module_keys:\n    wifi: W\n",
+        )
+        .unwrap();
+        let s = o.into_settings();
+        assert_eq!(s.apps.grid, Some(false));
+        assert_eq!(s.power.ignore_lid, Some(true));
+        assert_eq!(s.overlay.width, Some(960));
+        assert_eq!(s.lock.blur, Some(4));
+        assert_eq!(
+            s.keybinds.modules.as_ref().and_then(|m| m.get("wifi")),
+            Some(&"W".to_string())
+        );
+
+        // Lock settings an old state.yaml still holds.
+        let mut state: RuntimeState = serde_yaml::from_str("lock_settings:\n  grace: 5\n").unwrap();
+        let legacy = std::mem::take(&mut state.legacy_lock_settings);
+        state.settings.adopt_legacy_lock(legacy);
+        assert_eq!(state.settings.lock.grace, Some(5));
     }
 
     #[test]

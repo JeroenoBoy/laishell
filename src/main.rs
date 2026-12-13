@@ -78,6 +78,8 @@ enum WallpaperCmd {
     Random,
     /// Cycle playback mode (Auto AC -> Animated -> Static).
     ToggleMode,
+    /// Rapid-fire through random wallpapers for 5 seconds (needs the running daemon).
+    RapidFire,
     /// List discovered wallpapers.
     List,
 }
@@ -186,6 +188,8 @@ fn handle_wallpaper_cli(action: WallpaperCmd, config_path: Option<PathBuf>) -> R
             let _ = write_line_safe(&msg)?;
             Ok(())
         }
+        WallpaperCmd::RapidFire => dispatch_ipc(&IpcRequest::WallpaperRapidFire)
+            .map_err(|e| format!("rapid fire needs the laishell daemon ({e})")),
         WallpaperCmd::ToggleMode => {
             let next = wallpaper::effective_animation_mode(&cfg.wallpaper, &state).next();
             state.animation_mode = Some(next);

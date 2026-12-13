@@ -1,14 +1,19 @@
+pub mod bluetooth_view;
+pub mod components;
 mod display_stage;
 pub mod overlay;
 mod thumbs;
-mod wifi_view;
+pub mod theme_fade;
+pub mod wallcanvas;
+pub mod wallfade;
+pub mod wifi_view;
 
 use crate::bar::widgets::{bar_action_to_ipc, BarAction};
 use crate::bar::BarManager;
 use crate::config::{load_config, RuntimeState};
 use crate::ipc::{self, IpcRequest};
 use crate::modules::ModuleRegistry;
-use crate::system::{hyprland, stats, wallpaper};
+use crate::system::{hyprland, stats, wallcolors, wallpaper};
 use crate::theme;
 use crate::ui::overlay::{CommandOverlay, OverlaySignal};
 use gtk4::gdk;
@@ -49,6 +54,8 @@ pub fn run_daemon(
 
         // Restore last active wallpaper if enabled
         wallpaper::restore_last_wallpaper(&config.wallpaper, &mut state);
+        // First run (or wallpaper not restored): give the `pywal` theme colours to show.
+        wallcolors::ensure(&config.wallpaper);
 
         // Build extensible module registry
         let mut registry = ModuleRegistry::from_config(&config);
@@ -64,7 +71,8 @@ pub fn run_daemon(
             .unwrap_or(&config.theme)
             .to_string();
         let initial_theme = theme::resolve_theme(&config, &active_theme_name);
-        css_provider.load_from_string(&theme::generate_css(&config, &initial_theme));
+        let theme_fader = theme_fade::ThemeFader::new(css_provider.clone());
+        theme_fader.set(&config, &initial_theme);
 
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
@@ -99,12 +107,19 @@ pub fn run_daemon(
         );
 
         let current_config = Rc::new(RefCell::new(config.clone()));
+        watch_pywal_colors(&theme_fader, &current_config);
 
         // Shortcut hotkeys (`keybinds.shortcuts[].global`) are registered with Hyprland.
         apply_global_hotkeys(&config);
 
         // Built-in lockscreen (`laishell lock`) and polkit password pop-up.
         let lock_screen = crate::lock::LockScreen::new();
+        {
+            let ov_ref = Rc::clone(&overlay);
+            lock_screen.connect_started(move || {
+                ov_ref.borrow_mut().close();
+            });
+        }
         let polkit_agent = crate::polkit::PolkitAgent::start(&config.polkit);
         // Notification pop-ups and history (`org.freedesktop.Notifications`).
         let notify_daemon = crate::notify::NotificationDaemon::start(&config.notifications);
@@ -227,7 +242,7 @@ pub fn run_daemon(
 
         // Handle overlay signals (live theme switching, config reload, mode badge sync)
         {
-            let css_prov = css_provider.clone();
+            let fader = Rc::clone(&theme_fader);
             let cfg_ref = Rc::clone(&current_config);
             let bar_mgr = Rc::clone(&bar_manager);
             let ov_ref = Rc::clone(&overlay);
@@ -244,8 +259,8 @@ pub fn run_daemon(
                         OverlaySignal::ApplyTheme(name) => {
                             let cfg = cfg_ref.borrow().clone();
                             let resolved = theme::resolve_theme(&cfg, &name);
-                            css_prov.load_from_string(&theme::generate_css(&cfg, &resolved));
                             theme::run_theme_hook(&cfg, &resolved);
+                            fader.fade_to(&cfg, resolved);
                         }
                         OverlaySignal::ReloadConfig => {
                             let (new_cfg, _) = load_config(Some(&cfg_path_reload));
@@ -261,7 +276,7 @@ pub fn run_daemon(
                                 .unwrap_or(&new_cfg.theme)
                                 .to_string();
                             let resolved = theme::resolve_theme(&new_cfg, &theme_name);
-                            css_prov.load_from_string(&theme::generate_css(&new_cfg, &resolved));
+                            fader.fade_to(&new_cfg, resolved);
 
                             bar_mgr.borrow_mut().rebuild(&app_ref, &new_cfg, &bar_tx);
                             ov_ref
@@ -284,6 +299,7 @@ pub fn run_daemon(
                             idle_ctl.reload(&cfg);
                         }
                         OverlaySignal::VisibilityChanged(open) => {
+                            idle_ctl.set_overlay_open(open);
                             bar_mgr
                                 .borrow()
                                 .set_mode_label(if open { " CMD" } else { " VIM" });
@@ -298,7 +314,7 @@ pub fn run_daemon(
             let ov_ref = Rc::clone(&overlay);
             let cfg_ref = Rc::clone(&current_config);
             let bar_mgr = Rc::clone(&bar_manager);
-            let css_prov = css_provider.clone();
+            let fader = Rc::clone(&theme_fader);
             let app_ref = app.clone();
             let bar_tx = bar_action_tx.clone();
             let cfg_path_reload = resolved_cfg_path.clone();
@@ -342,7 +358,7 @@ pub fn run_daemon(
                                 .unwrap_or(&new_cfg.theme)
                                 .to_string();
                             let resolved = theme::resolve_theme(&new_cfg, &theme_name);
-                            css_prov.load_from_string(&theme::generate_css(&new_cfg, &resolved));
+                            fader.fade_to(&new_cfg, resolved);
                             bar_mgr.borrow_mut().rebuild(&app_ref, &new_cfg, &bar_tx);
                             ov_ref
                                 .borrow_mut()
@@ -366,6 +382,12 @@ pub fn run_daemon(
                             let cfg = cfg_ref.borrow().clone();
                             let mut st = RuntimeState::load();
                             let _ = wallpaper::apply_random(&cfg.wallpaper, &mut st);
+                        }
+                        IpcRequest::WallpaperRapidFire => {
+                            let cfg = cfg_ref.borrow().clone();
+                            if let Err(e) = wallpaper::rapid_fire(&cfg.wallpaper) {
+                                eprintln!("laishell: {e}");
+                            }
                         }
                         IpcRequest::WallpaperToggleAnimated => {
                             let cfg = cfg_ref.borrow().clone();
@@ -402,6 +424,48 @@ pub fn run_daemon(
     let empty_args: Vec<String> = Vec::new();
     app.run_with_args(&empty_args);
     Ok(())
+}
+
+thread_local! {
+    /// Keeps the colour-file monitors alive for the daemon's lifetime.
+    static PYWAL_MONITORS: RefCell<Vec<gtk4::gio::FileMonitor>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Restyles the shell when the `pywal` theme is active and its colours change: laishell writes
+/// new ones on every wallpaper change (from any process, e.g. `laishell wallpaper random`), and
+/// pywal writes its own when run by hand.
+fn watch_pywal_colors(
+    fader: &Rc<theme_fade::ThemeFader>,
+    cfg: &Rc<RefCell<crate::config::Config>>,
+) {
+    use gtk4::gio::{self, FileMonitorEvent, FileMonitorFlags};
+
+    for path in theme::pywal_sources() {
+        let Ok(monitor) = gio::File::for_path(&path)
+            .monitor_file(FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        else {
+            continue;
+        };
+        let fader = Rc::clone(fader);
+        let cfg = Rc::clone(cfg);
+        monitor.connect_changed(move |_, _, _, event| {
+            // Writes land as a create (laishell renames into place) or a finished change (pywal).
+            if !matches!(
+                event,
+                FileMonitorEvent::Created | FileMonitorEvent::ChangesDoneHint
+            ) {
+                return;
+            }
+            let cfg = cfg.borrow();
+            let state = RuntimeState::load();
+            let active = state.active_theme.as_deref().unwrap_or(&cfg.theme);
+            if active.eq_ignore_ascii_case("pywal") {
+                let resolved = theme::resolve_theme(&cfg, active);
+                fader.fade_to(&cfg, resolved);
+            }
+        });
+        PYWAL_MONITORS.with(|m| m.borrow_mut().push(monitor));
+    }
 }
 
 /// Registers the shortcut hotkeys with Hyprland on a worker thread (`hyprctl` round trips).

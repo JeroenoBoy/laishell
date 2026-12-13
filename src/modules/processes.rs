@@ -17,6 +17,7 @@ use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
 use crate::system::monitor::{self, bytes, duration, Proc, Sampler, Snapshot};
+use crate::ui::components::{back_item, bit, chip_item, format_facts, format_keys, hero_item};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -109,6 +110,8 @@ pub struct ProcessesModule {
     /// Per app group: `(root pid, app name, icon)` once resolved.
     group_apps: Mutex<HashMap<String, (u32, Option<AppMatch>)>>,
     live: Arc<Live>,
+    /// Framed header (hero card + chips) built by the last `items()` call.
+    header: Mutex<Vec<ModuleItem>>,
 }
 
 impl Default for ProcessesModule {
@@ -310,7 +313,8 @@ fn proc_item(p: &Proc, tab: Option<&str>, title: String) -> ModuleItem {
         .with_badge(badge, style)
         .with_search(format!("{} {} {} {}", p.name, p.pid, p.user, p.cmd))
         .with_meta("pid", p.pid.to_string())
-        .with_meta("name", p.name.clone());
+        .with_meta("name", p.name.clone())
+        .with_meta("keys", format_keys(&[("↵", "details"), ("d", "terminate")]));
     if let Some(tab) = tab {
         item = item.with_meta("tab", tab);
     }
@@ -425,6 +429,7 @@ impl ProcessesModule {
             apps: Mutex::new(None),
             icon_cache: Mutex::new(HashMap::new()),
             group_apps: Mutex::new(HashMap::new()),
+            header: Mutex::new(Vec::new()),
             live: Arc::new(Live {
                 interval_ms: AtomicU64::new(1500),
                 ..Live::default()
@@ -628,15 +633,189 @@ impl ProcessesModule {
                 .with_badge(self.sort().label(), BadgeStyle::Accent)
                 .with_meta("tab", tab)
                 .with_meta("control", "sort")
-                .with_section(format!("{count} shown")),
+                .with_section(format!("{count} shown"))
+                .with_meta("keys", format_keys(&[("↵", "change"), ("Space", "change")])),
             ModuleItem::new(format!("scope:{tab}"), "Showing")
                 .with_subtitle("Enter switches between your processes and everyone's")
                 .with_icon("󰀄")
                 .with_badge(if all { "All users" } else { "Yours" }, BadgeStyle::Accent)
                 .with_meta("tab", tab)
                 .with_meta("control", "scope")
-                .with_section(format!("{count} shown")),
+                .with_section(format!("{count} shown"))
+                .with_meta("keys", format_keys(&[("↵", "switch"), ("a", "switch")])),
         ]
+    }
+
+    /// Framed hero card + quick-action chips: totals, sort and scope of the list, or the
+    /// summary of the app group / process being inspected (with a back pill).
+    fn build_header(&self, s: &Snapshot) -> Vec<ModuleItem> {
+        let sort = self.sort();
+        let all = self.all_users.load(Ordering::SeqCst);
+        let scope = if all { "All users" } else { "Yours" };
+        let sort_chip = || {
+            chip_item(
+                "__chip:s",
+                's',
+                "Sort",
+                format!("By {}", self.sort().label()),
+                "󰒺",
+                false,
+            )
+        };
+        let refresh_chip = || {
+            chip_item(
+                "__chip:r",
+                'r',
+                "Refresh",
+                "Re-read processes",
+                "󰑓",
+                false,
+            )
+        };
+        let mut header = Vec::new();
+        match self.view() {
+            View::List => {
+                let procs = self.visible(s);
+                let apps = self.app_groups(&procs).len();
+                let running = procs.iter().filter(|p| p.state == 'R').count();
+                header.push(
+                    hero_item(
+                        "__hero",
+                        format!("{} processes", procs.len()),
+                        format!("{apps} apps · {running} running · {scope}"),
+                        "󰒋",
+                    )
+                    .with_meta("eyebrow", "Process manager · live")
+                    .with_meta("on", bit(true))
+                    .with_meta(
+                        "facts",
+                        format_facts(&[
+                            ("Processes", &procs.len().to_string()),
+                            ("Apps", &apps.to_string()),
+                            ("Sort", sort.label()),
+                            ("Scope", scope),
+                        ]),
+                    )
+                    .with_badge(format!("By {}", sort.label()), BadgeStyle::Accent),
+                );
+                header.push(sort_chip());
+                header.push(chip_item(
+                    "__chip:a",
+                    'a',
+                    "Scope",
+                    scope,
+                    "󰀄",
+                    all,
+                ));
+                header.push(refresh_chip());
+            }
+            View::Group(name) => {
+                header.push(back_item("Processes"));
+                match self
+                    .app_groups(&self.visible(s))
+                    .into_iter()
+                    .find(|(g, _)| g.name == name)
+                {
+                    Some((g, _)) => header.push(
+                        hero_item(
+                            "__hero",
+                            g.name.clone(),
+                            format!("Owned by {} · d ends the whole app", g.user),
+                            "󰀻",
+                        )
+                            .with_meta("eyebrow", "App")
+                            .with_meta("on", bit(true))
+                            .with_meta(
+                                "facts",
+                                format_facts(&[
+                                    ("Processes", &g.pids.len().to_string()),
+                                    ("CPU", &format!("{:.1}%", g.cpu)),
+                                    ("Memory", &bytes(g.rss as f64)),
+                                    ("User", &g.user),
+                                ]),
+                            )
+                            .with_badge(
+                                format!(
+                                    "{} process{}",
+                                    g.pids.len(),
+                                    if g.pids.len() == 1 { "" } else { "es" }
+                                ),
+                                BadgeStyle::Accent,
+                            ),
+                    ),
+                    None => header.push(
+                        hero_item(
+                            "__hero",
+                            format!("{name} is no longer running"),
+                            "Esc goes back to the app list",
+                            "󰅚",
+                        )
+                        .with_meta("eyebrow", "App")
+                        .with_meta("on", "0")
+                        .with_badge("Gone", BadgeStyle::Warning),
+                    ),
+                }
+                header.push(sort_chip());
+                header.push(refresh_chip());
+            }
+            View::Process(pid) => {
+                header.push(back_item("Processes"));
+                let hero = match s.procs.iter().find(|p| p.pid == pid) {
+                    Some(p) => hero_item("__hero", p.name.clone(), p.cmd.clone(), "󰘔")
+                        .with_meta("eyebrow", format!("Process {pid}"))
+                        .with_meta("on", bit(p.state == 'R'))
+                        .with_meta(
+                            "facts",
+                            format_facts(&[
+                                ("PID", &p.pid.to_string()),
+                                ("User", &p.user),
+                                ("CPU", &format!("{:.1}%", p.cpu)),
+                                ("Memory", &bytes(p.rss as f64)),
+                            ]),
+                        )
+                        .with_badge(state_label(p.state), BadgeStyle::Normal),
+                    None => hero_item(
+                        "__hero",
+                        format!("Process {pid} has exited"),
+                        "Esc goes back to the process list",
+                        "󰅚",
+                    )
+                    .with_meta("eyebrow", "Process")
+                    .with_meta("on", "0")
+                    .with_badge("Gone", BadgeStyle::Warning),
+                };
+                header.push(hero);
+                header.push(refresh_chip());
+            }
+        }
+        header
+    }
+
+    /// Single-key quick actions from the header chips (`header_items` with a `key` meta).
+    fn trigger_shortcut(&self, key: char, _ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        match key {
+            's' => {
+                let next = self.sort().next();
+                if let Ok(mut s) = self.sort.lock() {
+                    *s = next;
+                }
+                ModuleOutcome::Refresh(Some(format!("Sorted by {}", next.label())))
+            }
+            'a' => {
+                let all = !self.all_users.load(Ordering::SeqCst);
+                self.all_users.store(all, Ordering::SeqCst);
+                ModuleOutcome::Refresh(Some(
+                    if all {
+                        "Showing everyone's processes"
+                    } else {
+                        "Showing your processes"
+                    }
+                    .to_string(),
+                ))
+            }
+            'r' => ModuleOutcome::Refresh(None),
+            _ => ModuleOutcome::Stay(None),
+        }
     }
 
     fn list_items(&self, s: &Snapshot) -> Vec<ModuleItem> {
@@ -671,7 +850,8 @@ impl ProcessesModule {
                     .with_search(format!("{display} {}", g.user))
                     .with_meta("tab", TAB_APPS)
                     .with_meta("tab_icon", "󰀻")
-                    .with_meta("group", g.name.clone()),
+                    .with_meta("group", g.name.clone())
+                    .with_meta("keys", format_keys(&[("↵", "list"), ("d", "end app")])),
             );
         }
 
@@ -727,7 +907,8 @@ impl ProcessesModule {
             .with_icon("󰅙")
             .with_badge(badge, BadgeStyle::Normal)
             .with_section("Actions")
-            .with_meta("group", g.name.clone())];
+            .with_meta("group", g.name.clone())
+            .with_meta("keys", format_keys(&[("↵", "run"), ("d", "end app")]))];
         items.extend(
             members
                 .iter()
@@ -751,6 +932,7 @@ impl ProcessesModule {
                 .with_icon(icon)
                 .with_section(sec)
                 .with_meta("copy", value)
+                .with_meta("keys", format_keys(&[("↵", "copy")]))
         };
         let mut items = vec![
             info("name", "Name · Enter copies", p.name.clone(), "󰘔"),
@@ -779,7 +961,8 @@ impl ProcessesModule {
                         BadgeStyle::Accent,
                     )
                     .with_section(sec)
-                    .with_meta("nice", nice.to_string()),
+                    .with_meta("nice", nice.to_string())
+                    .with_meta("keys", format_keys(&[("h/l", "priority")])),
             );
         }
         if let (Some(r), Some(w)) = (extra.read_bytes, extra.write_bytes) {
@@ -824,7 +1007,8 @@ impl ProcessesModule {
                     .with_subtitle("Parent · Enter opens it")
                     .with_icon("󰁝")
                     .with_section(sec)
-                    .with_meta("goto", parent.pid.to_string()),
+                    .with_meta("goto", parent.pid.to_string())
+                    .with_meta("keys", format_keys(&[("↵", "open")])),
             );
         }
         for c in s.procs.iter().filter(|x| x.ppid == pid) {
@@ -840,6 +1024,7 @@ impl ProcessesModule {
                 .with_subtitle(sub)
                 .with_icon(icon)
                 .with_section("Actions")
+                .with_meta("keys", format_keys(&[("↵", "run")]))
         };
         items.push(act("term", "Terminate", "Ask it to quit (SIGTERM)", "󰅙"));
         items.push(act("kill", "Kill", "Stop it at once (SIGKILL)", "󰚌"));
@@ -996,14 +1181,15 @@ impl CommandModule for ProcessesModule {
             View::List => vec![
                 ("Tab", "apps / list / tree"),
                 ("/", "filter"),
-                ("Space", "sort"),
+                ("s", "sort"),
+                ("a", "scope"),
                 ("Enter", "open"),
                 ("d", "terminate"),
                 ("Esc", "back"),
             ],
             View::Group(_) => vec![
                 ("Enter", "details"),
-                ("Space", "sort"),
+                ("s", "sort"),
                 ("d", "terminate"),
                 ("Esc", "back"),
             ],
@@ -1021,22 +1207,34 @@ impl CommandModule for ProcessesModule {
             .interval_ms
             .store(ctx.config.monitor.interval_ms.max(500), Ordering::SeqCst);
         let snap = self.snapshot();
-        match self.view() {
+        let items = match self.view() {
             View::List => self.list_items(&snap),
             View::Group(name) => self.group_items(&snap, &name),
             View::Process(pid) => self.process_items(&snap, pid),
-        }
+        };
+        *self.header.lock().unwrap_or_else(|e| e.into_inner()) = self.build_header(&snap);
+        items
+    }
+
+    fn header_items(&self) -> Vec<ModuleItem> {
+        self.header
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     fn activate(
         &self,
         item: Option<&ModuleItem>,
         action: ItemAction,
-        _ctx: &mut ModuleContext<'_>,
+        ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome {
         let Some(item) = item else {
             return ModuleOutcome::Stay(None);
         };
+        if let Some(key) = item.id.strip_prefix("__chip:").and_then(|k| k.chars().next()) {
+            return self.trigger_shortcut(key, ctx);
+        }
         let pid: Option<u32> = item.meta.get("pid").and_then(|p| p.parse().ok());
         let snap = self.snapshot();
 
@@ -1262,6 +1460,10 @@ impl CommandModule for ProcessesModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::components::item_role;
+
+    /// Keys the overlay never hands to a module (movement, modes, counts).
+    const RESERVED: &str = "jklhgGmq/:- 0123456789";
 
     fn p(pid: u32, ppid: u32, name: &str, user: &str) -> Proc {
         Proc {
@@ -1340,6 +1542,101 @@ mod tests {
                 "   └─ Isolated Web Co",
             ]
         );
+    }
+
+    #[test]
+    fn chips_use_free_keys_and_are_handled() {
+        let m = ProcessesModule::new();
+        let cfg = crate::config::Config::default();
+        let mut state = crate::config::RuntimeState::default();
+        let mut ctx = ModuleContext {
+            config: &cfg,
+            state: &mut state,
+        };
+        let snap = Snapshot {
+            procs: sample(),
+            ..Default::default()
+        };
+        let header = m.build_header(&snap);
+        let chips: Vec<&ModuleItem> = header.iter().filter(|i| item_role(i) == "chip").collect();
+        assert_eq!(chips.len(), 3);
+        for chip in &chips {
+            let key = chip.meta["key"].chars().next().unwrap();
+            assert!(
+                !RESERVED.contains(key),
+                "chip key `{key}` shadows navigation"
+            );
+        }
+
+        let scope = chips.iter().find(|c| c.id == "__chip:a").unwrap();
+        assert!(matches!(
+            m.activate(Some(scope), ItemAction::Select, &mut ctx),
+            ModuleOutcome::Refresh(_)
+        ));
+        assert!(m.all_users.load(Ordering::SeqCst));
+
+        let sort = chips.iter().find(|c| c.id == "__chip:s").unwrap();
+        assert!(matches!(
+            m.activate(Some(sort), ItemAction::Select, &mut ctx),
+            ModuleOutcome::Refresh(_)
+        ));
+        assert_eq!(m.sort(), Sort::Memory);
+    }
+
+    #[test]
+    fn group_header_has_a_back_pill_and_the_group_facts() {
+        let m = ProcessesModule::new();
+        m.all_users.store(true, Ordering::SeqCst);
+        let snap = Snapshot {
+            procs: sample(),
+            ..Default::default()
+        };
+        m.push(View::Group("kitty".to_string()));
+
+        let header = m.build_header(&snap);
+        assert_eq!(
+            header[0].meta.get("role").map(String::as_str),
+            Some("back")
+        );
+        assert_eq!(header[0].title, "Processes");
+        assert_eq!(
+            header[1].meta.get("role").map(String::as_str),
+            Some("hero")
+        );
+        assert_eq!(header[1].title, "kitty");
+        let facts = header[1].meta.get("facts").cloned().unwrap_or_default();
+        assert!(facts.contains("Processes\t4"), "{facts}");
+        assert!(facts.contains("CPU\t"), "{facts}");
+        let keys: Vec<&str> = header
+            .iter()
+            .filter_map(|i| i.meta.get("key"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["s", "r"]);
+    }
+
+    #[test]
+    fn list_header_offers_sort_scope_and_refresh() {
+        let m = ProcessesModule::new();
+        m.all_users.store(true, Ordering::SeqCst);
+        let snap = Snapshot {
+            procs: sample(),
+            ..Default::default()
+        };
+        let header = m.build_header(&snap);
+        assert_eq!(
+            header[0].meta.get("role").map(String::as_str),
+            Some("hero")
+        );
+        let facts = header[0].meta.get("facts").cloned().unwrap_or_default();
+        assert!(facts.contains("Sort\t"), "{facts}");
+        assert!(facts.contains("Scope\tAll users"), "{facts}");
+        let keys: Vec<&str> = header
+            .iter()
+            .filter_map(|i| i.meta.get("key"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["s", "a", "r"]);
     }
 
     #[test]

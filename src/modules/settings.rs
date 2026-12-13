@@ -1,17 +1,23 @@
-//! `o` — Settings, split into sub-menus:
-//! - **Bar**: on/off, position, islands or full width, reserve space, above/below windows
-//! - **Size & spacing**: height, widget spacing, edge and side gaps
-//! - **Widgets**: which widgets sit on the left, center or right, and in what order
-//! - **Overlay**: launcher grid/list and columns, leader columns, line numbers, content width
-//! - **Power**: keep running with the lid closed
-//! - **Keybinds**: leader keys of modules, and shortcuts that run a `:` command from a leader key
-//!   and/or a global Hyprland hotkey
+//! `o` — Settings. Every page edits one group of settings, and the menu lists them by owner:
+//! - **Bar**
+//!   - **Bar**: on/off, position, islands or full width, reserve space, above/below windows
+//!   - **Size & spacing**: height, widget spacing, edge and side gaps
+//!   - **Widgets**: which widgets sit on the left, center or right, and in what order
+//! - **Overlay**
+//!   - **Overlay**: line numbers and content width, for every module's view
+//!   - **Keybinds**: leader keys of modules, and shortcuts that run a `:` command from a leader
+//!     key and/or a global Hyprland hotkey
+//! - **Modules**: one page per module with settings
+//!   - **Applications**: launcher grid/list and columns
+//!   - **Lock & idle**: auto lock, screen off, suspend, keep awake, lockscreen look
+//!   - **Power**: keep running with the lid closed
 //!
-//! Changes are saved in the runtime state file (they win over config.yaml) and apply at once.
+//! Changes are saved per group in the overrides file (they win over config.yaml) and apply at
+//! once. `d` on a menu row, or the reset row at the bottom of a page, forgets one group's changes.
 
 use crate::config::{
-    BarConfig, BarLayer, BarPosition, IdleConfig, KeybindsConfig, SettingsState, ShortcutConfig,
-    VimConfig,
+    BarConfig, BarLayer, BarPosition, IdleConfig, KeybindsConfig, SettingsGroup, SettingsState,
+    ShortcutConfig, VimConfig,
 };
 use crate::modules::lock::{duration as lock_duration, LockModule};
 use crate::modules::{
@@ -19,7 +25,15 @@ use crate::modules::{
     ModuleOutcome,
 };
 use crate::system::keybinds::{self, Combo};
+use crate::ui::components::{
+    back_item, bit, chip_item, format_facts, format_keys, hero_item, switch_item, value_item,
+};
 use std::sync::Mutex;
+
+/// Id prefix of the quick-action chips (`chip:reload`, `chip:bar-enabled`); the rest is the id
+/// of the row or action the chip stands for.
+const CHIP_PREFIX: &str = "chip:";
+const CHIP_RELOAD: &str = "chip:reload";
 
 /// Which page of the settings is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,23 +43,28 @@ enum SettingsView {
     Size,
     Widgets,
     Overlay,
-    Power,
     Keybinds,
+    /// The app launcher module.
+    Apps,
     /// Lock & idle (the lock module's rows, shown here).
     Lock,
+    /// The power module.
+    Power,
     /// One shortcut of the Keybinds page, by index.
     Shortcut(usize),
 }
 
 impl SettingsView {
-    const PAGES: [SettingsView; 7] = [
+    /// Menu order; [`section`](Self::section) groups them.
+    const PAGES: [SettingsView; 8] = [
         SettingsView::Bar,
         SettingsView::Size,
         SettingsView::Widgets,
         SettingsView::Overlay,
-        SettingsView::Power,
-        SettingsView::Lock,
         SettingsView::Keybinds,
+        SettingsView::Apps,
+        SettingsView::Lock,
+        SettingsView::Power,
     ];
 
     fn id(self) -> &'static str {
@@ -55,9 +74,10 @@ impl SettingsView {
             SettingsView::Size => "size",
             SettingsView::Widgets => "widgets",
             SettingsView::Overlay => "overlay",
-            SettingsView::Power => "power",
             SettingsView::Keybinds => "keybinds",
+            SettingsView::Apps => "apps",
             SettingsView::Lock => "lock",
+            SettingsView::Power => "power",
             SettingsView::Shortcut(_) => "shortcut",
         }
     }
@@ -69,17 +89,77 @@ impl SettingsView {
             SettingsView::Size => "Size & spacing",
             SettingsView::Widgets => "Widgets",
             SettingsView::Overlay => "Overlay",
-            SettingsView::Power => "Power",
             SettingsView::Keybinds | SettingsView::Shortcut(_) => "Keybinds",
+            SettingsView::Apps => "Applications",
             SettingsView::Lock => "Lock & idle",
+            SettingsView::Power => "Power",
         }
     }
+
+    /// The group of settings the page edits.
+    fn group(self) -> Option<SettingsGroup> {
+        match self {
+            SettingsView::Menu => None,
+            SettingsView::Bar | SettingsView::Size | SettingsView::Widgets => {
+                Some(SettingsGroup::Bar)
+            }
+            SettingsView::Overlay => Some(SettingsGroup::Overlay),
+            SettingsView::Keybinds | SettingsView::Shortcut(_) => Some(SettingsGroup::Keybinds),
+            SettingsView::Apps => Some(SettingsGroup::Apps),
+            SettingsView::Lock => Some(SettingsGroup::Lock),
+            SettingsView::Power => Some(SettingsGroup::Power),
+        }
+    }
+
+    /// Menu heading the page is listed under.
+    fn section(self) -> &'static str {
+        match self.group() {
+            Some(SettingsGroup::Bar) => "Bar",
+            Some(SettingsGroup::Overlay | SettingsGroup::Keybinds) | None => "Overlay",
+            Some(SettingsGroup::Apps | SettingsGroup::Lock | SettingsGroup::Power) => "Modules",
+        }
+    }
+}
+
+/// What a group is called in reset messages.
+fn group_label(group: SettingsGroup) -> &'static str {
+    match group {
+        SettingsGroup::Bar => "Bar",
+        SettingsGroup::Overlay => "Overlay",
+        SettingsGroup::Apps => "Applications",
+        SettingsGroup::Lock => "Lock & idle",
+        SettingsGroup::Power => "Power",
+        SettingsGroup::Keybinds => "Keybinds",
+    }
+}
+
+fn group_by_id(id: &str) -> Option<SettingsGroup> {
+    SettingsView::PAGES
+        .into_iter()
+        .find(|p| p.id() == id)
+        .and_then(SettingsView::group)
+}
+
+/// Last row of a page whose group has changes: forgets them.
+fn reset_group_item(view: SettingsView) -> ModuleItem {
+    let what = match view.group() {
+        Some(SettingsGroup::Bar) => "every bar change (size, spacing and widgets too)",
+        _ => "the changes made on this page",
+    };
+    ModuleItem::new("reset-group", "Reset to config.yaml")
+        .with_subtitle(format!("Forget {what}"))
+        .with_icon("󰑓")
+        .with_section("Reset")
+        .with_meta("tone", "warning")
+        .with_meta("keys", format_keys(&[("↵", "reset")]))
 }
 
 pub struct SettingsModule {
     view: Mutex<SettingsView>,
     /// Name of the shortcut being edited, for the breadcrumb.
     shortcut_label: Mutex<String>,
+    /// Back pill (sub-pages) or status hero and chips (menu) of the last built page.
+    header: Mutex<Vec<ModuleItem>>,
 }
 
 impl Default for SettingsModule {
@@ -200,9 +280,9 @@ impl Zones {
     }
 
     fn save(self, s: &mut SettingsState) {
-        s.left = Some(self.left);
-        s.center = Some(self.center);
-        s.right = Some(self.right);
+        s.bar.left = Some(self.left);
+        s.bar.center = Some(self.center);
+        s.bar.right = Some(self.right);
     }
 
     /// Moves a widget to the neighbouring zone: into the near end, so it travels across the bar
@@ -309,41 +389,6 @@ fn step<T: PartialOrd + Copy>(list: &[T], current: T, forward: bool, wrap: bool)
     }
 }
 
-fn value_item(
-    id: &str,
-    title: &str,
-    subtitle: &str,
-    icon: &str,
-    value: String,
-    section: &str,
-) -> ModuleItem {
-    ModuleItem::new(id, title)
-        .with_subtitle(subtitle)
-        .with_icon(icon)
-        .with_badge(value, BadgeStyle::Accent)
-        .with_section(section)
-}
-
-fn toggle_item(
-    id: &str,
-    title: &str,
-    subtitle: &str,
-    icon: &str,
-    value: bool,
-    section: &str,
-) -> ModuleItem {
-    let (text, style) = if value {
-        ("On", BadgeStyle::Active)
-    } else {
-        ("Off", BadgeStyle::Normal)
-    };
-    ModuleItem::new(id, title)
-        .with_subtitle(subtitle)
-        .with_icon(icon)
-        .with_badge(text, style)
-        .with_section(section)
-}
-
 fn px(v: i32) -> String {
     format!("{v} px")
 }
@@ -376,6 +421,7 @@ impl SettingsModule {
         Self {
             view: Mutex::new(SettingsView::Menu),
             shortcut_label: Mutex::new(String::new()),
+            header: Mutex::new(Vec::new()),
         }
     }
 
@@ -397,7 +443,8 @@ impl SettingsModule {
         )
     }
 
-    /// The top-level menu: one row per page, its badge summing up what is set there.
+    /// The top-level menu: one row per page, under the heading of what it belongs to (the bar,
+    /// the overlay, or a module), its badge summing up what is set there.
     fn menu_items(
         ctx: &ModuleContext<'_>,
         bar: &BarConfig,
@@ -405,11 +452,12 @@ impl SettingsModule {
         idle: &IdleConfig,
         items: &mut Vec<ModuleItem>,
     ) {
+        let catalog = module_catalog();
         for page in SettingsView::PAGES {
-            let (subtitle, icon, summary) = match page {
+            let (subtitle, mut icon, summary) = match page {
                 SettingsView::Bar => (
                     "Show or hide, position, style, reserve space, above windows",
-                    "󰍹",
+                    "󰍹".to_string(),
                     if !bar.enabled {
                         "Off".to_string()
                     } else {
@@ -429,12 +477,12 @@ impl SettingsModule {
                 ),
                 SettingsView::Size => (
                     "Height, widget spacing, edge and side gaps",
-                    "󰡏",
+                    "󰡏".to_string(),
                     format!("{} px", bar.height),
                 ),
                 SettingsView::Widgets => (
                     "What the bar shows on the left, center and right",
-                    "󰕰",
+                    "󰕰".to_string(),
                     format!(
                         "{} · {} · {}",
                         bar.left.len(),
@@ -443,13 +491,38 @@ impl SettingsModule {
                     ),
                 ),
                 SettingsView::Overlay => (
-                    "App launcher grid, menu columns, line numbers, content width",
-                    "󰀻",
+                    "Line numbers and content width, in every module",
+                    "󰩨".to_string(),
+                    overlay_width_label(vim.overlay_width),
+                ),
+                SettingsView::Keybinds => {
+                    let kb = ctx.config.effective_keybinds(ctx.state);
+                    let n = kb.shortcuts.len();
+                    (
+                        "Leader keys of modules, shortcuts and global hotkeys",
+                        "󰌌".to_string(),
+                        format!("{n} shortcut{}", if n == 1 { "" } else { "s" }),
+                    )
+                }
+                SettingsView::Apps => (
+                    "App launcher grid or list, columns",
+                    "󰀻".to_string(),
                     if vim.apps_grid { "Grid" } else { "List" }.to_string(),
+                ),
+                SettingsView::Lock => (
+                    "Auto lock, screen off, suspend, keep awake, lockscreen look",
+                    "󰌾".to_string(),
+                    if idle.keep_awake {
+                        "Keeping awake".to_string()
+                    } else if idle.auto_lock {
+                        format!("Lock after {}", lock_duration(idle.lock_after))
+                    } else {
+                        "Auto lock off".to_string()
+                    },
                 ),
                 SettingsView::Power => (
                     "What closing the lid does",
-                    "󰌢",
+                    "󰌢".to_string(),
                     if idle.ignore_lid {
                         "Lid: stay on"
                     } else {
@@ -457,53 +530,50 @@ impl SettingsModule {
                     }
                     .to_string(),
                 ),
-                SettingsView::Lock => {
-                    let idle = ctx.config.effective_idle(ctx.state);
-                    (
-                        "Auto lock, screen off, suspend, keep awake, lockscreen look",
-                        "󰌾",
-                        if idle.keep_awake {
-                            "Keeping awake".to_string()
-                        } else if idle.auto_lock {
-                            format!("Lock after {}", lock_duration(idle.lock_after))
-                        } else {
-                            "Auto lock off".to_string()
-                        },
-                    )
-                }
-                SettingsView::Keybinds => {
-                    let kb = ctx.config.effective_keybinds(ctx.state);
-                    let n = kb.shortcuts.len();
-                    (
-                        "Leader keys of modules, shortcuts and global hotkeys",
-                        "󰌌",
-                        format!("{n} shortcut{}", if n == 1 { "" } else { "s" }),
-                    )
-                }
                 SettingsView::Menu | SettingsView::Shortcut(_) => continue,
+            };
+            // A module's page wears that module's own icon.
+            if let Some(info) = catalog.iter().find(|m| m.id == page.id()) {
+                icon.clone_from(&info.icon);
+            }
+            let changed = page
+                .group()
+                .is_some_and(|g| !ctx.state.settings.group_is_empty(g));
+            let (subtitle, keys) = if changed {
+                (
+                    format!("{subtitle} · changed here"),
+                    format_keys(&[("↵", "open"), ("d", "reset page")]),
+                )
+            } else {
+                (subtitle.to_string(), format_keys(&[("↵", "open")]))
             };
             items.push(
                 ModuleItem::new(format!("page:{}", page.id()), page.title())
                     .with_subtitle(subtitle)
                     .with_icon(icon)
                     .with_badge(summary, BadgeStyle::Accent)
+                    .with_section(page.section())
+                    .with_meta("on", bit(changed))
+                    .with_meta("keys", keys)
                     .with_meta("page", page.id()),
             );
         }
 
         if !ctx.state.settings.is_empty() {
             items.push(
-                ModuleItem::new("reset", "Reset to config.yaml")
-                    .with_subtitle("Forget every change made here")
+                ModuleItem::new("reset", "Reset everything to config.yaml")
+                    .with_subtitle("Forget every change made here, on every page")
                     .with_icon("󰑓")
-                    .with_section("Reset"),
+                    .with_section("Reset")
+                    .with_meta("tone", "warning")
+                    .with_meta("keys", format_keys(&[("↵", "reset all")])),
             );
         }
     }
 
     fn bar_items(bar: &BarConfig, items: &mut Vec<ModuleItem>) {
         let sec = "Bar";
-        items.push(toggle_item(
+        items.push(switch_item(
             "bar-enabled",
             "Show bar",
             "Turn the bar on or off on every monitor",
@@ -536,7 +606,7 @@ impl SettingsModule {
             .to_string(),
             sec,
         ));
-        items.push(toggle_item(
+        items.push(switch_item(
             "exclusive-zone",
             "Reserve space",
             "Keep windows from going under the bar",
@@ -544,7 +614,7 @@ impl SettingsModule {
             bar.exclusive_zone,
             sec,
         ));
-        items.push(toggle_item(
+        items.push(switch_item(
             "layer",
             "Above windows",
             "Draw the bar over windows, fullscreen apps too",
@@ -598,25 +668,29 @@ impl SettingsModule {
         ));
     }
 
-    fn overlay_items(vim: &VimConfig, items: &mut Vec<ModuleItem>) {
-        let ov = "Overlay";
-        items.push(toggle_item(
+    fn apps_items(vim: &VimConfig, items: &mut Vec<ModuleItem>) {
+        let sec = "App launcher";
+        items.push(switch_item(
             "apps-grid",
-            "App launcher grid",
+            "Icon grid",
             "Large icon grid, or a compact list",
             "󰀻",
             vim.apps_grid,
-            ov,
+            sec,
         ));
         items.push(value_item(
             "app-columns",
-            "Launcher columns",
-            "Icons per row in the app grid",
+            "Columns",
+            "Icons per row in the grid",
             "󰕰",
             grid_columns_label(vim.app_grid_columns),
-            ov,
+            sec,
         ));
-        items.push(toggle_item(
+    }
+
+    fn overlay_items(vim: &VimConfig, items: &mut Vec<ModuleItem>) {
+        let ov = "Every module";
+        items.push(switch_item(
             "relative-numbers",
             "Relative line numbers",
             "Number list rows by distance from the selection, for 5j / 3k",
@@ -635,7 +709,7 @@ impl SettingsModule {
     }
 
     fn power_items(idle: &IdleConfig, items: &mut Vec<ModuleItem>) {
-        items.push(toggle_item(
+        items.push(switch_item(
             "ignore-lid",
             "Keep running with the lid closed",
             "Closing the lid leaves the laptop on instead of suspending",
@@ -652,7 +726,7 @@ impl SettingsModule {
             if list.is_empty() {
                 items.push(
                     ModuleItem::new(format!("empty:{}", zone.id()), "Nothing here")
-                        .with_subtitle("Move a widget here with h / l")
+                        .with_subtitle("Move a widget here from a neighbouring side with h / l")
                         .with_icon("󰘷")
                         .with_section(zone.section()),
                 );
@@ -664,10 +738,18 @@ impl SettingsModule {
                 let (label, icon) = widget_label(&name, bar);
                 items.push(
                     ModuleItem::new(widget_id(&name, occurrence), label)
-                        .with_subtitle("h / l move to another side · J / K reorder · d remove")
+                        .with_subtitle(format!("{} of {}", idx + 1, list.len()))
                         .with_icon(icon)
                         .with_badge(zone.label(), BadgeStyle::Normal)
                         .with_section(zone.section())
+                        .with_meta(
+                            "keys",
+                            format_keys(&[
+                                ("h/l", "move side"),
+                                ("J/K", "reorder"),
+                                ("d", "remove"),
+                            ]),
+                        )
                         .with_search(format!("widget bar {name} {}", zone.id()))
                         .with_meta("zone", zone.id())
                         .with_meta("index", idx.to_string()),
@@ -693,10 +775,14 @@ impl SettingsModule {
             let (label, icon) = widget_label(&name, bar);
             items.push(
                 ModuleItem::new(widget_id(&name, placed), label)
-                    .with_subtitle("Enter adds it on the right · h adds it on the left")
+                    .with_subtitle("Not shown on the bar")
                     .with_icon(icon)
                     .with_badge("Hidden", BadgeStyle::Normal)
                     .with_section(hidden)
+                    .with_meta(
+                        "keys",
+                        format_keys(&[("↵", "add right"), ("h", "add left")]),
+                    )
                     .with_search(format!("widget bar add {name}"))
                     .with_meta("zone", "hidden")
                     .with_meta("name", name),
@@ -865,13 +951,13 @@ impl SettingsModule {
         for info in module_catalog() {
             let key = module_key(&info, kb);
             let changed = key != Some(info.default_key);
-            let subtitle = if changed {
-                format!(
-                    "Built-in key {} · Enter changes · d restores",
-                    info.default_key
+            let (subtitle, keys) = if changed {
+                (
+                    format!("Built-in key {}", info.default_key),
+                    format_keys(&[("↵", "change"), ("d", "restore")]),
                 )
             } else {
-                "Enter changes the key".to_string()
+                ("Leader key".to_string(), format_keys(&[("↵", "change")]))
             };
             let (badge, style) = match key {
                 Some(k) => (k.to_string(), BadgeStyle::Accent),
@@ -883,6 +969,8 @@ impl SettingsModule {
                     .with_icon(info.icon.clone())
                     .with_badge(badge, style)
                     .with_section(leader)
+                    .with_meta("on", bit(changed))
+                    .with_meta("keys", keys)
                     .with_search(format!("key leader {} {}", info.name, info.id))
                     .with_meta("module", info.id.clone()),
             );
@@ -892,7 +980,8 @@ impl SettingsModule {
         for (i, s) in kb.shortcuts.iter().enumerate() {
             items.push(
                 ModuleItem::new(format!("sc:{i}"), s.label().to_string())
-                    .with_subtitle(format!(":{} · Enter edits · d deletes", s.command.trim()))
+                    .with_subtitle(format!(":{}", s.command.trim()))
+                    .with_meta("keys", format_keys(&[("↵", "edit"), ("d", "delete")]))
                     .with_icon("󰌌")
                     .with_badge(shortcut_summary(s), BadgeStyle::Accent)
                     .with_section(sec)
@@ -904,7 +993,8 @@ impl SettingsModule {
             ModuleItem::new("sc-add", "Add shortcut")
                 .with_subtitle("Run any : command from a leader key or a global hotkey")
                 .with_icon("󰐕")
-                .with_section(sec),
+                .with_section(sec)
+                .with_meta("keys", format_keys(&[("↵", "add")])),
         );
     }
 
@@ -912,23 +1002,20 @@ impl SettingsModule {
         let Some(s) = kb.shortcuts.get(idx) else {
             items.push(
                 ModuleItem::new("sc-gone", "This shortcut no longer exists")
-                    .with_subtitle("Esc goes back")
+                    .with_subtitle("Go back to the Keybinds page")
                     .with_icon("󰅚"),
             );
             return;
         };
         let sec = "Shortcut";
         let row = |id: &str, title: &str, sub: &str, icon: &str, value: String| {
-            let style = if value == "None" {
-                BadgeStyle::Normal
+            let clearable = matches!(id, "sc-leader" | "sc-global");
+            let keys: &[(&str, &str)] = if clearable {
+                &[("↵", "edit"), ("d", "clear")]
             } else {
-                BadgeStyle::Accent
+                &[("↵", "edit")]
             };
-            ModuleItem::new(id, title)
-                .with_subtitle(sub)
-                .with_icon(icon)
-                .with_badge(value, style)
-                .with_section(sec)
+            value_item(id, title, sub, icon, value, sec).with_meta("keys", format_keys(keys))
         };
         let or_none = |v: &str| {
             if v.trim().is_empty() {
@@ -954,14 +1041,14 @@ impl SettingsModule {
         items.push(row(
             "sc-leader",
             "Leader key",
-            "Press it in the leader menu · d clears",
+            "Press it in the leader menu",
             "󰌌",
             or_none(&s.leader),
         ));
         items.push(row(
             "sc-global",
             "Global hotkey",
-            "Works anywhere, e.g. SUPER + SHIFT + V · d clears",
+            "Works anywhere, e.g. SUPER + SHIFT + V",
             "󰘳",
             Combo::parse(&s.global)
                 .map(|c| c.display())
@@ -971,19 +1058,22 @@ impl SettingsModule {
             ModuleItem::new("sc-delete", "Delete shortcut")
                 .with_subtitle("Removes its leader key and hotkey too")
                 .with_icon("󰆴")
-                .with_section("Actions"),
+                .with_section("Actions")
+                .with_meta("tone", "danger")
+                .with_meta("keys", format_keys(&[("↵", "delete")])),
         );
     }
 
     fn save_shortcuts(ctx: &mut ModuleContext<'_>, list: Vec<ShortcutConfig>) {
-        ctx.state.settings.shortcuts = Some(list);
+        ctx.state.settings.keybinds.shortcuts = Some(list);
     }
 
     fn set_module_key(ctx: &mut ModuleContext<'_>, id: &str, key: Option<char>, default_key: char) {
         let map = ctx
             .state
             .settings
-            .module_keys
+            .keybinds
+            .modules
             .get_or_insert_with(Default::default);
         let in_config = ctx.config.keybinds.modules.contains_key(id);
         if key == Some(default_key) && !in_config {
@@ -992,7 +1082,7 @@ impl SettingsModule {
             map.insert(id.to_string(), key.map(String::from).unwrap_or_default());
         }
         if map.is_empty() {
-            ctx.state.settings.module_keys = None;
+            ctx.state.settings.keybinds.modules = None;
         }
     }
 
@@ -1032,10 +1122,10 @@ impl SettingsModule {
                         info.default_key
                     ));
                 }
-                if let Some(map) = ctx.state.settings.module_keys.as_mut() {
+                if let Some(map) = ctx.state.settings.keybinds.modules.as_mut() {
                     map.remove(id);
                     if map.is_empty() {
-                        ctx.state.settings.module_keys = None;
+                        ctx.state.settings.keybinds.modules = None;
                     }
                 }
                 return self.saved(
@@ -1121,6 +1211,18 @@ impl SettingsModule {
             }
             _ => ModuleOutcome::Stay(None),
         }
+    }
+
+    /// Forgets one group's changes and applies config.yaml again.
+    fn reset_group(&self, ctx: &mut ModuleContext<'_>, group: SettingsGroup) -> ModuleOutcome {
+        ctx.state.settings.reset_group(group);
+        if matches!(self.view(), SettingsView::Shortcut(_)) {
+            self.set_view(SettingsView::Keybinds);
+        }
+        self.saved(
+            ctx,
+            format!("{} settings reset to config.yaml", group_label(group)),
+        )
     }
 
     fn saved(&self, ctx: &mut ModuleContext<'_>, message: String) -> ModuleOutcome {
@@ -1274,6 +1376,118 @@ impl SettingsModule {
     }
 }
 
+/// How many groups of settings differ from config.yaml.
+fn changed_groups(state: &crate::config::RuntimeState) -> usize {
+    let mut seen: Vec<SettingsGroup> = Vec::new();
+    for group in SettingsView::PAGES
+        .into_iter()
+        .filter_map(SettingsView::group)
+    {
+        if !seen.contains(&group) && !state.settings.group_is_empty(group) {
+            seen.push(group);
+        }
+    }
+    seen.len()
+}
+
+/// The hub's hero: the active look (theme, font, bar) and how much of it is changed here.
+fn menu_hero(ctx: &ModuleContext<'_>, bar: &BarConfig) -> ModuleItem {
+    let theme = ctx
+        .state
+        .active_theme
+        .as_deref()
+        .unwrap_or(&ctx.config.theme);
+    let font = format!("{} {}", ctx.config.font_family, ctx.config.font_size);
+    let bar_label = if !bar.enabled {
+        "Off".to_string()
+    } else {
+        format!(
+            "{} · {}",
+            match bar.position {
+                BarPosition::Top => "Top",
+                BarPosition::Bottom => "Bottom",
+            },
+            if bar.floating_islands {
+                "Islands"
+            } else {
+                "Full width"
+            }
+        )
+    };
+    let shortcuts = ctx.config.effective_keybinds(ctx.state).shortcuts.len();
+    let changed = changed_groups(ctx.state);
+    let (subtitle, badge) = if changed == 0 {
+        (
+            "Following config.yaml".to_string(),
+            ("config.yaml", BadgeStyle::Normal),
+        )
+    } else {
+        (
+            format!(
+                "{changed} group{} changed here · d on a page resets it",
+                if changed == 1 { "" } else { "s" }
+            ),
+            ("Customised", BadgeStyle::Accent),
+        )
+    };
+    hero_item("__hero", "Active profile", subtitle, "󰒓")
+        .with_meta("eyebrow", "Settings")
+        .with_meta("on", bit(bar.enabled))
+        .with_meta(
+            "facts",
+            format_facts(&[
+                ("Theme", theme),
+                ("Font", &font),
+                ("Bar", &bar_label),
+                ("Shortcuts", &shortcuts.to_string()),
+            ]),
+        )
+        .with_badge(badge.0, badge.1)
+}
+
+/// `r` reload config.yaml, `b` show or hide the bar.
+fn menu_chips(bar: &BarConfig) -> Vec<ModuleItem> {
+    vec![
+        chip_item(
+            CHIP_RELOAD,
+            'r',
+            "Reload config",
+            "Re-read config.yaml",
+            "󰑓",
+            false,
+        ),
+        chip_item(
+            format!("{CHIP_PREFIX}bar-enabled"),
+            'b',
+            "Bar",
+            if bar.enabled { "Shown" } else { "Hidden" },
+            "󰍹",
+            bar.enabled,
+        ),
+    ]
+}
+
+impl SettingsModule {
+    /// What sits above the list: the hub's hero and chips, or a back pill on every other page.
+    fn page_header(
+        &self,
+        ctx: &ModuleContext<'_>,
+        view: SettingsView,
+        bar: &BarConfig,
+    ) -> Vec<ModuleItem> {
+        match view {
+            SettingsView::Menu => {
+                let mut header = vec![menu_hero(ctx, bar)];
+                header.extend(menu_chips(bar));
+                header
+            }
+            SettingsView::Lock => LockModule::header(ctx, Some(SettingsView::Menu.title())),
+            SettingsView::Shortcut(_) => vec![back_item(SettingsView::Keybinds.title())],
+            _ => vec![back_item(SettingsView::Menu.title())],
+        }
+    }
+}
+
 impl CommandModule for SettingsModule {
     fn id(&self) -> &str {
         "settings"
@@ -1322,6 +1536,9 @@ impl CommandModule for SettingsModule {
     }
 
     fn confirm(&self, action_id: &str, ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        if let Some(group) = action_id.strip_prefix("reset:").and_then(group_by_id) {
+            return self.reset_group(ctx, group);
+        }
         let Some(idx) = action_id
             .strip_prefix("sc-delete:")
             .and_then(|i| i.parse::<usize>().ok())
@@ -1387,7 +1604,14 @@ impl CommandModule for SettingsModule {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.view() {
-            SettingsView::Menu => vec![("j/k", "move"), ("Enter/l", "open"), ("Esc", "back")],
+            SettingsView::Menu => vec![
+                ("j/k", "move"),
+                ("Enter/l", "open"),
+                ("d", "reset page"),
+                ("r", "reload config"),
+                ("b", "bar"),
+                ("Esc", "back"),
+            ],
             SettingsView::Lock => LockModule.hints(),
             SettingsView::Keybinds => vec![
                 ("j/k", "move"),
@@ -1422,13 +1646,19 @@ impl CommandModule for SettingsModule {
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
         let (bar, vim, idle) = Self::current(ctx);
         let mut items = Vec::new();
-        match self.view() {
+        let view = self.view();
+        if let Ok(mut h) = self.header.lock() {
+            *h = self.page_header(ctx, view, &bar);
+        }
+        match view {
             SettingsView::Menu => Self::menu_items(ctx, &bar, &vim, &idle, &mut items),
             SettingsView::Bar => Self::bar_items(&bar, &mut items),
             SettingsView::Size => Self::size_items(&bar, &mut items),
             SettingsView::Widgets => Self::widget_items(&bar, &mut items),
             SettingsView::Overlay => Self::overlay_items(&vim, &mut items),
+            SettingsView::Apps => Self::apps_items(&vim, &mut items),
             SettingsView::Power => Self::power_items(&idle, &mut items),
+            // The lock module's rows bring their own reset row.
             SettingsView::Lock => return LockModule.items(ctx),
             SettingsView::Keybinds => {
                 self.keybind_items(&ctx.config.effective_keybinds(ctx.state), &mut items)
@@ -1438,10 +1668,20 @@ impl CommandModule for SettingsModule {
                 if let (Ok(mut l), Some(s)) = (self.shortcut_label.lock(), kb.shortcuts.get(idx)) {
                     *l = s.label().to_string();
                 }
-                Self::shortcut_items(idx, &kb, &mut items)
+                Self::shortcut_items(idx, &kb, &mut items);
+                return items;
+            }
+        }
+        if let Some(group) = view.group() {
+            if !ctx.state.settings.group_is_empty(group) {
+                items.push(reset_group_item(view));
             }
         }
         items
+    }
+
+    fn header_items(&self) -> Vec<ModuleItem> {
+        self.header.lock().map(|h| h.clone()).unwrap_or_default()
     }
 
     fn activate(
@@ -1456,6 +1696,9 @@ impl CommandModule for SettingsModule {
         if action == ItemAction::Refresh {
             return ModuleOutcome::Refresh(None);
         }
+        if item.id == CHIP_RELOAD {
+            return ModuleOutcome::ReloadConfig;
+        }
         let forward = !matches!(action, ItemAction::Decrement);
         let wrap = matches!(action, ItemAction::Select | ItemAction::Toggle);
         // Settings rows only react to Enter / Space / h / l.
@@ -1464,6 +1707,15 @@ impl CommandModule for SettingsModule {
             ItemAction::Select | ItemAction::Toggle | ItemAction::Increment | ItemAction::Decrement
         );
 
+        if item.id == "reset-group" {
+            let Some(group) = self.view().group() else {
+                return ModuleOutcome::Stay(None);
+            };
+            if action != ItemAction::Select {
+                return ModuleOutcome::Stay(None);
+            }
+            return self.reset_group(ctx, group);
+        }
         if self.view() == SettingsView::Lock {
             return LockModule.activate(Some(item), action, ctx);
         }
@@ -1475,6 +1727,24 @@ impl CommandModule for SettingsModule {
         }
 
         if let Some(page) = item.meta.get("page") {
+            if action == ItemAction::Delete {
+                let Some(group) = group_by_id(page) else {
+                    return ModuleOutcome::Stay(None);
+                };
+                if ctx.state.settings.group_is_empty(group) {
+                    return ModuleOutcome::Stay(Some(format!(
+                        "{} already follows config.yaml",
+                        group_label(group)
+                    )));
+                }
+                return ModuleOutcome::Confirm {
+                    prompt: format!(
+                        "Reset {} settings to config.yaml? [y/N]",
+                        group_label(group)
+                    ),
+                    action_id: format!("reset:{page}"),
+                };
+            }
             if !matches!(action, ItemAction::Select | ItemAction::Increment) {
                 return ModuleOutcome::Stay(None);
             }
@@ -1495,10 +1765,11 @@ impl CommandModule for SettingsModule {
         } else if item.id.starts_with("empty:") || !adjusts {
             return ModuleOutcome::Stay(None);
         } else {
-            match item.id.as_str() {
+            // A chip does what Enter does on the row it is named after.
+            match item.id.strip_prefix(CHIP_PREFIX).unwrap_or(&item.id) {
                 "bar-enabled" => {
                     let v = !bar.enabled;
-                    s.bar_enabled = Some(v);
+                    s.bar.enabled = Some(v);
                     format!("Bar {}", if v { "on" } else { "off" })
                 }
                 "position" => {
@@ -1507,8 +1778,8 @@ impl CommandModule for SettingsModule {
                         BarPosition::Bottom => BarPosition::Top,
                     };
                     // Keep the gap to the edge when the bar changes sides.
-                    s.edge_margin = Some(edge_margin(&bar));
-                    s.position = Some(v);
+                    s.bar.edge_margin = Some(edge_margin(&bar));
+                    s.bar.position = Some(v);
                     format!(
                         "Bar → {}",
                         if v == BarPosition::Top {
@@ -1520,32 +1791,32 @@ impl CommandModule for SettingsModule {
                 }
                 "style" => {
                     let v = !bar.floating_islands;
-                    s.floating_islands = Some(v);
+                    s.bar.floating_islands = Some(v);
                     format!("Bar style → {}", if v { "islands" } else { "full width" })
                 }
                 "height" => {
                     let v = step(HEIGHTS, bar.height, forward, wrap);
-                    s.height = Some(v);
+                    s.bar.height = Some(v);
                     format!("Bar height → {v} px")
                 }
                 "spacing" => {
                     let v = step(SPACINGS, bar.spacing, forward, wrap);
-                    s.spacing = Some(v);
+                    s.bar.spacing = Some(v);
                     format!("Widget spacing → {v} px")
                 }
                 "edge-margin" => {
                     let v = step(EDGE_MARGINS, edge_margin(&bar), forward, wrap);
-                    s.edge_margin = Some(v);
+                    s.bar.edge_margin = Some(v);
                     format!("Edge gap → {v} px")
                 }
                 "side-margin" => {
                     let v = step(SIDE_MARGINS, bar.margin_left, forward, wrap);
-                    s.side_margin = Some(v);
+                    s.bar.side_margin = Some(v);
                     format!("Side gap → {v} px")
                 }
                 "exclusive-zone" => {
                     let v = !bar.exclusive_zone;
-                    s.exclusive_zone = Some(v);
+                    s.bar.exclusive_zone = Some(v);
                     format!("Reserve space {}", if v { "on" } else { "off" })
                 }
                 "layer" => {
@@ -1554,7 +1825,7 @@ impl CommandModule for SettingsModule {
                     } else {
                         BarLayer::Top
                     };
-                    s.layer = Some(v);
+                    s.bar.layer = Some(v);
                     if v == BarLayer::Top {
                         "Bar drawn above windows"
                     } else {
@@ -1564,22 +1835,22 @@ impl CommandModule for SettingsModule {
                 }
                 "apps-grid" => {
                     let v = !vim.apps_grid;
-                    s.apps_grid = Some(v);
+                    s.apps.grid = Some(v);
                     format!("App launcher → {}", if v { "grid" } else { "list" })
                 }
                 "app-columns" => {
                     let v = step(GRID_COLUMNS, vim.app_grid_columns, forward, wrap);
-                    s.app_grid_columns = Some(v);
+                    s.apps.grid_columns = Some(v);
                     format!("Launcher columns → {}", grid_columns_label(v))
                 }
                 "relative-numbers" => {
                     let v = !vim.relative_numbers;
-                    s.relative_numbers = Some(v);
+                    s.overlay.relative_numbers = Some(v);
                     format!("Relative line numbers {}", if v { "on" } else { "off" })
                 }
                 "ignore-lid" => {
                     let v = !idle.ignore_lid;
-                    s.ignore_lid = Some(v);
+                    s.power.ignore_lid = Some(v);
                     if v {
                         "Closing the lid keeps the laptop on"
                     } else {
@@ -1589,7 +1860,7 @@ impl CommandModule for SettingsModule {
                 }
                 "overlay-width" => {
                     let v = step(OVERLAY_WIDTHS, vim.overlay_width.max(0), forward, wrap);
-                    s.overlay_width = Some(v);
+                    s.overlay.width = Some(v);
                     format!("Content width → {}", overlay_width_label(v))
                 }
                 "reset" => {
@@ -1662,5 +1933,116 @@ mod tests {
         assert_eq!(canonical("ram", &bar), "memory");
         assert_eq!(canonical("wifi", &bar), "network");
         assert_eq!(canonical("custom:kernel", &bar), "custom:kernel");
+    }
+
+    /// Keys the overlay never hands to a module (movement, modes, counts).
+    const RESERVED: &str = "jklhgGmq/:- 0123456789";
+
+    fn with_ctx<R>(f: impl FnOnce(&mut ModuleContext<'_>) -> R) -> R {
+        let cfg = crate::config::Config::default();
+        let mut state = crate::config::RuntimeState::default();
+        let mut ctx = ModuleContext {
+            config: &cfg,
+            state: &mut state,
+        };
+        f(&mut ctx)
+    }
+
+    fn roles(header: &[ModuleItem], role: &str) -> usize {
+        header.iter().filter(|i| i.meta["role"] == role).count()
+    }
+
+    #[test]
+    fn menu_has_a_hero_and_chips_on_free_keys() {
+        with_ctx(|ctx| {
+            let m = SettingsModule::new();
+            m.items(ctx);
+            let header = m.header_items();
+            assert_eq!(roles(&header, "back"), 0);
+            assert_eq!(roles(&header, "hero"), 1);
+            let hero = header.iter().find(|i| i.meta["role"] == "hero").unwrap();
+            for key in ["Theme\t", "Font\t", "Bar\t", "Shortcuts\t"] {
+                assert!(hero.meta["facts"].contains(key), "missing fact {key}");
+            }
+            for chip in header.iter().filter(|i| i.meta["role"] == "chip") {
+                let key = chip.meta["key"].chars().next().unwrap();
+                assert!(
+                    !RESERVED.contains(key),
+                    "chip key `{key}` shadows navigation"
+                );
+            }
+            // `r` reloads the config.
+            let reload = header
+                .iter()
+                .find(|i| i.meta.get("key").is_some_and(|k| k == "r"))
+                .unwrap();
+            assert!(matches!(
+                m.activate(Some(reload), ItemAction::Select, ctx),
+                ModuleOutcome::ReloadConfig
+            ));
+        });
+    }
+
+    #[test]
+    fn every_subpage_offers_a_way_back() {
+        with_ctx(|ctx| {
+            let m = SettingsModule::new();
+            for page in SettingsView::PAGES {
+                m.set_view(page);
+                m.items(ctx);
+                let header = m.header_items();
+                assert_eq!(header[0].meta["role"], "back", "{}", page.id());
+                assert_eq!(header[0].title, "Settings", "{}", page.id());
+                assert_eq!(
+                    roles(&header, "hero"),
+                    usize::from(page == SettingsView::Lock)
+                );
+            }
+            m.set_view(SettingsView::Shortcut(0));
+            m.items(ctx);
+            assert_eq!(m.header_items()[0].title, "Keybinds");
+        });
+    }
+
+    #[test]
+    fn rows_are_switches_values_and_carry_key_hints() {
+        with_ctx(|ctx| {
+            let m = SettingsModule::new();
+            for page in SettingsView::PAGES {
+                m.set_view(page);
+                for item in m.items(ctx) {
+                    assert!(
+                        item.meta.contains_key("keys") || item.id.starts_with("empty:"),
+                        "{} on {} has no key hints",
+                        item.id,
+                        page.id()
+                    );
+                }
+            }
+            m.set_view(SettingsView::Bar);
+            let items = m.items(ctx);
+            let kind =
+                |id: &str| items.iter().find(|i| i.id == id).unwrap().meta["control_kind"].clone();
+            assert_eq!(kind("bar-enabled"), "switch");
+            assert_eq!(kind("exclusive-zone"), "switch");
+            assert_eq!(kind("position"), "value");
+            assert_eq!(kind("style"), "value");
+        });
+    }
+
+    #[test]
+    fn lock_page_shows_through_the_hub() {
+        with_ctx(|ctx| {
+            let m = SettingsModule::new();
+            m.set_view(SettingsView::Lock);
+            m.items(ctx);
+            let header = m.header_items();
+            let keys: Vec<&str> = header
+                .iter()
+                .filter(|i| i.meta["role"] == "chip")
+                .map(|i| i.meta["key"].as_str())
+                .collect();
+            assert_eq!(keys, vec!["L", "a", "p"]);
+        });
     }
 }

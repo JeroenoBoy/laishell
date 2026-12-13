@@ -111,8 +111,25 @@ impl CustomCommandModule {
         if !raw.badge.is_empty() {
             item = item.with_badge(raw.badge, BadgeStyle::Accent);
         }
+        let has_select = raw.exec.is_some() || self.cfg.on_select.is_some();
         if let Some(exec) = raw.exec {
             item = item.with_meta("exec", exec);
+        }
+        let mut hints: Vec<(&str, &str)> = Vec::new();
+        if has_select {
+            hints.push(("↵", "run"));
+        }
+        if self.cfg.on_toggle.is_some() {
+            hints.push(("Space", "toggle"));
+        }
+        if self.cfg.on_decrement.is_some() || self.cfg.on_increment.is_some() {
+            hints.push(("h/l", "adjust"));
+        }
+        if self.cfg.on_delete.is_some() {
+            hints.push(("x", "remove"));
+        }
+        if !hints.is_empty() {
+            item = item.with_meta("keys", crate::ui::components::format_keys(&hints));
         }
         item
     }

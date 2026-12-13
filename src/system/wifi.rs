@@ -251,7 +251,11 @@ pub struct LinkInfo {
 }
 
 pub fn link_info() -> Option<LinkInfo> {
-    let status = run_cmd("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE", "device", "status"]).ok()?;
+    let status = run_cmd(
+        "nmcli",
+        &["-t", "-f", "DEVICE,TYPE,STATE", "device", "status"],
+    )
+    .ok()?;
     let device = status.lines().find_map(|line| {
         let f = split_nmcli_fields(line);
         (f.len() >= 3 && f[1] == "wifi" && f[2] == "connected").then(|| f[0].clone())
@@ -394,6 +398,62 @@ pub fn active_network_summary() -> (String, String) {
     } else {
         ("󰤯".to_string(), "Disconnected".to_string())
     }
+}
+
+/// Blocks forever, sending `()` on every NetworkManager state change (via `nmcli monitor`).
+/// Restarts the monitor if it exits; returns once the receiver is dropped.
+pub fn watch_changes(tx: std::sync::mpsc::Sender<()>) {
+    use std::io::{BufRead, BufReader};
+    loop {
+        let child = Command::new("nmcli")
+            .arg("monitor")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            if let Some(stdout) = child.stdout.take() {
+                for _ in BufReader::new(stdout).lines() {
+                    if tx.send(()).is_err() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // nmcli missing or NetworkManager restarting: back off, then retry.
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if tx.send(()).is_err() {
+            return;
+        }
+    }
+}
+
+/// Names of VPN connections (plugin `vpn` or native `wireguard`) that are fully up.
+pub fn active_vpn_names() -> Vec<String> {
+    let Ok(out) = run_cmd(
+        "nmcli",
+        &[
+            "-t",
+            "-f",
+            "TYPE,STATE,NAME",
+            "connection",
+            "show",
+            "--active",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    out.lines()
+        .filter_map(|line| {
+            let f = split_nmcli_fields(line);
+            (f.len() >= 3 && matches!(f[0].as_str(), "vpn" | "wireguard") && f[1] == "activated")
+                .then(|| f[2].clone())
+        })
+        .collect()
 }
 
 /// A NetworkManager VPN profile (plugin-based `vpn` or native `wireguard`).
@@ -698,7 +758,15 @@ pub fn modify_profile(uuid: &str, changes: &[(&str, &str)]) -> Result<Applied, S
     // Only an active profile has a device.
     let device = run_cmd(
         "nmcli",
-        &["-t", "-g", "GENERAL.DEVICES", "connection", "show", "uuid", uuid],
+        &[
+            "-t",
+            "-g",
+            "GENERAL.DEVICES",
+            "connection",
+            "show",
+            "uuid",
+            uuid,
+        ],
     )
     .ok()
     .map(|d| d.trim().to_string())

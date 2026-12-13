@@ -22,10 +22,10 @@ On NixOS, the Home Manager module translates your Nix settings into a portable `
   - `b` — **Bluetooth**: BlueZ (`bluetoothctl`) power toggle, discovery scan, pair/trust/connect/disconnect/remove, battery level
   - `s` / `v` — **Audio & Devices**: PipeWire/WirePlumber (`wpctl` + `pw-dump`) output sinks & input sources (`Enter` set default, `h`/`l` volume, `Space` mute), output/input port switching (`Speakers` ↔ `Headphones`, `Internal Mic` ↔ `Headset Mic`), hardware card profile picker (HDMI, Duplex, Pro Audio, Bluetooth A2DP/HFP), plus MPRIS (`playerctl`) media controls
   - `d` — **Display Settings**: per-monitor settings menu (`Enter` on any monitor) with full Resolution & Refresh Rate picker, HiDPI Scale picker, Rotation, Position & Mirroring picker (with "Stop mirroring" while a screen mirrors another), DPMS screen power, Enable/Disable, Reset, global Adaptive Sync (VRR), multi-monitor layouts, and `brightnessctl` screen brightness presets
-  - `p` — **Improved Wallpaper Engine**: **wallhaven.cc search** (`:wh <query>`, or the Search row): results as a preview grid, `Enter` downloads into `<wallpaper dir>/wallhaven` and applies, `Space` opens the page, "More results" pages on (`wallpaper.wallhaven` for categories, purity, minimum resolution, API key); three-column grid of large 16:9 previews supporting both folder-packs (`<pack>/<name>/wallpaper.{png,mp4}`) and flat image/video files, static (`hyprpaper`) + animated (`mpvpaper`) playback, AC-power-aware `auto` mode, and `Random` shuffle
-  - `t` — **Live Themes**: palette-preview cards for built-in presets (`laios`, `catppuccin-mocha`, `tokyo-night`, `nord`, `rose-pine`, `gruvbox-dark`, `kanagawa`, `dracula`, `onedark`, `solarized-dark/light`, `everforest`, `ayu-mirage`, `github-dark`, `night-owl`, `monokai`, `oxocarbon`, `material-ocean`, `synthwave`), custom YAML themes, `~/.config/laishell/custom.css`, and an optional `on_theme_change` shell hook
+  - `p` — **Improved Wallpaper Engine**: **wallhaven.cc search** (`:wh <query>`, or the Search row): results as a preview grid, `Enter` downloads into `<wallpaper dir>/wallhaven` and applies, `Space` opens the page, "More results" pages on (`wallpaper.wallhaven` for categories, purity, minimum resolution, API key); three-column grid of large 16:9 previews supporting both folder-packs (`<pack>/<name>/wallpaper.{png,mp4}`) and flat image/video files, static wallpapers drawn by the shell itself with a random transition on every change (`wallpaper.transition`: fade, zoom, circle, wipe, blinds, tiles, push, `random` or `none`; `hyprpaper` when the daemon isn't running) + animated (`mpvpaper`) playback, AC-power-aware `auto` mode, `Random` shuffle, and **rapid fire** (`f`, `:wallpaper rapid`, `laishell wallpaper rapid-fire`): five seconds of random wallpapers with quick transitions, landing on the last one
+  - `t` — **Live Themes**: palette-preview cards for built-in presets (`laios`, `catppuccin-mocha`, `tokyo-night`, `nord`, `rose-pine`, `gruvbox-dark`, `kanagawa`, `dracula`, `onedark`, `solarized-dark/light`, `everforest`, `ayu-mirage`, `github-dark`, `night-owl`, `monokai`, `oxocarbon`, `material-ocean`, `synthwave`, `scrumdapp`), a `pywal` theme whose colours are generated from the current wallpaper every time it changes and applied live (no pywal needed; if you run `wal` yourself, its newer `~/.cache/wal/colors.json` is used instead), custom YAML themes, `~/.config/laishell/custom.css`, and an optional `on_theme_change` shell hook
   - **Lock & Idle** (Settings › Lock & idle, or `:idle` / `:caffeine`): auto lock on/off, time until lock, screen off and suspend timers, lock before sleep, "keep awake", plus the lockscreen background, blur, dim, grace period, clock format and fingerprint unlock; `Enter`/`Space` toggles or steps, `h`/`l` change values, changes apply immediately
-  - `o` — **Settings**: a menu of seven pages (Lock & idle is one of them) (`Enter` opens one, `Esc` goes back). **Bar**: on/off, top or bottom, islands or full width, reserve space, above/below windows. **Size & spacing**: height, widget spacing, edge and side gaps. **Widgets**: place bar widgets on the left, center or right (`h`/`l` change side, `J`/`K` reorder, `d` removes, `Enter` adds a hidden one). **Overlay**: launcher grid/list and columns, relative line numbers, content width. **Power**: keep running with the lid closed (holds a logind `handle-lid-switch` inhibitor, so closing the lid no longer suspends; `idle.ignore_lid` in `config.yaml`). **Keybinds**: change any module's leader key (`Enter`, taking a key from another module swaps them, `d` restores the built-in one) and add shortcuts that run any `:` command from a leader key and/or a global hotkey such as `SUPER + SHIFT + V`, which laishell registers with Hyprland at runtime (`keybinds:` in `config.yaml`). Changes are saved in `overrides.yaml` (next to `config.yaml`), win over `config.yaml` and apply immediately ("Reset to config.yaml" on the menu forgets them)
+  - `o` — **Settings**: one page per group of settings, listed under what they belong to: the bar (Bar, Size & spacing, Widgets), the overlay (Overlay, Keybinds) and the modules (Applications, Lock & idle, Power) (`Enter` opens a page, `d` on the menu resets that group, `Esc` goes back). **Bar**: on/off, top or bottom, islands or full width, reserve space, above/below windows. **Size & spacing**: height, widget spacing, edge and side gaps. **Widgets**: place bar widgets on the left, center or right (`h`/`l` change side, `J`/`K` reorder, `d` removes, `Enter` adds a hidden one). **Overlay**: relative line numbers and content width, for every module. **Applications**: launcher grid/list and columns. **Power**: keep running with the lid closed (holds a logind `handle-lid-switch` inhibitor, so closing the lid no longer suspends; `idle.ignore_lid` in `config.yaml`). **Keybinds**: change any module's leader key (`Enter`, taking a key from another module swaps them, `d` restores the built-in one) and add shortcuts that run any `:` command from a leader key and/or a global hotkey such as `SUPER + SHIFT + V`, which laishell registers with Hyprland at runtime (`keybinds:` in `config.yaml`). Changes are saved per group in `overrides.yaml` (next to `config.yaml`: `settings: { bar: …, apps: …, lock: … }`; the older flat layout still loads), win over `config.yaml` and apply immediately ("Reset to config.yaml" at the bottom of a page forgets that group, "Reset everything" on the menu forgets all)
   - `k` — **Clock & Timers** (`:timer 25m focus`, `:sw start|stop|lap|reset`): the local time with date, ISO week and day of the year, plus UTC and Unix time (`Enter` copies). Any number of countdown timers (`5m`, `1h30m`, `90s`, `10:00`, optionally with a name; quick-start presets from `clock.timer_presets`): `Space` pauses/resumes, `l`/`h` add or take off a minute, `d` removes. A stopwatch with laps (`Space` start/pause, `l` lap, `d` reset; fastest and slowest lap marked). Timers keep running while the overlay is closed and ring with a notification, a sound (`clock.sound`) and an optional `clock.on_timer_done` hook; the `timer` bar widget shows the next one
   - `x` — **Power & Lock**: compact vertical menu with Lock (`laishell lock`), Suspend, Hibernate, Logout, Reboot, Shutdown, each with a one-line explanation
   - `e` — **Emoji Board**: category tabs (`Tab` / `Shift-Tab`) for every emoji group, Unicode symbols and 600+ text emoticons (kaomoji) grouped by mood (happy, love, sad, angry, table flips, animals, food, fighting, work & computers…); search spans everything with exact matches first, `Enter` copies and closes
@@ -110,20 +110,26 @@ Import `inputs.laishell.homeManagerModules.default` and configure `programs.lais
 In `hyprland.lua`:
 
 ```lua
-hl.bind(mainMod .. " + SPACE", hl.dsp.exec_cmd("laishell toggle"))
+hl.bind(mainMod .. " + SPACE", hl.dsp.exec_cmd("laishell toggle"), { dont_inhibit = true })
 -- Optional direct module shortcuts:
-hl.bind(mainMod .. " + SHIFT + SPACE", hl.dsp.exec_cmd("laishell leader"))
-hl.bind(mainMod .. " + semicolon", hl.dsp.exec_cmd("laishell command"))
-hl.bind(mainMod .. " + SHIFT + W", hl.dsp.exec_cmd("laishell open wallpaper"))
-hl.bind(mainMod .. " + X", hl.dsp.exec_cmd("laishell open power"))
-hl.bind(mainMod .. " + P", hl.dsp.exec_cmd("laishell lock"))
+hl.bind(mainMod .. " + SHIFT + SPACE", hl.dsp.exec_cmd("laishell leader"), { dont_inhibit = true })
+hl.bind(mainMod .. " + semicolon", hl.dsp.exec_cmd("laishell command"), { dont_inhibit = true })
+hl.bind(mainMod .. " + SHIFT + W", hl.dsp.exec_cmd("laishell open wallpaper"), { dont_inhibit = true })
+hl.bind(mainMod .. " + X", hl.dsp.exec_cmd("laishell open power"), { dont_inhibit = true })
+hl.bind(mainMod .. " + P", hl.dsp.exec_cmd("laishell lock"), { dont_inhibit = true })
 ```
 
 Or in standard `hyprland.conf`:
 
 ```ini
-bind = SUPER, SPACE, exec, laishell toggle
+bindp = SUPER, SPACE, exec, laishell toggle
 ```
+
+While the overlay is open it asks Hyprland to stop handling its keybinds (workspace, focus,
+groups…), so they can't act on the desktop behind it. Binds with `dont_inhibit = true` (or the
+`p` flag in `hyprland.conf`) keep working, so give your laishell binds that flag to toggle or
+switch modules from inside the overlay. Global hotkeys from `keybinds.shortcuts` get it
+automatically.
 
 ---
 
