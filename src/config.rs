@@ -47,6 +47,10 @@ pub struct Config {
     pub notifications: NotificationsConfig,
     /// GitHub module (`h`): pull requests and issues through the `gh` CLI.
     pub github: GithubConfig,
+    /// Hyprland module (`y`): config profiles and theme colours for Hyprland.
+    pub hyprland: HyprlandConfig,
+    /// Screenshot picker (`S`): where captures go and what happens after one.
+    pub screenshot: ScreenshotConfig,
     /// User-defined or overridden theme palettes.
     pub themes: HashMap<String, ThemePalette>,
     /// User-defined extensible command-mode modules.
@@ -74,6 +78,8 @@ impl Default for Config {
             keybinds: KeybindsConfig::default(),
             notifications: NotificationsConfig::default(),
             github: GithubConfig::default(),
+            hyprland: HyprlandConfig::default(),
+            screenshot: ScreenshotConfig::default(),
             themes: HashMap::new(),
             custom_modules: Vec::new(),
         }
@@ -486,6 +492,8 @@ pub struct RuntimeState {
     pub active_wallpaper: Option<String>,
     pub animation_mode: Option<AnimationMode>,
     pub app_launches: HashMap<String, u32>,
+    /// Theme colours sent to Hyprland, set from the Hyprland module (`None` = `hyprland.sync_theme`).
+    pub hypr_sync_theme: Option<bool>,
     /// Settings changed from the overlay (`o`), one group per module; these win over
     /// config.yaml. Only read from `state.yaml` to migrate older setups; saved in the overrides
     /// file.
@@ -1131,6 +1139,61 @@ impl Default for GithubConfig {
             cache_secs: 120,
             max_issue_age_days: 183,
             hidden_repos: Vec::new(),
+        }
+    }
+}
+
+/// Screenshot picker (`S`): freezes every screen, then picks a region, window or screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenshotConfig {
+    /// Folder screenshots are saved to. `~` is expanded. Empty = `~/Pictures/Screenshots`
+    /// (or `XDG_PICTURES_DIR/Screenshots`).
+    pub dir: String,
+    /// Save each screenshot as a PNG file.
+    pub save: bool,
+    /// Copy each screenshot to the clipboard.
+    pub copy: bool,
+    /// Send a notification after a screenshot is taken.
+    pub notify: bool,
+    /// Mode the picker starts in: `region`, `window` or `screen`.
+    pub default_mode: String,
+    /// Wait this long after the overlay closes before capturing, so it has faded out (ms).
+    pub delay_ms: u64,
+}
+
+impl Default for ScreenshotConfig {
+    fn default() -> Self {
+        Self {
+            dir: String::new(),
+            save: true,
+            copy: true,
+            notify: true,
+            default_mode: "region".to_string(),
+            delay_ms: 180,
+        }
+    }
+}
+
+/// Hyprland module (`y`): switch between config profiles and send theme colours to Hyprland.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HyprlandConfig {
+    /// Folder holding the profiles: one `.lua` (or `.conf`) file each, named after the profile.
+    /// `~` is expanded. Empty = `~/.config/hypr/profiles`.
+    pub profiles_dir: String,
+    /// Colour Hyprland's borders, group bars and shadows from the active laishell theme.
+    pub sync_theme: bool,
+    /// Also set Hyprland's window rounding from the theme's corner radius.
+    pub sync_rounding: bool,
+}
+
+impl Default for HyprlandConfig {
+    fn default() -> Self {
+        Self {
+            profiles_dir: String::new(),
+            sync_theme: true,
+            sync_rounding: false,
         }
     }
 }

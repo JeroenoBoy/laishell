@@ -244,6 +244,23 @@ github:
   max_issue_age_days: 183   # issues not updated for this long are hidden (0 = show all)
   hidden_repos: []          # owner/name repositories left out (d on a row hides one at runtime)
 
+# Hyprland (`y`): config profiles and theme colours. Add the include line the page shows
+# to the end of hyprland.lua so the active profile and colours survive a reload.
+hyprland:
+  profiles_dir: ""          # one .lua/.conf file per profile (empty = ~/.config/hypr/profiles)
+  sync_theme: true          # borders, group bars and shadows follow the laishell theme
+  sync_rounding: false      # also use the theme's corner radius for window rounding
+
+# Screenshot picker (`S`, `:screenshot [region|window|screen|all]`): freezes every screen,
+# then you drag a region or click a window or screen. Captured with grim.
+screenshot:
+  dir: ""                   # where PNGs go (empty = ~/Pictures/Screenshots)
+  save: true                # save each screenshot as a file
+  copy: true                # copy each screenshot to the clipboard
+  notify: true              # show a notification with the saved file
+  default_mode: region      # region, window or screen
+  delay_ms: 180             # wait for the overlay to fade out before capturing
+
 # Define custom themes (in addition to built-in: laios, catppuccin-mocha,
 # tokyo-night, nord, rose-pine, gruvbox-dark, kanagawa):
 themes:

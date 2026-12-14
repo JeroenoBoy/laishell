@@ -99,6 +99,15 @@ pub struct CommandOverlay {
     jump_layer: gtk4::Fixed,
     confirm_title: gtk4::Label,
     confirm_detail: gtk4::Label,
+    /// Dimmed layer with the command overview card, shown in HELP mode (`?`).
+    help_layer: gtk4::Box,
+    help_icon: gtk4::Label,
+    help_title: gtk4::Label,
+    help_detail: gtk4::Label,
+    help_scroll: gtk4::ScrolledWindow,
+    help_body: gtk4::Box,
+    /// Module the overview was last built for; cleared when it closes so it is rebuilt fresh.
+    help_built: RefCell<Option<String>>,
     hints_box: gtk4::Box,
     last_hints: RefCell<Vec<(String, String)>>,
     status_label: gtk4::Label,
@@ -329,6 +338,52 @@ impl CommandOverlay {
         confirm_card.append(&confirm_choices);
         confirm_layer.append(&confirm_card);
 
+        // Command overview (`?`): every key and `:` command of the active module in one card
+        let help_layer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        help_layer.add_css_class("confirm-scrim");
+        help_layer.set_hexpand(true);
+        help_layer.set_vexpand(true);
+        help_layer.set_visible(false);
+
+        let help_card = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        help_card.add_css_class("help-card");
+        help_card.set_halign(gtk4::Align::Center);
+        help_card.set_valign(gtk4::Align::Center);
+        help_card.set_vexpand(true);
+        help_card.set_size_request(680, -1);
+
+        let help_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+        help_head.add_css_class("help-head");
+        let help_icon = gtk4::Label::new(None);
+        help_icon.add_css_class("help-icon");
+        help_icon.set_valign(gtk4::Align::Center);
+        let help_text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        help_text.set_valign(gtk4::Align::Center);
+        help_text.set_hexpand(true);
+        let help_title = gtk4::Label::new(None);
+        help_title.add_css_class("help-title");
+        help_title.set_xalign(0.0);
+        let help_detail = gtk4::Label::new(None);
+        help_detail.add_css_class("help-detail");
+        help_detail.set_xalign(0.0);
+        help_detail.set_wrap(true);
+        help_detail.set_max_width_chars(64);
+        help_text.append(&help_title);
+        help_text.append(&help_detail);
+        help_head.append(&help_icon);
+        help_head.append(&help_text);
+
+        let help_scroll = gtk4::ScrolledWindow::new();
+        help_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        help_scroll.set_propagate_natural_height(true);
+        help_scroll.set_max_content_height(560);
+        let help_body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        help_scroll.set_child(Some(&help_body));
+
+        help_card.append(&help_head);
+        help_card.append(&help_scroll);
+        help_layer.append(&help_card);
+
         // Jump mode (`m`): EasyMotion-style labels drawn over the items on screen
         let jump_layer = gtk4::Fixed::new();
         jump_layer.set_can_target(false);
@@ -338,6 +393,7 @@ impl CommandOverlay {
         root.set_child(Some(&backdrop));
         root.add_overlay(&jump_layer);
         root.add_overlay(&confirm_layer);
+        root.add_overlay(&help_layer);
         window.set_child(Some(&root));
 
         let overlay = Rc::new(RefCell::new(Self {
@@ -369,6 +425,13 @@ impl CommandOverlay {
             jump_layer,
             confirm_title,
             confirm_detail,
+            help_layer,
+            help_icon,
+            help_title,
+            help_detail,
+            help_scroll,
+            help_body,
+            help_built: RefCell::new(None),
             hints_box,
             last_hints: RefCell::new(Vec::new()),
             status_label,
@@ -562,6 +625,11 @@ impl CommandOverlay {
     pub fn open_module(&mut self, id: &str, force_filter: bool, self_rc: &Rc<RefCell<Self>>) {
         if id.eq_ignore_ascii_case("leader") || id.eq_ignore_ascii_case("menu") {
             self.open_leader(self_rc);
+            return;
+        }
+        // Action modules (Screenshot) run instead of opening a page
+        if let Some(outcome) = self.registry.by_id(id).and_then(|m| m.launch()) {
+            self.handle_outcome(outcome, self_rc);
             return;
         }
         self.opened_directly = false;
@@ -916,6 +984,16 @@ impl CommandOverlay {
                 self.render(self_rc);
                 self.align_selection(align);
             }
+            VimEffect::ScrollHelp(steps) => {
+                let adj = self.help_scroll.vadjustment();
+                let max = adj.upper() - adj.page_size();
+                let to = match steps {
+                    isize::MIN => adj.lower(),
+                    isize::MAX => max,
+                    n => adj.value() + n as f64 * 48.0,
+                };
+                adj.set_value(to.clamp(adj.lower(), max.max(adj.lower())));
+            }
         }
     }
 
@@ -1102,6 +1180,21 @@ impl CommandOverlay {
                 .set_status(format!("Unknown module `{module}`"), true);
             return;
         };
+        let is_action = self
+            .registry
+            .by_id(&mod_id)
+            .is_some_and(|m| m.launch().is_some());
+        if is_action {
+            if let Some(module) = self.registry.by_id(&mod_id) {
+                let mut ctx = ModuleContext {
+                    config: &self.config,
+                    state: &mut self.state,
+                };
+                let outcome = module.run_command(args, &mut ctx);
+                self.handle_outcome(outcome, self_rc);
+            }
+            return;
+        }
         if !self.visible || self.vim.active_module_id.as_deref() != Some(mod_id.as_str()) {
             self.open_module(&mod_id, false, self_rc);
         }
@@ -1151,6 +1244,28 @@ impl CommandOverlay {
             }
             self.vim.select_by_id(&id);
         }
+    }
+
+    /// Closes the overlay, waits for it to fade out, then starts the screenshot picker.
+    fn start_screenshot(&mut self, request: crate::system::screenshot::ShotRequest) {
+        let Some(app) = self.window.application() else {
+            return;
+        };
+        let was_visible = self.visible;
+        if was_visible {
+            self.close();
+        }
+        let theme_name = self
+            .state
+            .active_theme
+            .as_deref()
+            .unwrap_or(&self.config.theme);
+        let palette = theme::resolve_theme(&self.config, theme_name).palette;
+        let cfg = self.config.screenshot.clone();
+        let delay = if was_visible { cfg.delay_ms } else { 0 };
+        glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+            super::screenshot::start(&app, &cfg, &palette, request);
+        });
     }
 
     fn flash_identify_displays(&mut self) {
@@ -1258,6 +1373,9 @@ impl CommandOverlay {
                     self.vim.set_status(m, false);
                 }
                 self.render(self_rc);
+            }
+            ModuleOutcome::Screenshot(request) => {
+                self.start_screenshot(request);
             }
             ModuleOutcome::IdentifyDisplays => {
                 self.flash_identify_displays();
@@ -1485,6 +1603,7 @@ impl CommandOverlay {
             }
             _ => self.confirm_layer.set_visible(false),
         }
+        self.render_help();
 
         // 2. Update breadcrumb + GNOME-style centered search / command pill
         let active_mod = self
@@ -1541,6 +1660,12 @@ impl CommandOverlay {
                     buffer.clone()
                 };
                 self.search_text.set_text(&format!("{prompt} {shown}▏"));
+            }
+            VimMode::Help { .. } => {
+                self.search_icon.set_text("󰋖");
+                self.search_text.add_css_class("placeholder");
+                self.search_text
+                    .set_text("Every key and command on this page · Esc to close");
             }
             VimMode::Confirm { .. } => {
                 self.search_icon.set_text("󰀦");
@@ -1697,7 +1822,8 @@ impl CommandOverlay {
                     let (title, hint, keys) = if query.is_empty() {
                         (
                             "Nothing here yet",
-                            "Refresh to check again, or head back to the previous view.".to_string(),
+                            "Refresh to check again, or head back to the previous view."
+                                .to_string(),
                             "r refresh|Esc back",
                         )
                     } else if self.vim.active_module_id.as_deref() == Some("apps") {
@@ -1776,10 +1902,16 @@ impl CommandOverlay {
             VimMode::PromptInput { .. } => {
                 vec![("Enter", "submit"), ("Ctrl-u", "clear"), ("Esc", "cancel")]
             }
+            VimMode::Help { .. } => vec![
+                ("j/k", "scroll"),
+                ("g/G", "top / end"),
+                ("Esc / ?", "close"),
+            ],
             VimMode::Confirm { .. } => vec![("y", "yes"), ("N / Enter / Esc", "no")],
             VimMode::ModuleNormal => {
                 let mut hints = active_mod.map(|m| m.hints()).unwrap_or_default();
                 hints.push(("m", "jump"));
+                hints.push(("?", "all keys"));
                 hints
             }
             VimMode::Jump { .. } => vec![
@@ -1828,6 +1960,175 @@ impl CommandOverlay {
         } else {
             self.status_label.set_text("");
         }
+    }
+
+    /// Shows or hides the command overview (`?`). Built once per opening, from the module's
+    /// header shortcuts, footer hints, per-row keys and `:` commands, then the keys that work
+    /// on every page.
+    fn render_help(&self) {
+        use super::components::{append_card_row, keycap, label, section_card, Tone, KEY_SEP};
+
+        let module = match self.vim.mode {
+            VimMode::Help { .. } => self
+                .vim
+                .active_module_id
+                .as_deref()
+                .and_then(|id| self.registry.by_id(id)),
+            _ => None,
+        };
+        let Some(module) = module else {
+            self.help_layer.set_visible(false);
+            self.help_built.replace(None);
+            return;
+        };
+        if self.help_built.borrow().as_deref() == Some(module.id()) {
+            self.help_layer.set_visible(true);
+            return;
+        }
+        self.help_built.replace(Some(module.id().to_string()));
+
+        self.help_icon.set_text(module.icon());
+        self.help_title.set_text(module.name());
+        self.help_detail.set_text(module.description());
+        while let Some(child) = self.help_body.first_child() {
+            self.help_body.remove(&child);
+        }
+
+        // `[j] / [k]` keycaps for a hint key such as `j/k`, `Ctrl-d / Ctrl-u` or `/`
+        let caps = |keys: &str| {
+            let strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+            strip.add_css_class("help-keys");
+            strip.set_size_request(150, -1);
+            let parts: Vec<&str> = if keys.trim() == "/" {
+                vec!["/"]
+            } else {
+                keys.split('/')
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            };
+            for (i, k) in parts.iter().enumerate() {
+                if i > 0 {
+                    strip.append(&label("/", "help-sep"));
+                }
+                strip.append(&keycap(k));
+            }
+            strip
+        };
+        let key_row = |keys: &str, what: &str, note: &str| {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            row.add_css_class("help-row");
+            row.append(&caps(keys));
+            let text = label(what, "help-what");
+            text.set_hexpand(!note.is_empty());
+            text.set_wrap(true);
+            row.append(&text);
+            if !note.is_empty() {
+                let n = label(note, "ui-row-sub");
+                n.set_xalign(1.0);
+                row.append(&n);
+            }
+            row
+        };
+        let add_section = |title: &str, icon: &str, rows: Vec<gtk4::Box>| {
+            if rows.is_empty() {
+                return;
+            }
+            let (card, body) =
+                section_card(Some(title), Some(icon), None, None, false, Tone::Neutral);
+            for row in &rows {
+                append_card_row(&body, row);
+            }
+            self.help_body.append(&card);
+        };
+
+        // Keys that belong to this page: header shortcuts, then the module's own footer hints
+        // (the generic movement ones are listed under "Everywhere").
+        let mut seen: Vec<String> = Vec::new();
+        let mut page = Vec::new();
+        for item in &self.header_items {
+            let Some(key) = item.meta.get("key").filter(|k| k.chars().count() == 1) else {
+                continue;
+            };
+            if seen.contains(key) {
+                continue;
+            }
+            seen.push(key.clone());
+            page.push(key_row(key, &item.title, &item.subtitle));
+        }
+        const GENERIC: &[&str] = &["j/k", "/", ":", "Esc", "q", "m", "↑↓", "?"];
+        for (key, what) in module.hints() {
+            if GENERIC.contains(&key) || seen.iter().any(|s| s == key) {
+                continue;
+            }
+            seen.push(key.to_string());
+            page.push(key_row(key, what, ""));
+        }
+        add_section("On this page", "󰌌", page);
+
+        // Keys shown on rows when they are selected (`↵ connect`, `x forget`…), once each
+        let mut row_keys: Vec<(String, String)> = Vec::new();
+        for item in self.vim.all_items.iter() {
+            let Some(keys) = item.meta.get("keys") else {
+                continue;
+            };
+            for entry in keys.split(KEY_SEP).map(str::trim).filter(|e| !e.is_empty()) {
+                let (key, what) = entry.split_once(' ').unwrap_or((entry, ""));
+                let pair = (key.to_string(), what.trim().to_string());
+                if !row_keys.contains(&pair) {
+                    row_keys.push(pair);
+                }
+            }
+        }
+        add_section(
+            "On the selected row",
+            "󰁔",
+            row_keys.iter().map(|(k, w)| key_row(k, w, "")).collect(),
+        );
+
+        let commands = crate::vim::module_commands(module, &self.registry)
+            .into_iter()
+            .map(|c| {
+                let row = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                row.add_css_class("help-row");
+                let cmd = label(&c.label, "help-command");
+                cmd.set_wrap(true);
+                row.append(&cmd);
+                row.append(&label(&c.description, "ui-row-sub"));
+                row
+            })
+            .collect();
+        add_section("Commands", "󰘳", commands);
+
+        let mut everywhere = vec![
+            key_row("j / k", "Move down / up", "with a count: 5j"),
+            key_row("gg / G", "First / last item", ""),
+            key_row("Ctrl-d / Ctrl-u", "Half a page down / up", ""),
+            key_row(
+                "zz / zt / zb",
+                "Scroll the selection to the centre / top / bottom",
+                "",
+            ),
+        ];
+        if self.vim.view_mode.is_grid() || self.vim.shelf_nav {
+            everywhere.push(key_row("h / l", "Move left / right", ""));
+        }
+        if self.vim.has_tabs() {
+            everywhere.push(key_row("Tab / S-Tab", "Next / previous category", ""));
+        }
+        everywhere.extend([
+            key_row("m", "Jump to an item by its label", ""),
+            key_row("/", "Filter the items", ""),
+            key_row(":", "Run a command", ""),
+            key_row("- / Backspace", "Back to the leader menu", ""),
+            key_row("Esc", "Clear the filter, or go back", ""),
+            key_row("q", "Close the overlay", ""),
+            key_row("?", "Show or hide this overview", ""),
+        ]);
+        add_section("Everywhere", "󰘧", everywhere);
+
+        self.help_scroll.vadjustment().set_value(0.0);
+        self.help_layer.set_visible(true);
     }
 
     /// Clickable breadcrumb trail: `LaiShell › Module › Sub-view › …`.
@@ -2086,10 +2387,7 @@ impl CommandOverlay {
             self.tab_slot.append(&bar);
 
             if let Some((name, _)) = self.vim.categories.get(self.vim.category_idx) {
-                let title = gtk4::Label::new(Some(&format!(
-                    "{name} · {} · Tab / Shift-Tab to switch",
-                    self.vim.filtered_len()
-                )));
+                let title = gtk4::Label::new(Some(&format!("{name} · Tab / Shift-Tab to switch")));
                 title.add_css_class("tab-title");
                 self.tab_slot.append(&title);
             }
@@ -2102,15 +2400,9 @@ impl CommandOverlay {
             .vim
             .categories
             .iter()
-            .enumerate()
-            .map(|(idx, (name, icon))| {
-                if compact {
-                    (icon.clone(), String::new(), None)
-                } else {
-                    let count = (idx == self.vim.category_idx)
-                        .then(|| self.vim.filtered_len().to_string());
-                    (icon.clone(), name.clone(), count)
-                }
+            .map(|(name, icon)| {
+                let label = if compact { String::new() } else { name.clone() };
+                (icon.clone(), label, None)
             })
             .collect();
 
@@ -2199,6 +2491,7 @@ impl CommandOverlay {
                     ov.vim.mode,
                     VimMode::PromptInput { .. }
                         | VimMode::Confirm { .. }
+                        | VimMode::Help { .. }
                         | VimMode::ExCommand { .. }
                         | VimMode::Jump { .. }
                 )
@@ -2538,7 +2831,7 @@ impl CommandOverlay {
         let (card, body) = super::components::section_card(
             Some("Commands"),
             Some("󰆍"),
-            Some(completions.len()),
+            None,
             None,
             false,
             super::components::Tone::Neutral,
@@ -2659,7 +2952,7 @@ impl CommandOverlay {
                 let (card, body) = super::components::section_card(
                     Some(&name),
                     Some(leader_section_icon(&name)),
-                    Some(cards.len()),
+                    None,
                     None,
                     false,
                     super::components::Tone::Neutral,
@@ -2929,19 +3222,9 @@ impl CommandOverlay {
         // Finders open in FILTER mode, where digits and j/k go to the query, so counts are unusable.
         let numbered = self.vim_config().relative_numbers && !self.vim.auto_filter;
         let header: &[ModuleItem] = if filtering { &[] } else { &self.header_items };
-        let selected = self
-            .vim
-            .selected
-            .min(items.len().saturating_sub(1));
+        let selected = self.vim.selected.min(items.len().saturating_sub(1));
         let body = super::components::build_card_view(
-            header,
-            &items,
-            selected,
-            filtering,
-            numbered,
-            on_click,
-            on_key,
-            on_back,
+            header, &items, selected, filtering, numbered, on_click, on_key, on_back,
         );
         for block in &body.blocks {
             self.content_box.append(block);

@@ -9,12 +9,14 @@ pub mod emoji;
 pub mod emoji_data;
 pub mod files;
 pub mod github;
+pub mod hyprland;
 pub mod lock;
 pub mod monitor;
 pub mod nix;
 pub mod notifications;
 pub mod power;
 pub mod processes;
+pub mod screenshot;
 pub mod settings;
 pub mod theme;
 pub mod wallpaper;
@@ -268,6 +270,8 @@ pub enum ModuleOutcome {
     SettingsChanged(Option<String>),
     /// Briefly flash an identifying badge (number + connector) on every connected monitor.
     IdentifyDisplays,
+    /// Close the overlay and take a screenshot (open the picker, or capture every screen).
+    Screenshot(crate::system::screenshot::ShotRequest),
 }
 
 pub struct ModuleContext<'a> {
@@ -315,6 +319,11 @@ pub trait CommandModule: Send + Sync {
     /// Large item sources can return a prebuilt, shared list instead of building one per open.
     /// When this returns `Some`, [`items`](Self::items) is not called.
     fn shared_items(&self, _ctx: &ModuleContext<'_>) -> Option<Arc<Vec<ModuleItem>>> {
+        None
+    }
+    /// A module that is an action rather than a page (Screenshot): opening it, by any route,
+    /// runs this outcome instead of showing its items.
+    fn launch(&self) -> Option<ModuleOutcome> {
         None
     }
     /// Called when the module is freshly opened (resets any nested subview state).
@@ -436,7 +445,10 @@ pub fn module_catalog() -> Vec<ModuleInfo> {
 /// Leader-menu sections and the modules in each, in order. Modules not listed (custom ones)
 /// go under "More".
 pub const LEADER_GROUPS: &[(&str, &[&str])] = &[
-    ("Find & launch", &["apps", "windows", "files", "emoji"]),
+    (
+        "Find & launch",
+        &["apps", "windows", "files", "emoji", "screenshot"],
+    ),
     (
         "Connections & devices",
         &["wifi", "bluetooth", "audio", "display"],
@@ -446,7 +458,7 @@ pub const LEADER_GROUPS: &[(&str, &[&str])] = &[
         &["monitor", "processes", "notifications", "clock"],
     ),
     ("Development", &["github", "containers", "nix"]),
-    ("Look", &["wallpaper", "theme"]),
+    ("Look", &["wallpaper", "theme", "hyprland"]),
     ("Session", &["settings", "power"]),
 ];
 
@@ -475,6 +487,7 @@ impl ModuleRegistry {
         reg.register(Box::new(windows::WindowsModule::default()));
         reg.register(Box::new(files::FilesModule::new(config)));
         reg.register(Box::new(emoji::EmojiModule));
+        reg.register(Box::new(screenshot::ScreenshotModule));
         reg.register(Box::new(wifi::WifiModule::default()));
         reg.register(Box::new(bluetooth::BluetoothModule::default()));
         reg.register(Box::new(audio::AudioModule::new()));
@@ -488,6 +501,7 @@ impl ModuleRegistry {
         reg.register(Box::new(nix::NixModule::new()));
         reg.register(Box::new(wallpaper::WallpaperModule::new()));
         reg.register(Box::new(theme::ThemeModule));
+        reg.register(Box::new(hyprland::HyprlandModule::new(config)));
         reg.register(Box::new(settings::SettingsModule::new()));
         reg.register(Box::new(power::PowerModule));
 

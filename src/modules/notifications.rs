@@ -165,17 +165,29 @@ impl NotificationsModule {
             .map(|n| format!("{} · {}", n.app_label(), ago(n)))
             .unwrap_or_else(|| "—".to_string());
         let (eyebrow, badge, style) = if !serving {
-            ("Notification center · not serving", "Inactive", BadgeStyle::Warning)
+            (
+                "Notification center · not serving",
+                "Inactive",
+                BadgeStyle::Warning,
+            )
         } else if history.is_empty() {
             ("Notification center · quiet", "Empty", BadgeStyle::Normal)
         } else if dnd {
-            ("Notification center · do not disturb", "DND", BadgeStyle::Accent)
+            (
+                "Notification center · do not disturb",
+                "DND",
+                BadgeStyle::Accent,
+            )
         } else {
             ("Notification center · live", "Live", BadgeStyle::Active)
         };
         let hero = hero_item(
             "__hero",
-            if dnd { "Do not disturb" } else { "Notifications" },
+            if dnd {
+                "Do not disturb"
+            } else {
+                "Notifications"
+            },
             if history.is_empty() {
                 "New notifications show up here automatically".to_string()
             } else {
@@ -420,7 +432,11 @@ impl CommandModule for NotificationsModule {
         let Some(item) = item else {
             return ModuleOutcome::Stay(None);
         };
-        if let Some(key) = item.id.strip_prefix("__chip:").and_then(|k| k.chars().next()) {
+        if let Some(key) = item
+            .id
+            .strip_prefix("__chip:")
+            .and_then(|k| k.chars().next())
+        {
             return self.trigger_shortcut(key, ctx);
         }
 

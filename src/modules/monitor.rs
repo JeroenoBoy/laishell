@@ -1006,7 +1006,11 @@ impl CommandModule for MonitorModule {
         let Some(item) = item else {
             return ModuleOutcome::Stay(None);
         };
-        if let Some(key) = item.id.strip_prefix("__chip:").and_then(|k| k.chars().next()) {
+        if let Some(key) = item
+            .id
+            .strip_prefix("__chip:")
+            .and_then(|k| k.chars().next())
+        {
             return self.trigger_shortcut(key, ctx);
         }
         let pid: Option<u32> = item.meta.get("pid").and_then(|p| p.parse().ok());

@@ -4,7 +4,7 @@
 //! surface speaks one calm, keyboard-first visual grammar:
 //!
 //! - **Framed cards** (`.ui-card`): `bg_alt` containers with a `1px solid surface` border,
-//!   consistent header hairline, section icon + title + tabular count, and hairline row dividers.
+//!   consistent header hairline, section icon + title, and hairline row dividers.
 //! - **Hero status cards** (`.ui-hero`): 52px circular emblem (or signal bars), title, subtitle,
 //!   right-aligned status badge / segmented gauge / key hints, and an optional 4-column tabular
 //!   facts strip.
@@ -531,13 +531,7 @@ pub fn graph_area(graph: &Graph) -> gtk4::DrawingArea {
     area
 }
 
-fn draw_graph(
-    area: &gtk4::DrawingArea,
-    cr: &gtk4::cairo::Context,
-    w: i32,
-    h: i32,
-    graph: &Graph,
-) {
+fn draw_graph(area: &gtk4::DrawingArea, cr: &gtk4::cairo::Context, w: i32, h: i32, graph: &Graph) {
     let c = area.color();
     let (r, g, b) = (
         f64::from(c.red()),
@@ -628,21 +622,17 @@ pub fn back_button(parent_title: &str) -> gtk4::Box {
 
 /// Framed hero status card: 52px emblem (or signal bars), optional status context + pulse,
 /// title, subtitle, side badge/battery/key hints, and optional 4-column tabular facts strip.
-pub fn hero_card(
-    item: &ModuleItem,
-    selectable: bool,
-    num: Option<&gtk4::Label>,
-) -> gtk4::Box {
+pub fn hero_card(item: &ModuleItem, selectable: bool, num: Option<&gtk4::Label>) -> gtk4::Box {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     card.add_css_class("ui-hero");
     if selectable {
         card.add_css_class("selectable");
     }
 
-    let connected = item_flag(item, "connected")
-        || (item_flag(item, "on") && item.meta.contains_key("signal"));
-    let blocked = item_flag(item, "blocked")
-        || item.meta.get("tone").is_some_and(|t| t == "danger");
+    let connected =
+        item_flag(item, "connected") || (item_flag(item, "on") && item.meta.contains_key("signal"));
+    let blocked =
+        item_flag(item, "blocked") || item.meta.get("tone").is_some_and(|t| t == "danger");
     let warning = item.meta.get("tone").is_some_and(|t| t == "warning");
     let on = item_flag(item, "on");
 
@@ -678,7 +668,12 @@ pub fn hero_card(
         } else {
             Tone::Neutral
         };
-        mark.append(&signal_bars(signal_to_bars(item_signal(item)), 4, true, tone));
+        mark.append(&signal_bars(
+            signal_to_bars(item_signal(item)),
+            4,
+            true,
+            tone,
+        ));
     } else {
         let glyph = gtk4::Label::new(Some(&item.icon));
         glyph.add_css_class("ui-hero-glyph");
@@ -770,7 +765,11 @@ pub fn action_chip(item: &ModuleItem) -> gtk4::Box {
     if scanning {
         chip.add_css_class("scanning");
     }
-    if let Some(tone) = item.meta.get("tone").and_then(|t| Tone::from_meta(t).css_class()) {
+    if let Some(tone) = item
+        .meta
+        .get("tone")
+        .and_then(|t| Tone::from_meta(t).css_class())
+    {
         chip.add_css_class(tone);
     }
 
@@ -937,6 +936,9 @@ pub fn tab_strip(
 }
 
 /// Framed section card with optional header (icon, title, live note/pulse, count) and body box.
+///
+/// Pass `count: None` unless the number is genuinely useful to the user (DESIGN.md, "No
+/// decorative counts"). Counting the rows the card already shows is never useful.
 pub fn section_card(
     title: Option<&str>,
     icon: Option<&str>,
@@ -1025,8 +1027,14 @@ pub fn section_icon_for(title: &str) -> &'static str {
         // Display
         "Resolution & refresh" | "Resolution" | "Resolutions" | "Picture" | "Mode" => "󰍹",
         "Scale" => "󰍉",
-        "Scale & layout" | "Layout" | "Arrangement" | "Position" | "Multi-monitor presets"
-        | "Mirror another screen" | "Monitors" | "Outputs" => "󰍺",
+        "Scale & layout"
+        | "Layout"
+        | "Arrangement"
+        | "Position"
+        | "Multi-monitor presets"
+        | "Mirror another screen"
+        | "Monitors"
+        | "Outputs" => "󰍺",
         "Screen & sync" | "Backlight presets" => "󰃠",
         "Standard" | "Flipped" => "󰑵",
         "Power & actions" => "󰐥",
@@ -1099,7 +1107,12 @@ pub fn section_icon_for(title: &str) -> &'static str {
 // ---------------------------------------------------------------- list rows
 
 /// Leading circular icon chip (or GTK themed icon, or inline signal bars).
-fn build_row_lead(item: &ModuleItem, connected: bool, blocked: bool, nearby: bool) -> Option<gtk4::Widget> {
+fn build_row_lead(
+    item: &ModuleItem,
+    connected: bool,
+    blocked: bool,
+    nearby: bool,
+) -> Option<gtk4::Widget> {
     if item.meta.contains_key("signal") {
         let lead = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         lead.add_css_class("ui-row-lead");
@@ -1111,7 +1124,12 @@ fn build_row_lead(item: &ModuleItem, connected: bool, blocked: bool, nearby: boo
             lead.add_css_class("active");
         }
         let tone = if on { Tone::Active } else { Tone::Neutral };
-        lead.append(&signal_bars(signal_to_bars(item_signal(item)), 4, false, tone));
+        lead.append(&signal_bars(
+            signal_to_bars(item_signal(item)),
+            4,
+            false,
+            tone,
+        ));
         return Some(lead.upcast());
     }
 
@@ -1385,7 +1403,7 @@ fn attach_list_widget(
 /// 3. Optional `chip` quick-action strip from `header` (`role = "chip"`, placed right after a
 ///    leading selectable hero card if the first list item is itself a `hero`)
 /// 4. Optional `panel` empty/off card from `header` (`role = "panel"`)
-/// 5. While filtering: one `"Matches"` framed card with a tabular match count
+/// 5. While filtering: one `"Matches"` framed card
 /// 6. Otherwise: consecutive items sharing a `section` (or unsectioned runs) share a framed
 ///    `.ui-card` separated by `.ui-card-sep` hairlines.
 #[allow(clippy::too_many_arguments)]
@@ -1418,10 +1436,7 @@ pub fn build_card_view(
     }
 
     // 2. Quick-action shortcut chips (held so they can land right below a selectable hero)
-    let chips: Vec<&ModuleItem> = header
-        .iter()
-        .filter(|it| item_role(it) == "chip")
-        .collect();
+    let chips: Vec<&ModuleItem> = header.iter().filter(|it| item_role(it) == "chip").collect();
     let mut chip_strip: Option<gtk4::Widget> =
         (!chips.is_empty()).then(|| action_chip_strip(&chips, &on_key).upcast());
 
@@ -1451,14 +1466,8 @@ pub fn build_card_view(
 
     // 5. Filtered flat card
     if filtering {
-        let (card, body) = section_card(
-            Some("Matches"),
-            Some("󰍉"),
-            Some(items.len()),
-            None,
-            false,
-            Tone::Neutral,
-        );
+        let (card, body) =
+            section_card(Some("Matches"), Some("󰍉"), None, None, false, Tone::Neutral);
         for (pos, item) in items.iter().enumerate() {
             let w = row_widget(item);
             if let Some(num) = line_numbers.get(pos) {
@@ -1497,18 +1506,12 @@ pub fn build_card_view(
         let custom_icon = first.meta.get("section_icon").map(String::as_str);
         let note = first.meta.get("section_note").map(String::as_str);
         let pulsing = item_flag(first, "section_scanning");
-        let hide_count = item_flag(first, "hide_count")
-            || items[pos..pos + run]
-                .iter()
-                .all(|it| matches!(item_role(it), "control" | "detail"));
-        let count = (!hide_count && sec.is_some())
-            .then(|| {
-                items[pos..pos + run]
-                    .iter()
-                    .filter(|it| !it.id.starts_with("__"))
-                    .count()
-            })
-            .filter(|&n| n > 0);
+        // Counts are opt-in: a module sets `section_count` only when the number itself tells the
+        // user something (e.g. pending updates). Never count the rows a card visibly contains.
+        let count = first
+            .meta
+            .get("section_count")
+            .and_then(|n| n.parse::<usize>().ok());
         let tone = first
             .meta
             .get("section_tone")
@@ -1573,12 +1576,18 @@ mod tests {
     fn builder_helpers_attach_expected_metadata() {
         let sw = switch_item("s1", "Auto lock", "Lock when away", "󰌾", true, "Automatic");
         assert_eq!(item_role(&sw), "control");
-        assert_eq!(sw.meta.get("control_kind").map(String::as_str), Some("switch"));
+        assert_eq!(
+            sw.meta.get("control_kind").map(String::as_str),
+            Some("switch")
+        );
         assert!(item_flag(&sw, "on"));
         assert_eq!(item_section(&sw), Some("Automatic"));
 
         let val = value_item("v1", "Refresh", "Display Hz", "󰍹", "120 Hz", "Display");
-        assert_eq!(val.meta.get("control_kind").map(String::as_str), Some("value"));
+        assert_eq!(
+            val.meta.get("control_kind").map(String::as_str),
+            Some("value")
+        );
         assert_eq!(val.meta.get("value").map(String::as_str), Some("120 Hz"));
 
         let chip = chip_item("c1", 'r', "Refresh", "Rescan", "󰑐", false);

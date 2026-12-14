@@ -68,6 +68,7 @@ LaiShell pairs **precision instrument clarity** with **tactile keyboard craft**.
 - **Framed Card Instrument Panels**: Information lives inside crisp, 1px-bordered `bg_alt` cards (`border: 1px solid {surface}`, `border-radius: max(14px, radius + 4px)`) resting on a translucent `overlay_bg` backdrop (`alpha({bg}, overlay_opacity)`). Cards are separated by clean breathing room (`12px` vertical rhythm) and divide their interior with hairline `1px` rules (`alpha({surface}, 0.65–0.85)`).
 - **Calm at Rest, Crisp Under Focus**: Unselected rows stay serene and quiet — key hints remain invisible (`opacity: 0`) until a row is highlighted, avoiding visual noise while keeping every shortcut discoverable on the active item.
 - **Physical Keycap Tactility**: Keyboard shortcuts are rendered as unmistakable mini keycaps (`.ui-key`, `.leader-key`, `.keycap`) with a subtle `2px`–`3px` bottom bevel (`border-bottom-width: 2px`) so users always know what key acts next without reaching for the mouse.
+- **No Decorative Counts**: Do **not** put item counts on cards, section headers, tabs, badges or titles (`Wi-Fi 4`, `Commands 12`, `“foo” · 37 results`). A number that just counts the rows the user can already see is noise. Show a count **only** when the number itself is information the user would act on or otherwise could not see, e.g. pending updates, unread notifications, process totals in a process manager, or per-category totals for tabs that are hidden. `section_card(..., count: None, ...)` is the default, and `build_card_view` shows a header count only when a module explicitly sets `meta["section_count"]`. Never show the same number twice on one screen (a fact *and* a badge). When unsure, leave it out.
 - **Theme-Agnostic by Construction**: LaiShell ships 19 built-in themes spanning deep darks (`laios`, `catppuccin-mocha`, `tokyo-night`, `oxocarbon`, `kanagawa`) and paper light (`solarized-light`), plus user YAML themes. **Zero hardcoded light or dark hex literals are permitted in CSS or widget logic** — every tint derives from the active `ThemePalette` via `alpha({token}, opacity)`.
 
 ---
@@ -103,7 +104,7 @@ All colors resolve dynamically from `ThemePalette` (`src/config.rs`, `src/theme.
   - Fallback chain always ends in `monospace`.
 - **Tabular Numerals (`font-feature-settings: "tnum"`)**: Mandatory on **every** numeric indicator so live updates never jitter horizontally:
   - Hero fact values (`.ui-fact-value`), detail values (`.ui-detail-value`), value pills (`.ui-value-pill`)
-  - Section item counts (`.ui-card-count`), header counts (`.header-count`), live notes (`.ui-card-note`)
+  - Opt-in section counts (`.ui-card-count`, see "No Decorative Counts"), the top bar cursor position (`.header-count`), live notes (`.ui-card-note`)
   - Badges & hardware pills (`.ui-badge`, `.ui-pill`), battery percentages (`.ui-gauge-pct`, `.ui-bat-pill-text`)
   - Vim relative line numbers (`.line-number`), bar clock (`.bar-clock`), notification timestamps (`.notif-time`), calculator hero (`.calc-hero-value`).
 
@@ -140,10 +141,10 @@ All GTK4 widgets and `ModuleItem` metadata builders live in **`src/ui/components
    - Always distributes all chips evenly across the full available width (`homogeneous = true`, `hexpand = true`, `halign = Fill`).
    - Wired automatically by `overlay.rs`: `VimEffect::ModuleKey(c)` finds the chip in `header_items()` whose `meta["key"] == c` and calls `module.activate(Some(&chip), ItemAction::Select, ctx)`.
 4. **Framed Section Card (`section_card`, `.ui-card`)**
-   - Header bar (`.ui-card-header`): `14px` section icon (resolved via `section_icon_for`), `12px` bold muted title, optional live note (with optional pulse dot), and right-aligned tabular count (`.ui-card-count`).
+   - Header bar (`.ui-card-header`): `14px` section icon (resolved via `section_icon_for`), `12px` bold muted title, optional live note (with optional pulse dot), and an opt-in right-aligned tabular count (`.ui-card-count`) that is off by default. Only set `meta["section_count"]` when the number is useful in itself; never to count the card's own rows.
    - Body (`.ui-card-body`): `5px` inner padding with `1px` hairline separators (`.ui-card-sep`) inserted between adjacent rows via `append_card_row()`.
 5. **Pill Tab Strip (`tab_strip`, `.ui-tabs` / `.ui-tab`)**
-   - Rounded pill tabs with icon, label, optional tabular meta count, and right-aligned keyboard hint (`Tab/S-Tab switch`). Used in tabbed list modules (GitHub, Nix, Processes) and harmonized with Display Stage's monitor switcher (Emoji board retains its dedicated `.tab-bar` / `.tab-chip` strip and open grid).
+   - Rounded pill tabs with icon, label, optional tabular meta (not a row count of the active tab), and right-aligned keyboard hint (`Tab/S-Tab switch`). Used in tabbed list modules (GitHub, Nix, Processes) and harmonized with Display Stage's monitor switcher (Emoji board retains its dedicated `.tab-bar` / `.tab-chip` strip and open grid).
 6. **Framed Empty / Off-State Panel (`panel_item` / `empty_state`, `.ui-panel`)**
    - Dashed `1px` border card with `56×56` medallion glyph, `16px` title, centered explanatory subtitle, and visible recovery keycaps (`.ui-hints.shown`).
 
@@ -167,7 +168,7 @@ All GTK4 widgets and `ModuleItem` metadata builders live in **`src/ui/components
 
 - **Single Canonical Column Width**: Every overlay view shares one centered content column (`AUTO_MIN_CONTENT_WIDTH = 1120px`, shrinking gracefully to `monitor_width - 80px` on narrower displays, min `480px`).
 - **Consistent Vertical Rhythm (`12px` block spacing)**:
-  1. Top bar (`mode-badge` + clickable breadcrumbs + live item count)
+  1. Top bar (`mode-badge` + clickable breadcrumbs + Vim-style cursor position `3/12`)
   2. Inline/centered search pill (`/` Filter or `:` Ex Command)
   3. Optional specialized stage (Display 2D Arrangement Stage) or tab strip
   4. Header stack: `Back Pill` (sub-pages only) → `Hero Card` → `Action Chip Strip`

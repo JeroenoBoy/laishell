@@ -154,5 +154,5 @@ For UI chrome inside `src/ui/`, `src/notify/`, `src/polkit/`, or `src/bar/`:
 - `action_chip(item)` / `action_chip_strip(items, on_key)` — `.ui-chip` / `.ui-chips`
 - `empty_state(icon, title, hint, hints)` — `.ui-panel`
 - `tab_strip(tabs, active, key_hint, on_select)` — `.ui-tabs` / `.ui-tab`
-- `section_card(title, icon, count, note, pulsing, tone)` + `append_card_row(body, row)` — `.ui-card`
+- `section_card(title, icon, count, note, pulsing, tone)` + `append_card_row(body, row)` — `.ui-card` (pass `count: None`; see "No decorative counts" in SKILL.md)
 - `build_card_view(...)` — full framed-card page engine

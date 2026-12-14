@@ -529,7 +529,13 @@ impl GithubModule {
             .iter()
             .chain(lists.issues.iter())
             .any(|(_, r)| r.is_err());
-        let header = lists_header(&counts, lists.loading, failed, lists.loaded_at, self.shared.me.lock().ok().and_then(|m| m.clone()));
+        let header = lists_header(
+            &counts,
+            lists.loading,
+            failed,
+            lists.loaded_at,
+            self.shared.me.lock().ok().and_then(|m| m.clone()),
+        );
         drop(lists);
         self.set_header(header);
         items
@@ -555,7 +561,14 @@ impl GithubModule {
                     ("Hidden here", &runtime_count.to_string()),
                     ("In config", &config_count.to_string()),
                     ("Total", &(runtime_count + config_count).to_string()),
-                    ("Status", if runtime_count + config_count == 0 { "None hidden" } else { "Filtering" }),
+                    (
+                        "Status",
+                        if runtime_count + config_count == 0 {
+                            "None hidden"
+                        } else {
+                            "Filtering"
+                        },
+                    ),
                 ]),
             ),
         ]);
@@ -567,7 +580,10 @@ impl GithubModule {
                     .with_subtitle("Enter or d shows it again")
                     .with_icon("󰘓")
                     .with_section("Hidden here")
-                    .with_meta("keys", format_keys(&[("↵", "show again"), ("d", "show again")]))
+                    .with_meta(
+                        "keys",
+                        format_keys(&[("↵", "show again"), ("d", "show again")]),
+                    )
                     .with_meta("unhide", r.clone())
             })
             .collect();
@@ -634,7 +650,7 @@ impl GithubModule {
                 ]);
                 return vec![ModuleItem::new("failed", e.clone())
                     .with_subtitle("r tries again · Esc goes back")
-                    .with_icon("󰅚")]
+                    .with_icon("󰅚")];
             }
             _ => {
                 self.set_header(vec![
@@ -643,7 +659,11 @@ impl GithubModule {
                         "__hero",
                         format!("{}#{}", target.repo, target.number),
                         "Loading from GitHub…",
-                        if target.kind == Kind::Pr { PR_ICON } else { ISSUE_ICON },
+                        if target.kind == Kind::Pr {
+                            PR_ICON
+                        } else {
+                            ISSUE_ICON
+                        },
                     )
                     .with_meta("eyebrow", "GitHub · Loading")
                     .with_meta("scanning", "1")
@@ -652,7 +672,7 @@ impl GithubModule {
                 ]);
                 return vec![ModuleItem::new("loading", "Loading…")
                     .with_subtitle(format!("{}#{}", target.repo, target.number))
-                    .with_icon("󰔟")]
+                    .with_icon("󰔟")];
             }
         };
         let me = self.shared.me.lock().ok().and_then(|m| m.clone());
@@ -854,9 +874,8 @@ impl GithubModule {
         }
         let review = review_decision(str_at(v, &["reviewDecision"]));
         let conflicts = is_pr && str_at(v, &["mergeable"]) == "CONFLICTING";
-        let problem = checks_failed
-            || conflicts
-            || review.is_some_and(|(_, s)| s == BadgeStyle::Danger);
+        let problem =
+            checks_failed || conflicts || review.is_some_and(|(_, s)| s == BadgeStyle::Danger);
         let comment_count = v["comments"].as_array().map_or(0, Vec::len);
         let branch = if is_pr {
             format!(
@@ -896,18 +915,46 @@ impl GithubModule {
                 "facts",
                 format_facts(&[
                     ("Status", state_label),
-                    (if is_pr { "Checks" } else { "Labels" }, &if is_pr { checks_label.clone() } else { labels.len().to_string() }),
+                    (
+                        if is_pr { "Checks" } else { "Labels" },
+                        &if is_pr {
+                            checks_label.clone()
+                        } else {
+                            labels.len().to_string()
+                        },
+                    ),
                     ("Author", &author),
                     (last_key, &last_val),
                 ]),
             )
             .with_badge(state_label, state_style),
-            chip_item("__k:open", 'o', "Open", "In your browser", ICON_BROWSER, false)
-                .with_meta("url", url.clone()),
-            chip_item("__k:comment", 'c', "Comment", "Write a reply", ICON_COMMENT, false),
+            chip_item(
+                "__k:open",
+                'o',
+                "Open",
+                "In your browser",
+                ICON_BROWSER,
+                false,
+            )
+            .with_meta("url", url.clone()),
+            chip_item(
+                "__k:comment",
+                'c',
+                "Comment",
+                "Write a reply",
+                ICON_COMMENT,
+                false,
+            ),
         ];
         if is_pr && open && !mine {
-            header.push(chip_item("__k:approve", 'a', "Approve", "Submit a review", ICON_CHECK, false));
+            header.push(chip_item(
+                "__k:approve",
+                'a',
+                "Approve",
+                "Submit a review",
+                ICON_CHECK,
+                false,
+            ));
         }
         if state != "MERGED" {
             header.push(
@@ -1090,7 +1137,11 @@ fn lists_header(
     )
     .with_meta(
         "eyebrow",
-        if loading { "GitHub · Syncing" } else { "GitHub" },
+        if loading {
+            "GitHub · Syncing"
+        } else {
+            "GitHub"
+        },
     )
     .with_meta("on", "1")
     .with_meta("scanning", if loading { "1" } else { "0" })

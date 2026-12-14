@@ -319,7 +319,7 @@ impl FilesModule {
             if indexing {
                 "Indexing…".to_string()
             } else {
-                format!("{total} entries")
+                "Indexed".to_string()
             },
             if indexing {
                 BadgeStyle::Accent
@@ -338,14 +338,7 @@ impl FilesModule {
                 "󰈉",
                 show_hidden,
             ),
-            chip_item(
-                "__chip:r",
-                'r',
-                "Re-index",
-                "Rescan the roots",
-                "󰑓",
-                false,
-            ),
+            chip_item("__chip:r", 'r', "Re-index", "Rescan the roots", "󰑓", false),
         ];
         if indexing {
             header.push(
@@ -513,7 +506,8 @@ impl CommandModule for FilesModule {
                     Err(e) => ModuleOutcome::Error(e),
                 }
             }
-            ItemAction::Copy | ItemAction::Increment => match item.and_then(|i| i.meta.get("path")) {
+            ItemAction::Copy | ItemAction::Increment => match item.and_then(|i| i.meta.get("path"))
+            {
                 Some(path) => ModuleOutcome::CopyToClipboard {
                     text: path.clone(),
                     message: format!("Copied {path}"),

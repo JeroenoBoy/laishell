@@ -40,8 +40,10 @@ impl ThemeFader {
         })
     }
 
-    /// Loads `theme` at once.
+    /// Loads `theme` at once. Like [`fade_to`](Self::fade_to), this is where a theme becomes
+    /// active, so its colours are also sent to Hyprland here.
     pub fn set(&self, config: &Config, theme: &NamedTheme) {
+        crate::system::hyprconf::sync_theme(config, theme);
         self.generation.set(self.generation.get() + 1);
         *self.pending.borrow_mut() = None;
         self.css
@@ -52,6 +54,7 @@ impl ThemeFader {
     /// Transitions from the colours on screen to `theme`. Loads it at once when nothing is
     /// loaded yet or the colours are unchanged.
     pub fn fade_to(self: &Rc<Self>, config: &Config, theme: NamedTheme) {
+        crate::system::hyprconf::sync_theme(config, &theme);
         let css = theme::generate_css(config, &theme);
         let changed = self
             .shown

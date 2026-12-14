@@ -39,6 +39,12 @@ Before making major visual or layout decisions, read **`DESIGN.md`** at the repo
    - Any numeric count, percentage, metric, clock, frequency, or line number must use `font-feature-settings: "tnum"` (already built into `.ui-fact-value`, `.ui-detail-value`, `.ui-badge`, `.ui-pill`, `.ui-card-count`, `.ui-gauge-pct`, `.ui-value-pill`, `.line-number`).
    - Prefer `Propo` Nerd Fonts (handled automatically by `theme::font_stack`) so icons center cleanly inside circular badges.
 
+5. **No Decorative Counts (Not Allowed Unless Actually Useful)**
+   - Do **not** add item counts to cards, section headers, tabs, hero titles, badges or tab titles (`Devices 4`, `Commands 12`, `37 results`, `All apps (58)`). A number that counts the rows the user is already looking at is noise, not information. This is a common AI design habit; resist it.
+   - A count is allowed **only** when the number itself is useful and not otherwise visible: pending updates, unread notifications, failed units, process totals in a process manager, per-category totals for tabs that are hidden. If you cannot name what the user would do differently because of the number, leave it out.
+   - `section_card(..., count: None, ...)` by default. `build_card_view` shows a header count only when a module explicitly sets `meta["section_count"]`; do not set it to the length of the section.
+   - Never show the same number twice on one screen (e.g. a hero fact `Items 1200` *and* a badge `1200 entries`).
+
 ---
 
 ## Quick Recipe: Building a Module View
@@ -73,6 +79,7 @@ use crate::ui::components::{
 - [ ] Sub-pages include `back_item("<Parent>")` and return cleanly on `Esc`.
 - [ ] Hero facts strip has 3–4 concise entries; no overflowing text or multi-line bloat.
 - [ ] Every `chip_item` key avoids reserved Vim keys (`j/k/h/l/g/G/m/-/0-9/Space///:/q/Esc/Tab/Enter`), does not accidentally shadow needed row actions (`d/s/t/y`), and its `id` is handled in `activate(..., ItemAction::Select, ctx)`.
+- [ ] No decorative item counts on cards, headers, tabs, titles or badges; any count shown is useful on its own and appears once.
 - [ ] Interactive rows set `meta["keys"]` via `format_keys` for progressive-disclosure hints.
 - [ ] Zero hardcoded hex colors; legible on both `laios` (dark) and `solarized-light`.
 - [ ] Verified with `direnv exec . cargo test` and `direnv exec . cargo clippy --all-targets`.

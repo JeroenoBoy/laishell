@@ -2,8 +2,9 @@ pub mod bluetooth_view;
 pub mod components;
 mod display_stage;
 pub mod overlay;
-mod thumbs;
+mod screenshot;
 pub mod theme_fade;
+mod thumbs;
 pub mod wallcanvas;
 pub mod wallfade;
 pub mod wifi_view;
@@ -234,6 +235,10 @@ pub fn run_daemon(
                             schedule_bar_rebuild(false);
                             // A Hyprland config reload drops binds added at runtime.
                             apply_global_hotkeys(&cfg_for_hotkeys.borrow());
+                            // Without the include line, a reload also drops the theme colours.
+                            crate::system::hyprconf::after_hyprland_reload(
+                                &cfg_for_hotkeys.borrow(),
+                            );
                         }
                     }
                 }
@@ -441,8 +446,8 @@ fn watch_pywal_colors(
     use gtk4::gio::{self, FileMonitorEvent, FileMonitorFlags};
 
     for path in theme::pywal_sources() {
-        let Ok(monitor) = gio::File::for_path(&path)
-            .monitor_file(FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        let Ok(monitor) =
+            gio::File::for_path(&path).monitor_file(FileMonitorFlags::NONE, gio::Cancellable::NONE)
         else {
             continue;
         };

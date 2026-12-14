@@ -715,7 +715,7 @@ mod tests {
             .filter_map(|i| i.meta.get("key")?.chars().next())
             .collect();
         assert_eq!(keys, vec!['R', 'f', 'a', 'w']);
-        for reserved in ['j', 'k', 'h', 'l', 'g', 'G', 'm', 'q', '/', ':'] {
+        for reserved in ['?', 'j', 'k', 'h', 'l', 'g', 'G', 'm', 'q', '/', ':'] {
             assert!(!keys.contains(&reserved));
         }
     }

@@ -1,5 +1,8 @@
 use crate::calc;
-use crate::modules::{BadgeStyle, ItemAction, ModuleItem, ModuleRegistry, ModuleViewMode};
+use crate::modules::docker::{COMPOSE_ACTIONS, DOCKER_ACTIONS, DOCKER_OTHER};
+use crate::modules::{
+    BadgeStyle, CommandModule, ItemAction, ModuleItem, ModuleRegistry, ModuleViewMode,
+};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -46,6 +49,8 @@ pub enum VimMode {
         /// Label keys typed so far.
         typed: String,
     },
+    /// `?`: the overview of every key and `:` command the active module offers.
+    Help { return_mode: ExReturnMode },
 }
 
 /// Label alphabet for jump mode, home row first.
@@ -53,8 +58,8 @@ const JUMP_KEYS: &str = "asdfghjklqwertyuiopzxcvbnm";
 
 /// Normal-mode keys a module shortcut can never take: movement, modes and leaving.
 const RESERVED_NORMAL_KEYS: &[char] = &[
-    'j', 'k', 'h', 'l', 'g', 'G', 'm', 'z', 'q', '/', ':', '-', ' ', '0', '1', '2', '3', '4', '5',
-    '6', '7', '8', '9',
+    '?', 'j', 'k', 'h', 'l', 'g', 'G', 'm', 'z', 'q', '/', ':', '-', ' ', '0', '1', '2', '3', '4',
+    '5', '6', '7', '8', '9',
 ];
 
 /// EasyMotion-style labels for `n` targets: single keys while they fit, otherwise the last
@@ -90,12 +95,13 @@ impl VimMode {
             Self::PromptInput { .. } => "Input",
             Self::Confirm { .. } => "Confirm",
             Self::Jump { .. } => "Jump",
+            Self::Help { .. } => "Help",
         }
     }
 
     pub fn css_class(&self) -> &'static str {
         match self {
-            Self::Leader | Self::ModuleNormal => "mode-normal",
+            Self::Leader | Self::ModuleNormal | Self::Help { .. } => "mode-normal",
             Self::Filter | Self::Jump { .. } => "mode-filter",
             Self::ExCommand { .. } => "mode-command",
             Self::PromptInput { .. } => "mode-prompt",
@@ -157,6 +163,8 @@ pub enum VimEffect {
     StartJump,
     /// `zz` / `zt` / `zb` in Normal mode: align the selected item inside the scroll viewport.
     ScrollSelected(ScrollAlign),
+    /// Scroll the command overview (`?`) by this many steps; `isize::MIN` / `MAX` = top / end.
+    ScrollHelp(isize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -643,6 +651,7 @@ impl VimState {
                 }
                 _ => VimEffect::None,
             },
+            VimMode::Help { return_mode } => self.handle_help_key(key, return_mode),
             VimMode::Jump { targets, mut typed } => match key {
                 KeyInput::Backspace if !typed.is_empty() => {
                     typed.pop();
@@ -856,6 +865,12 @@ impl VimState {
                 self.enter_ex_mode(ExReturnMode::ModuleNormal, "");
                 VimEffect::Redraw
             }
+            KeyInput::Char('?') => {
+                self.mode = VimMode::Help {
+                    return_mode: ExReturnMode::ModuleNormal,
+                };
+                VimEffect::Redraw
+            }
             KeyInput::Backspace | KeyInput::Char('-') => VimEffect::ReturnToLeader,
             KeyInput::Char('q') => VimEffect::CloseOverlay,
             KeyInput::Escape | KeyInput::Ctrl('[') => {
@@ -890,6 +905,13 @@ impl VimState {
             // Typing `:` at the start of the filter bar seamlessly enters Ex-command mode (`:b`, `:w`, `:vol 50`, etc.)
             KeyInput::Char(':') if self.filter_query.is_empty() => {
                 self.enter_ex_mode(ExReturnMode::Filter, "");
+                VimEffect::Redraw
+            }
+            // `?` on an empty search bar shows the command overview, like `?` in Normal mode
+            KeyInput::Char('?') if self.filter_query.is_empty() => {
+                self.mode = VimMode::Help {
+                    return_mode: ExReturnMode::Filter,
+                };
                 VimEffect::Redraw
             }
             // Secondary actions without leaving the search bar (file finder: open folder / copy path)
@@ -950,6 +972,28 @@ impl VimState {
                 self.filter_query.push(c);
                 self.recompute_filter();
                 self.selected = 0;
+                VimEffect::Redraw
+            }
+            _ => VimEffect::None,
+        }
+    }
+
+    /// Keys in the command overview: scroll it, or close it with `Esc` / `q` / `?` / `Enter`.
+    fn handle_help_key(&mut self, key: KeyInput, return_mode: ExReturnMode) -> VimEffect {
+        match key {
+            KeyInput::Char('j') | KeyInput::Down | KeyInput::Ctrl('n') => VimEffect::ScrollHelp(1),
+            KeyInput::Char('k') | KeyInput::Up | KeyInput::Ctrl('p') => VimEffect::ScrollHelp(-1),
+            KeyInput::Ctrl('d') => VimEffect::ScrollHelp(6),
+            KeyInput::Ctrl('u') => VimEffect::ScrollHelp(-6),
+            KeyInput::Char('g') => VimEffect::ScrollHelp(isize::MIN),
+            KeyInput::Char('G') => VimEffect::ScrollHelp(isize::MAX),
+            KeyInput::Escape
+            | KeyInput::Ctrl('[')
+            | KeyInput::Enter
+            | KeyInput::Backspace
+            | KeyInput::Char('q')
+            | KeyInput::Char('?') => {
+                self.restore_ex_return_mode(return_mode);
                 VimEffect::Redraw
             }
             _ => VimEffect::None,
@@ -1432,6 +1476,16 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             module: "nix".to_string(),
             args: arg.to_string(),
         },
+        "screenshot" | "shot" | "snip" | "ss" | "print" if !arg.is_empty() => {
+            ExCommand::ModuleCommand {
+                module: "screenshot".to_string(),
+                args: arg.to_string(),
+            }
+        }
+        "hyprland" | "hypr" | "profile" if !arg.is_empty() => ExCommand::ModuleCommand {
+            module: "hyprland".to_string(),
+            args: arg.to_string(),
+        },
         "fw" | "windows" | "window" | "win" if !arg.is_empty() => {
             ExCommand::FindWindow(arg.to_string())
         }
@@ -1454,6 +1508,297 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             }
         }
     }
+}
+
+/// `:` commands that set a value or act on a module: `(insert, label, description, icon)`.
+/// The insert text ends in a space when the command takes an argument.
+const SETTING_COMMANDS: &[(&str, &str, &str, &str)] = &[
+    (
+        "run ",
+        ":run <app name>",
+        "Open the app launcher already searching (or just type the app name)",
+        "󰀻",
+    ),
+    (
+        "calc ",
+        ":calc <expression>",
+        "Evaluate math, show the result live and copy it",
+        "󰃬",
+    ),
+    (
+        "vol ",
+        ":vol <0-150 | +N | -N | mute>",
+        "Set output volume or adjust by ±N%",
+        "󰕾",
+    ),
+    ("mute", ":mute", "Toggle default audio output mute", "󰖁"),
+    (
+        "mic ",
+        ":mic <0-150 | +N | -N | mute>",
+        "Set microphone input level or mute",
+        "󰍬",
+    ),
+    (
+        "sink ",
+        ":sink <id | name>",
+        "Switch default audio output device or port",
+        "󰋋",
+    ),
+    (
+        "source ",
+        ":source <id | name>",
+        "Switch default audio input device or mic port",
+        "󰍬",
+    ),
+    (
+        "bright ",
+        ":bright <1-100 | +N | -N>",
+        "Set screen brightness or adjust by ±N%",
+        "󰃠",
+    ),
+    (
+        "scale ",
+        ":scale <factor> [monitor]",
+        "Set Hyprland monitor HiDPI scale (e.g. 1.5)",
+        "󰍉",
+    ),
+    (
+        "rotate ",
+        ":rotate <0|90|180|270> [mon]",
+        "Rotate focused or named display",
+        "󰑵",
+    ),
+    (
+        "vrr ",
+        ":vrr <off | on | fullscreen>",
+        "Set Hyprland Adaptive Sync (VRR) mode",
+        "󰾪",
+    ),
+    (
+        "mirror off",
+        ":mirror off  (:unmirror)",
+        "Stop mirroring: every screen shows its own picture again",
+        "󰍹",
+    ),
+    (
+        "identify",
+        ":identify  (:display identify)",
+        "Flash display numbers and connector names on every screen",
+        "󰋼",
+    ),
+    (
+        "dpms ",
+        ":dpms <on | off> [monitor]",
+        "Turn display panel power on or off",
+        "󰐥",
+    ),
+    (
+        "wifi ",
+        ":wifi <on | off>",
+        "Enable or disable Wi-Fi radio",
+        "󰖩",
+    ),
+    (
+        "bt ",
+        ":bt <on | off>",
+        "Power Bluetooth adapter on or off",
+        "󰂯",
+    ),
+    (
+        "theme ",
+        ":theme <name>",
+        "Switch live color theme immediately",
+        "󰏘",
+    ),
+    (
+        "wall ",
+        ":wall <random | toggle | name>",
+        "Set wallpaper, randomize, or toggle animation mode",
+        "󰸉",
+    ),
+    (
+        "timer ",
+        ":timer <5m | 1h30m | 10:00> [name]",
+        "Start a countdown timer (rings with a notification)",
+        "󰔛",
+    ),
+    (
+        "sw ",
+        ":sw <start | stop | lap | reset>  (:stopwatch)",
+        "Control the stopwatch",
+        "󱎫",
+    ),
+    (
+        "nix ",
+        ":nix <query>  (:ns)",
+        "Search nixpkgs packages, NixOS options and flakes",
+        "󱄅",
+    ),
+    (
+        "wh ",
+        ":wh <query>  (:wall search)",
+        "Search wallhaven.cc for new wallpapers",
+        "󰍉",
+    ),
+    (
+        "open ",
+        ":open <module>",
+        "Open a module (handy for shortcuts and hotkeys)",
+        "󰏌",
+    ),
+    (
+        "dnd",
+        ":dnd [on|off]",
+        "Toggle do not disturb (notification pop-ups)",
+        "󰂛",
+    ),
+    (
+        "notify ",
+        ":notify <clear|dnd>",
+        "Clear the notification center or toggle do not disturb",
+        "󰂚",
+    ),
+    (
+        "kill ",
+        ":kill <name|pid>  (:pkill)",
+        "Terminate processes by name or PID (asks first)",
+        "󰅙",
+    ),
+    (
+        "gh ",
+        ":gh <refresh|repo owner/name|#123>",
+        "GitHub pull requests and issues",
+        "󰊤",
+    ),
+    (
+        "docker ",
+        ":docker <start|stop|restart|logs|rm|…> <container>  (:c)",
+        "Quick container actions, with container names completed",
+        "󰆧",
+    ),
+    (
+        "compose ",
+        ":compose <up|down|stop|restart|logs|…> <project>",
+        "Quick docker compose project actions",
+        "󰡨",
+    ),
+];
+
+/// Power and shell `:` commands: `(insert, label, description, icon, category)`.
+const SHELL_COMMANDS: &[(&str, &str, &str, &str, &str)] = &[
+    ("lock", ":lock", "Lock the screen now", "󰌾", "Power"),
+    ("sleep", ":sleep", "Suspend system to RAM", "󰤄", "Power"),
+    (
+        "hibernate",
+        ":hibernate",
+        "Hibernate system to disk",
+        "󰒲",
+        "Power",
+    ),
+    ("logout", ":logout", "Exit Hyprland session", "󰍃", "Power"),
+    ("reboot", ":reboot", "Restart the computer", "󰜉", "Power"),
+    (
+        "shutdown",
+        ":shutdown",
+        "Power off the computer",
+        "󰐥",
+        "Power",
+    ),
+    (
+        "reload",
+        ":reload",
+        "Reload config.yaml, bar & theme",
+        "󰑓",
+        "Shell",
+    ),
+    ("quit", ":quit  (:q)", "Close the overlay", "󰅖", "Shell"),
+];
+
+/// The module a [`SETTING_COMMANDS`] / [`SHELL_COMMANDS`] entry belongs to, by its insert text
+/// (`None` = shell-wide, like `:calc` or `:quit`).
+fn command_module(insert: &str) -> Option<&'static str> {
+    Some(match insert.trim_end() {
+        "run" => "apps",
+        "vol" | "mute" | "mic" | "sink" | "source" => "audio",
+        "bright" | "scale" | "rotate" | "vrr" | "mirror off" | "identify" | "dpms" => "display",
+        "wifi" => "wifi",
+        "bt" => "bluetooth",
+        "theme" => "theme",
+        "wall" | "wh" => "wallpaper",
+        "timer" | "sw" => "clock",
+        "nix" => "nix",
+        "dnd" | "notify" => "notifications",
+        "kill" => "processes",
+        "gh" => "github",
+        "docker" | "compose" => "containers",
+        "lock" | "sleep" | "hibernate" | "logout" | "reboot" | "shutdown" => "power",
+        _ => return None,
+    })
+}
+
+/// A `:` command as listed in a module's command overview (`?`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandDoc {
+    /// Syntax, e.g. `:vol <0-150 | +N | -N | mute>`.
+    pub label: String,
+    pub description: String,
+}
+
+/// Every `:` command a module offers: opening it (with its key and aliases), the commands
+/// routed to it (`:vol`, `:mute`… for `audio`) and, for Containers, each `:docker` action.
+pub fn module_commands(module: &dyn CommandModule, registry: &ModuleRegistry) -> Vec<CommandDoc> {
+    let id = module.id();
+    let mut names: Vec<String> = Vec::new();
+    if let Some(k) = registry.key_of(module) {
+        names.push(format!(":{k}"));
+    }
+    names.extend(module.aliases().iter().map(|a| format!(":{a}")));
+    let mut label = format!(":{id}");
+    if !names.is_empty() {
+        label.push_str(&format!("  ({})", names.join(" ")));
+    }
+    let mut out = vec![CommandDoc {
+        label,
+        description: format!("Open {}", module.name()),
+    }];
+
+    let routed = SETTING_COMMANDS
+        .iter()
+        .map(|&(insert, label, desc, _)| (insert, label, desc))
+        .chain(
+            SHELL_COMMANDS
+                .iter()
+                .map(|&(insert, label, desc, _, _)| (insert, label, desc)),
+        )
+        .filter(|(insert, _, _)| command_module(insert) == Some(id));
+    out.extend(routed.map(|(_, label, desc)| CommandDoc {
+        label: label.to_string(),
+        description: desc.to_string(),
+    }));
+    match id {
+        "files" => out.push(CommandDoc {
+            label: ":find <query>".to_string(),
+            description: "Open the file finder already searching".to_string(),
+        }),
+        "windows" => out.push(CommandDoc {
+            label: ":fw <query>".to_string(),
+            description: "Open the window finder already searching".to_string(),
+        }),
+        "containers" => {
+            for (tool, actions) in [
+                ("docker", DOCKER_ACTIONS),
+                ("docker", DOCKER_OTHER),
+                ("compose", COMPOSE_ACTIONS),
+            ] {
+                out.extend(actions.iter().map(|(action, desc)| CommandDoc {
+                    label: format!(":{tool} {action}"),
+                    description: desc.to_string(),
+                }));
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Returns live autocompletion suggestions for `:` Ex-command mode (both commands and arguments).
@@ -1519,179 +1864,8 @@ pub fn ex_command_completions(
     });
 
     // 2. Direct value-setting commands
-    let settings_cmds: &[(&str, &str, &str, &str)] = &[
-        (
-            "run ",
-            ":run <app name>",
-            "Open the app launcher already searching (or just type the app name)",
-            "󰀻",
-        ),
-        (
-            "calc ",
-            ":calc <expression>",
-            "Evaluate math, show the result live and copy it",
-            "󰃬",
-        ),
-        (
-            "vol ",
-            ":vol <0-150 | +N | -N | mute>",
-            "Set output volume or adjust by ±N%",
-            "󰕾",
-        ),
-        ("mute", ":mute", "Toggle default audio output mute", "󰖁"),
-        (
-            "mic ",
-            ":mic <0-150 | +N | -N | mute>",
-            "Set microphone input level or mute",
-            "󰍬",
-        ),
-        (
-            "sink ",
-            ":sink <id | name>",
-            "Switch default audio output device or port",
-            "󰋋",
-        ),
-        (
-            "source ",
-            ":source <id | name>",
-            "Switch default audio input device or mic port",
-            "󰍬",
-        ),
-        (
-            "bright ",
-            ":bright <1-100 | +N | -N>",
-            "Set screen brightness or adjust by ±N%",
-            "󰃠",
-        ),
-        (
-            "scale ",
-            ":scale <factor> [monitor]",
-            "Set Hyprland monitor HiDPI scale (e.g. 1.5)",
-            "󰍉",
-        ),
-        (
-            "rotate ",
-            ":rotate <0|90|180|270> [mon]",
-            "Rotate focused or named display",
-            "󰑵",
-        ),
-        (
-            "vrr ",
-            ":vrr <off | on | fullscreen>",
-            "Set Hyprland Adaptive Sync (VRR) mode",
-            "󰾪",
-        ),
-        (
-            "mirror off",
-            ":mirror off  (:unmirror)",
-            "Stop mirroring: every screen shows its own picture again",
-            "󰍹",
-        ),
-        (
-            "identify",
-            ":identify  (:display identify)",
-            "Flash display numbers and connector names on every screen",
-            "󰋼",
-        ),
-        (
-            "dpms ",
-            ":dpms <on | off> [monitor]",
-            "Turn display panel power on or off",
-            "󰐥",
-        ),
-        (
-            "wifi ",
-            ":wifi <on | off>",
-            "Enable or disable Wi-Fi radio",
-            "󰖩",
-        ),
-        (
-            "bt ",
-            ":bt <on | off>",
-            "Power Bluetooth adapter on or off",
-            "󰂯",
-        ),
-        (
-            "theme ",
-            ":theme <name>",
-            "Switch live color theme immediately",
-            "󰏘",
-        ),
-        (
-            "wall ",
-            ":wall <random | toggle | name>",
-            "Set wallpaper, randomize, or toggle animation mode",
-            "󰸉",
-        ),
-        (
-            "timer ",
-            ":timer <5m | 1h30m | 10:00> [name]",
-            "Start a countdown timer (rings with a notification)",
-            "󰔛",
-        ),
-        (
-            "sw ",
-            ":sw <start | stop | lap | reset>  (:stopwatch)",
-            "Control the stopwatch",
-            "󱎫",
-        ),
-        (
-            "nix ",
-            ":nix <query>  (:ns)",
-            "Search nixpkgs packages, NixOS options and flakes",
-            "󱄅",
-        ),
-        (
-            "wh ",
-            ":wh <query>  (:wall search)",
-            "Search wallhaven.cc for new wallpapers",
-            "󰍉",
-        ),
-        (
-            "open ",
-            ":open <module>",
-            "Open a module (handy for shortcuts and hotkeys)",
-            "󰏌",
-        ),
-        (
-            "dnd",
-            ":dnd [on|off]",
-            "Toggle do not disturb (notification pop-ups)",
-            "󰂛",
-        ),
-        (
-            "notify ",
-            ":notify <clear|dnd>",
-            "Clear the notification center or toggle do not disturb",
-            "󰂚",
-        ),
-        (
-            "kill ",
-            ":kill <name|pid>  (:pkill)",
-            "Terminate processes by name or PID (asks first)",
-            "󰅙",
-        ),
-        (
-            "gh ",
-            ":gh <refresh|repo owner/name|#123>",
-            "GitHub pull requests and issues",
-            "󰊤",
-        ),
-        (
-            "docker ",
-            ":docker <start|stop|restart|logs|rm|…> <container>  (:c)",
-            "Quick container actions, with container names completed",
-            "󰆧",
-        ),
-        (
-            "compose ",
-            ":compose <up|down|stop|restart|logs|…> <project>",
-            "Quick docker compose project actions",
-            "󰡨",
-        ),
-    ];
 
-    for &(insert, label, desc, icon) in settings_cmds {
+    for &(insert, label, desc, icon) in SETTING_COMMANDS {
         all.push(CommandCompletion {
             insert_text: insert.to_string(),
             label: label.to_string(),
@@ -1702,36 +1876,8 @@ pub fn ex_command_completions(
     }
 
     // 3. Power & Shell commands
-    let extra_cmds: &[(&str, &str, &str, &str, &str)] = &[
-        ("lock", ":lock", "Lock the screen now", "󰌾", "Power"),
-        ("sleep", ":sleep", "Suspend system to RAM", "󰤄", "Power"),
-        (
-            "hibernate",
-            ":hibernate",
-            "Hibernate system to disk",
-            "󰒲",
-            "Power",
-        ),
-        ("logout", ":logout", "Exit Hyprland session", "󰍃", "Power"),
-        ("reboot", ":reboot", "Restart the computer", "󰜉", "Power"),
-        (
-            "shutdown",
-            ":shutdown",
-            "Power off the computer",
-            "󰐥",
-            "Power",
-        ),
-        (
-            "reload",
-            ":reload",
-            "Reload config.yaml, bar & theme",
-            "󰑓",
-            "Shell",
-        ),
-        ("quit", ":quit  (:q)", "Close the overlay", "󰅖", "Shell"),
-    ];
 
-    for &(insert, label, desc, icon, cat) in extra_cmds {
+    for &(insert, label, desc, icon, cat) in SHELL_COMMANDS {
         all.push(CommandCompletion {
             insert_text: insert.to_string(),
             label: label.to_string(),
@@ -1891,7 +2037,6 @@ fn docker_tool(verb: &str) -> Option<&'static str> {
 /// Completions for `:docker <action> <container>` and `:compose <action> <project>`: first the
 /// actions, then the names that fit the action (stopped containers first for `start`, …).
 fn docker_completions(typed: &str, tool: &str, arg_prefix: &str) -> Vec<CommandCompletion> {
-    use crate::modules::docker::{COMPOSE_ACTIONS, DOCKER_ACTIONS, DOCKER_OTHER};
     use crate::system::docker::{name_snapshot, PruneKind};
 
     let (icon, category) = if tool == "docker" {
@@ -2018,6 +2163,22 @@ fn complete_arguments(
 ) -> Vec<CommandCompletion> {
     let mut options: Vec<CommandCompletion> = Vec::new();
     match verb {
+        "screenshot" | "shot" | "snip" | "ss" | "print" => {
+            for (val, desc) in [
+                ("region", "Drag an area"),
+                ("window", "Click a window"),
+                ("screen", "Click a screen"),
+                ("all", "Capture every screen now"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰹑".to_string(),
+                    category: "Screenshot".to_string(),
+                });
+            }
+        }
         "wall" | "wallpaper" | "wp" | "p" | "bg" => {
             for (val, desc) in [
                 ("random", "Pick a random wallpaper"),
@@ -2043,6 +2204,27 @@ fn complete_arguments(
                     });
                 }
             });
+        }
+        "hyprland" | "hypr" | "profile" => {
+            let mut push = |val: &str, desc: String, icon: &str| {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc,
+                    icon: icon.to_string(),
+                    category: "Hyprland".to_string(),
+                });
+            };
+            push("default", "Only the main Hyprland config".into(), "󰋜");
+            push("reload", "Reload Hyprland's config".into(), "󰑓");
+            for p in crate::system::hyprconf::completion_profiles() {
+                let desc = if p.description.is_empty() {
+                    "Switch Hyprland profile".to_string()
+                } else {
+                    p.description
+                };
+                push(&p.name, desc, "󰒓");
+            }
         }
         "theme" => {
             for t in theme_names {
@@ -2428,6 +2610,25 @@ mod tests {
     }
 
     #[test]
+    fn command_line_takes_screenshots() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(
+            parse_ex_command(":screenshot window", &reg),
+            ExCommand::ModuleCommand {
+                module: "screenshot".to_string(),
+                args: "window".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_ex_command(":ss all", &reg),
+            ExCommand::ModuleCommand {
+                module: "screenshot".to_string(),
+                args: "all".to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn command_line_opens_window_finder() {
         let reg = ModuleRegistry::from_config(&Config::default());
         assert_eq!(
@@ -2569,6 +2770,67 @@ mod tests {
         state.handle_key(KeyInput::Char('g'), &reg, &[]);
         state.handle_key(KeyInput::Char('g'), &reg, &[]);
         assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn question_mark_opens_and_closes_the_command_overview() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let mut state = VimState {
+            mode: VimMode::ModuleNormal,
+            // A module can never claim `?` for itself
+            module_keys: vec!['?'],
+            ..Default::default()
+        };
+        state.handle_key(KeyInput::Char('?'), &reg, &[]);
+        assert_eq!(
+            state.mode,
+            VimMode::Help {
+                return_mode: ExReturnMode::ModuleNormal
+            }
+        );
+        assert_eq!(
+            state.handle_key(KeyInput::Char('j'), &reg, &[]),
+            VimEffect::ScrollHelp(1)
+        );
+        assert_eq!(
+            state.handle_key(KeyInput::Char('G'), &reg, &[]),
+            VimEffect::ScrollHelp(isize::MAX)
+        );
+        state.handle_key(KeyInput::Escape, &reg, &[]);
+        assert_eq!(state.mode, VimMode::ModuleNormal);
+
+        // From an empty search bar `?` opens it too and goes back to searching; once
+        // something is typed it is just a character.
+        state.mode = VimMode::Filter;
+        state.handle_key(KeyInput::Char('?'), &reg, &[]);
+        state.handle_key(KeyInput::Char('?'), &reg, &[]);
+        assert_eq!(state.mode, VimMode::Filter);
+        state.handle_key(KeyInput::Char('a'), &reg, &[]);
+        state.handle_key(KeyInput::Char('?'), &reg, &[]);
+        assert_eq!(state.filter_query, "a?");
+    }
+
+    #[test]
+    fn module_commands_list_what_routes_to_each_module() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        let labels = |id: &str| -> Vec<String> {
+            module_commands(reg.by_id(id).unwrap(), &reg)
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+        let audio = labels("audio");
+        assert!(audio[0].starts_with(":audio  (:"));
+        assert!(audio.iter().any(|l| l.starts_with(":vol ")));
+        assert!(audio.iter().any(|l| l == ":mute"));
+        assert!(!audio.iter().any(|l| l.starts_with(":bright")));
+        assert!(labels("power").iter().any(|l| l == ":shutdown"));
+        assert!(labels("containers").iter().any(|l| l == ":docker logs"));
+        assert!(labels("files").iter().any(|l| l.starts_with(":find")));
+        // Shell-wide commands belong to no module
+        for m in reg.all() {
+            assert!(!labels(m.id()).iter().any(|l| l.starts_with(":quit")));
+        }
     }
 
     #[test]
@@ -2886,6 +3148,33 @@ mod tests {
         assert_eq!(
             parse_ex_command("k", &reg),
             ExCommand::OpenModule("clock".into())
+        );
+    }
+
+    #[test]
+    fn hyprland_commands_switch_profiles() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(
+            parse_ex_command(":hyprland gaming", &reg),
+            ExCommand::ModuleCommand {
+                module: "hyprland".into(),
+                args: "gaming".into()
+            }
+        );
+        assert_eq!(
+            parse_ex_command("hypr default", &reg),
+            ExCommand::ModuleCommand {
+                module: "hyprland".into(),
+                args: "default".into()
+            }
+        );
+        assert_eq!(
+            parse_ex_command("hyprland", &reg),
+            ExCommand::OpenModule("hyprland".into())
+        );
+        assert_eq!(
+            parse_ex_command("y", &reg),
+            ExCommand::OpenModule("hyprland".into())
         );
     }
 

@@ -151,7 +151,11 @@ impl IdleController {
         };
         let next = {
             let s = self.inner.settings.borrow();
-            compute_timeouts(&s, self.inner.overlay_open.get(), self.inner.lock.is_locked())
+            compute_timeouts(
+                &s,
+                self.inner.overlay_open.get(),
+                self.inner.lock.is_locked(),
+            )
         };
         let had_prev = {
             let mut prev = self.inner.last_timeouts.borrow_mut();

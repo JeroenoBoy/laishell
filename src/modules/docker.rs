@@ -758,7 +758,13 @@ fn containers_page(back: &str) -> Page {
     let containers = match docker::list_containers() {
         Ok(c) => c,
         Err(e) => {
-            return panel_page(Some(back), ICON_CONTAINER, "Could not list containers", &e, true)
+            return panel_page(
+                Some(back),
+                ICON_CONTAINER,
+                "Could not list containers",
+                &e,
+                true,
+            )
         }
     };
     if containers.is_empty() {
@@ -839,7 +845,13 @@ fn projects_page(back: &str) -> Page {
     let containers = match docker::list_containers() {
         Ok(c) => c,
         Err(e) => {
-            return panel_page(Some(back), ICON_DOCKER, "Could not list containers", &e, true)
+            return panel_page(
+                Some(back),
+                ICON_DOCKER,
+                "Could not list containers",
+                &e,
+                true,
+            )
         }
     };
     let (projects, _) = docker::group_by_project(containers);
@@ -1091,7 +1103,11 @@ fn container_menu(id: &str, back: &str) -> Page {
         } else {
             "Start the container"
         },
-        if c.is_running() { ICON_STOP } else { ICON_START },
+        if c.is_running() {
+            ICON_STOP
+        } else {
+            ICON_START
+        },
         c.is_running(),
     )));
     if c.is_running() {
@@ -1154,7 +1170,13 @@ fn project_menu(name: &str, back: &str) -> Page {
         ));
     }
     if running > 0 {
-        items.push(action("__stop", "Stop", "docker compose stop", ICON_STOP, a));
+        items.push(action(
+            "__stop",
+            "Stop",
+            "docker compose stop",
+            ICON_STOP,
+            a,
+        ));
         items.push(action(
             "__restart",
             "Restart",
@@ -1173,8 +1195,14 @@ fn project_menu(name: &str, back: &str) -> Page {
         ));
     }
     items.push(
-        action("__logs", "Follow logs", "All services, live here", ICON_LOGS, a)
-            .with_meta("project", p.name.clone()),
+        action(
+            "__logs",
+            "Follow logs",
+            "All services, live here",
+            ICON_LOGS,
+            a,
+        )
+        .with_meta("project", p.name.clone()),
     );
     items.push(action(
         "__logs_term",
@@ -1232,7 +1260,14 @@ fn project_menu(name: &str, back: &str) -> Page {
     )
     .with_meta("on", bit(running > 0))
     .with_meta("connected", bit(running == total))
-    .with_meta("tone", if running > 0 && running < total { "warning" } else { "" });
+    .with_meta(
+        "tone",
+        if running > 0 && running < total {
+            "warning"
+        } else {
+            ""
+        },
+    );
 
     let with = |it: ModuleItem| it.with_meta("project", p.name.clone());
     let mut header = vec![back_item(back), hero_card];
@@ -1296,12 +1331,7 @@ fn split_timestamp(line: &str) -> (Option<String>, &str) {
     }
 }
 
-fn log_page(
-    stream: Option<&LogStream>,
-    target: &LogTarget,
-    paused: bool,
-    back: &str,
-) -> Page {
+fn log_page(stream: Option<&LogStream>, target: &LogTarget, paused: bool, back: &str) -> Page {
     let (kind, label) = match target {
         LogTarget::Container { name, .. } => ("Container", name.clone()),
         LogTarget::Project(p) => ("Compose project", p.clone()),
@@ -1323,7 +1353,14 @@ fn log_page(
                 ],
             )
             .with_meta("on", "0"),
-            chip_item("__k:refollow", 'r', "Follow", "Start again", ICON_REFRESH, false),
+            chip_item(
+                "__k:refollow",
+                'r',
+                "Follow",
+                "Start again",
+                ICON_REFRESH,
+                false,
+            ),
         ];
         return (header, Vec::new());
     };
@@ -1389,7 +1426,11 @@ fn log_page(
             "Live output · Enter copies a line · / filters"
         },
         ICON_LOGS,
-        if ended { "Logs · Ended" } else { "Logs · Live" },
+        if ended {
+            "Logs · Ended"
+        } else {
+            "Logs · Live"
+        },
         (mode, badge_style),
         &[
             ("Target", kind),
@@ -1514,14 +1555,7 @@ fn images_page(back: &str) -> Page {
             ],
         ),
         refresh_chip(),
-        chip_item(
-            "__k:pull",
-            'p',
-            "Pull image",
-            "docker pull",
-            "󰇚",
-            false,
-        ),
+        chip_item("__k:pull", 'p', "Pull image", "docker pull", "󰇚", false),
     ];
     (header, items)
 }
@@ -1586,7 +1620,13 @@ fn networks_page(back: &str) -> Page {
     let list = match docker::list_networks() {
         Ok(l) => l,
         Err(e) => {
-            return panel_page(Some(back), ICON_NETWORK, "Could not list networks", &e, true)
+            return panel_page(
+                Some(back),
+                ICON_NETWORK,
+                "Could not list networks",
+                &e,
+                true,
+            )
         }
     };
     let builtin = list.iter().filter(|n| n.is_builtin()).count();

@@ -79,8 +79,22 @@ fn sample(image: &Path) -> Result<Vec<[f64; 3]>, String> {
 fn palette_json(pixels: &[[f64; 3]], image: &Path) -> Option<String> {
     let p = derive_palette(pixels)?;
     let colors: serde_json::Map<String, serde_json::Value> = [
-        &p.bg, &p.danger, &p.success, &p.warning, &p.accent, &p.accent2, &p.accent2, &p.fg,
-        &p.bright_bg, &p.danger, &p.success, &p.warning, &p.accent, &p.accent2, &p.accent2, &p.fg,
+        &p.bg,
+        &p.danger,
+        &p.success,
+        &p.warning,
+        &p.accent,
+        &p.accent2,
+        &p.accent2,
+        &p.fg,
+        &p.bright_bg,
+        &p.danger,
+        &p.success,
+        &p.warning,
+        &p.accent,
+        &p.accent2,
+        &p.accent2,
+        &p.fg,
     ]
     .iter()
     .enumerate()
@@ -132,7 +146,9 @@ fn derive_palette(pixels: &[[f64; 3]]) -> Option<Derived> {
     let vivid: Vec<[f64; 3]> = ranked.into_iter().map(|(c, _)| c).collect();
     let readable = |c: [f64; 3]| [c[0], c[1].clamp(0.40, 0.85), c[2].clamp(0.62, 0.75)];
 
-    let accent = vivid.first().map_or([dominant[0], 0.5, 0.68], |c| readable(*c));
+    let accent = vivid
+        .first()
+        .map_or([dominant[0], 0.5, 0.68], |c| readable(*c));
     let accent2 = vivid
         .iter()
         .skip(1)
@@ -286,17 +302,32 @@ mod tests {
             rgb_to_hsl([v(1), v(3), v(5)])[0]
         };
         // The dominant, saturated blue leads; the orange becomes the second accent.
-        assert!(hue_distance(hue(&p.accent), 225.0) < 15.0, "accent {}", p.accent);
-        assert!(hue_distance(hue(&p.accent2), 33.0) < 15.0, "accent2 {}", p.accent2);
+        assert!(
+            hue_distance(hue(&p.accent), 225.0) < 15.0,
+            "accent {}",
+            p.accent
+        );
+        assert!(
+            hue_distance(hue(&p.accent2), 33.0) < 15.0,
+            "accent2 {}",
+            p.accent2
+        );
         assert!((0.6..=0.76).contains(&lightness(&p.accent2)));
     }
 
     #[test]
     fn writes_pywal_format_that_the_theme_can_read() {
-        let px = vec![[30.0, 30.0, 30.0], [200.0, 60.0, 90.0], [90.0, 200.0, 120.0]];
+        let px = vec![
+            [30.0, 30.0, 30.0],
+            [200.0, 60.0, 90.0],
+            [90.0, 200.0, 120.0],
+        ];
         let json = palette_json(&px, Path::new("/tmp/w.png")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(v["special"]["background"].as_str().unwrap().starts_with('#'));
+        assert!(v["special"]["background"]
+            .as_str()
+            .unwrap()
+            .starts_with('#'));
         assert!(v["colors"]["color15"].is_string());
         assert_eq!(v["wallpaper"], "/tmp/w.png");
     }

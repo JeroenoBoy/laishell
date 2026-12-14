@@ -497,7 +497,11 @@ impl CommandModule for ClockModule {
         let Some(item) = item else {
             return ModuleOutcome::Stay(None);
         };
-        if let Some(key) = item.id.strip_prefix("__chip:").and_then(|k| k.chars().next()) {
+        if let Some(key) = item
+            .id
+            .strip_prefix("__chip:")
+            .and_then(|k| k.chars().next())
+        {
             return self.trigger_shortcut(key, ctx);
         }
         if let Some(id) = timer_id(item) {

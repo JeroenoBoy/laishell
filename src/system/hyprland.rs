@@ -220,7 +220,7 @@ pub fn active_window_title() -> String {
 
 /// Runs a mutating `hyprctl` request. `hyprctl` exits 0 even on failure and prints the error
 /// instead, so anything other than `ok` is reported as an error.
-fn hypr_ok(args: &[&str]) -> Result<(), String> {
+pub(crate) fn hypr_ok(args: &[&str]) -> Result<(), String> {
     let out = run_cmd("hyprctl", args)?;
     let text = out.trim();
     if text.is_empty() || text.eq_ignore_ascii_case("ok") {

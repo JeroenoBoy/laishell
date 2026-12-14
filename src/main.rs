@@ -45,6 +45,14 @@ enum Commands {
         /// Ex-command text to start with.
         initial: Vec<String>,
     },
+    /// Take a screenshot: freeze every screen and pick a region, window or screen
+    /// (`all` captures every screen at once, without the picker).
+    #[command(visible_aliases = ["shot", "ss"])]
+    Screenshot {
+        /// Mode the picker starts in (default: `screenshot.default_mode`).
+        #[arg(value_parser = ["region", "window", "screen", "all"])]
+        mode: Option<String>,
+    },
     /// Close the Vim Command Mode overlay.
     Close,
     /// Execute a Vim Ex-command (e.g. `:theme tokyo-night`, `:wall random`, `:vol 60`).
@@ -114,6 +122,11 @@ fn main() -> ExitCode {
         }
         Commands::Command { initial } => dispatch_ipc(&IpcRequest::OpenCommand {
             initial: initial.join(" "),
+        }),
+        Commands::Screenshot { mode } => dispatch_ipc(&IpcRequest::Exec {
+            command: format!("screenshot {}", mode.unwrap_or_default())
+                .trim_end()
+                .to_string(),
         }),
         Commands::Close => dispatch_ipc(&IpcRequest::Close),
         Commands::Exec { command } => dispatch_ipc(&IpcRequest::Exec { command }),

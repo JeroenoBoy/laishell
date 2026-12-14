@@ -178,7 +178,10 @@ pub fn build_display_stage(
     pills.set_margin_start(4);
 
     if active_mon.disabled {
-        pills.append(&super::components::spec_pill("Disabled", super::components::Tone::Danger));
+        pills.append(&super::components::spec_pill(
+            "Disabled",
+            super::components::Tone::Danger,
+        ));
     } else {
         pills.append(&super::components::spec_pill(
             &format!(
@@ -198,10 +201,16 @@ pub fn build_display_stage(
             ));
         }
         if active_mon.vrr_capable {
-            pills.append(&super::components::spec_pill("VRR", super::components::Tone::Accent));
+            pills.append(&super::components::spec_pill(
+                "VRR",
+                super::components::Tone::Accent,
+            ));
         }
         if active_mon.hdr {
-            pills.append(&super::components::spec_pill("HDR", super::components::Tone::Accent));
+            pills.append(&super::components::spec_pill(
+                "HDR",
+                super::components::Tone::Accent,
+            ));
         }
         if let Some(src) = &active_mon.mirror_of {
             pills.append(&super::components::spec_pill(
@@ -230,7 +239,10 @@ pub fn build_display_stage(
         identify_btn.set_focusable(false);
         let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         btn_row.append(&super::components::label("󰋼", "display-stage-btn-icon"));
-        btn_row.append(&super::components::label("Identify", "display-stage-btn-text"));
+        btn_row.append(&super::components::label(
+            "Identify",
+            "display-stage-btn-text",
+        ));
         identify_btn.set_child(Some(&btn_row));
         let on_id = Rc::clone(&callbacks.on_identify);
         identify_btn.connect_clicked(move |_| on_id());

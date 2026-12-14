@@ -662,16 +662,8 @@ impl ProcessesModule {
                 false,
             )
         };
-        let refresh_chip = || {
-            chip_item(
-                "__chip:r",
-                'r',
-                "Refresh",
-                "Re-read processes",
-                "󰑓",
-                false,
-            )
-        };
+        let refresh_chip =
+            || chip_item("__chip:r", 'r', "Refresh", "Re-read processes", "󰑓", false);
         let mut header = Vec::new();
         match self.view() {
             View::List => {
@@ -699,14 +691,7 @@ impl ProcessesModule {
                     .with_badge(format!("By {}", sort.label()), BadgeStyle::Accent),
                 );
                 header.push(sort_chip());
-                header.push(chip_item(
-                    "__chip:a",
-                    'a',
-                    "Scope",
-                    scope,
-                    "󰀄",
-                    all,
-                ));
+                header.push(chip_item("__chip:a", 'a', "Scope", scope, "󰀄", all));
                 header.push(refresh_chip());
             }
             View::Group(name) => {
@@ -723,25 +708,25 @@ impl ProcessesModule {
                             format!("Owned by {} · d ends the whole app", g.user),
                             "󰀻",
                         )
-                            .with_meta("eyebrow", "App")
-                            .with_meta("on", bit(true))
-                            .with_meta(
-                                "facts",
-                                format_facts(&[
-                                    ("Processes", &g.pids.len().to_string()),
-                                    ("CPU", &format!("{:.1}%", g.cpu)),
-                                    ("Memory", &bytes(g.rss as f64)),
-                                    ("User", &g.user),
-                                ]),
-                            )
-                            .with_badge(
-                                format!(
-                                    "{} process{}",
-                                    g.pids.len(),
-                                    if g.pids.len() == 1 { "" } else { "es" }
-                                ),
-                                BadgeStyle::Accent,
+                        .with_meta("eyebrow", "App")
+                        .with_meta("on", bit(true))
+                        .with_meta(
+                            "facts",
+                            format_facts(&[
+                                ("Processes", &g.pids.len().to_string()),
+                                ("CPU", &format!("{:.1}%", g.cpu)),
+                                ("Memory", &bytes(g.rss as f64)),
+                                ("User", &g.user),
+                            ]),
+                        )
+                        .with_badge(
+                            format!(
+                                "{} process{}",
+                                g.pids.len(),
+                                if g.pids.len() == 1 { "" } else { "es" }
                             ),
+                            BadgeStyle::Accent,
+                        ),
                     ),
                     None => header.push(
                         hero_item(
@@ -1232,7 +1217,11 @@ impl CommandModule for ProcessesModule {
         let Some(item) = item else {
             return ModuleOutcome::Stay(None);
         };
-        if let Some(key) = item.id.strip_prefix("__chip:").and_then(|k| k.chars().next()) {
+        if let Some(key) = item
+            .id
+            .strip_prefix("__chip:")
+            .and_then(|k| k.chars().next())
+        {
             return self.trigger_shortcut(key, ctx);
         }
         let pid: Option<u32> = item.meta.get("pid").and_then(|p| p.parse().ok());
@@ -1594,15 +1583,9 @@ mod tests {
         m.push(View::Group("kitty".to_string()));
 
         let header = m.build_header(&snap);
-        assert_eq!(
-            header[0].meta.get("role").map(String::as_str),
-            Some("back")
-        );
+        assert_eq!(header[0].meta.get("role").map(String::as_str), Some("back"));
         assert_eq!(header[0].title, "Processes");
-        assert_eq!(
-            header[1].meta.get("role").map(String::as_str),
-            Some("hero")
-        );
+        assert_eq!(header[1].meta.get("role").map(String::as_str), Some("hero"));
         assert_eq!(header[1].title, "kitty");
         let facts = header[1].meta.get("facts").cloned().unwrap_or_default();
         assert!(facts.contains("Processes\t4"), "{facts}");
@@ -1624,10 +1607,7 @@ mod tests {
             ..Default::default()
         };
         let header = m.build_header(&snap);
-        assert_eq!(
-            header[0].meta.get("role").map(String::as_str),
-            Some("hero")
-        );
+        assert_eq!(header[0].meta.get("role").map(String::as_str), Some("hero"));
         let facts = header[0].meta.get("facts").cloned().unwrap_or_default();
         assert!(facts.contains("Sort\t"), "{facts}");
         assert!(facts.contains("Scope\tAll users"), "{facts}");

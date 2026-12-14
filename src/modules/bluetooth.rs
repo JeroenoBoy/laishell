@@ -217,7 +217,13 @@ fn panel(icon: &str, title: &str, sub: &str, key: Option<(&str, &str)>) -> Modul
     }
 }
 
-fn detail_row(section: &str, id_suffix: &str, key_lbl: &str, value: &str, icon: &str) -> ModuleItem {
+fn detail_row(
+    section: &str,
+    id_suffix: &str,
+    key_lbl: &str,
+    value: &str,
+    icon: &str,
+) -> ModuleItem {
     ModuleItem::new(format!("detail:{id_suffix}"), value)
         .with_subtitle(key_lbl)
         .with_icon(icon)
@@ -323,7 +329,10 @@ fn adapter_hero(
     };
 
     let sub = if connected > 0 {
-        let mut parts = vec![format!("{} connected", plural(connected, "device", "devices"))];
+        let mut parts = vec![format!(
+            "{} connected",
+            plural(connected, "device", "devices")
+        )];
         if paired > connected {
             parts.push(format!("{} more paired", paired - connected));
         }
@@ -518,12 +527,7 @@ fn main_page(jobs: &Jobs) -> Page {
     let nearby = devices.iter().filter(|d| !d.paired && !d.connected).count();
 
     let mut header = vec![adapter_hero(
-        &info,
-        connected,
-        paired,
-        nearby,
-        scanning,
-        adapter_op,
+        &info, connected, paired, nearby, scanning, adapter_op,
     )];
 
     if info.present {
@@ -536,7 +540,11 @@ fn main_page(jobs: &Jobs) -> Page {
                 adapter_op
                     .filter(|_| power_busy)
                     .unwrap_or(if info.powered { "On" } else { "Off" }),
-                if info.powered { ICON_BT_ON } else { ICON_BT_OFF },
+                if info.powered {
+                    ICON_BT_ON
+                } else {
+                    ICON_BT_OFF
+                },
                 info.powered || power_busy,
             )
             .with_meta("scanning", bit(power_busy)),
@@ -547,11 +555,7 @@ fn main_page(jobs: &Jobs) -> Page {
                     "__scan",
                     'r',
                     if scanning { "Searching" } else { "Search" },
-                    if scanning {
-                        "Stop scan"
-                    } else {
-                        "Scan nearby"
-                    },
+                    if scanning { "Stop scan" } else { "Scan nearby" },
                     ICON_SCAN,
                     scanning,
                 )
@@ -745,7 +749,11 @@ fn device_page(mac: &str, fallback_name: &str, jobs: &Jobs) -> Page {
             'c',
             conn_title,
             conn_sub,
-            if dev.connected { ICON_BT_CONN } else { ICON_BT_ON },
+            if dev.connected {
+                ICON_BT_CONN
+            } else {
+                ICON_BT_ON
+            },
             dev.connected || conn_busy,
         )
         .with_meta("scanning", bit(conn_busy))
@@ -767,9 +775,16 @@ fn device_page(mac: &str, fallback_name: &str, jobs: &Jobs) -> Page {
         .with_meta("trusted", bit(dev.trusted)),
     );
     header.push(
-        shortcut("__dev_rename", 'n', "Rename", "Set alias", ICON_RENAME, false)
-            .with_meta("mac", dev.mac.clone())
-            .with_meta("alias", dev.alias.clone()),
+        shortcut(
+            "__dev_rename",
+            'n',
+            "Rename",
+            "Set alias",
+            ICON_RENAME,
+            false,
+        )
+        .with_meta("mac", dev.mac.clone())
+        .with_meta("alias", dev.alias.clone()),
     );
     let mut block_chip = shortcut(
         "__dev_block",
@@ -792,7 +807,11 @@ fn device_page(mac: &str, fallback_name: &str, jobs: &Jobs) -> Page {
             shortcut(
                 "__dev_forget",
                 'd',
-                if forgetting { "Forgetting…" } else { "Forget" },
+                if forgetting {
+                    "Forgetting…"
+                } else {
+                    "Forget"
+                },
                 if forgetting { "Working…" } else { "Unpair" },
                 ICON_TRASH,
                 false,
@@ -820,7 +839,11 @@ fn device_page(mac: &str, fallback_name: &str, jobs: &Jobs) -> Page {
         } else {
             "Not paired yet — Enter pairs and connects"
         },
-        if dev.connected { ICON_BT_CONN } else { ICON_BT_ON },
+        if dev.connected {
+            ICON_BT_CONN
+        } else {
+            ICON_BT_ON
+        },
         if dev.connected {
             "Connected"
         } else if dev.paired {
@@ -1042,7 +1065,11 @@ fn adapter_page(jobs: &Jobs) -> Page {
     header.push(
         ModuleItem::new("__hero", info.display_name())
             .with_subtitle(sub)
-            .with_icon(if info.powered { ICON_BT_ON } else { ICON_BT_OFF })
+            .with_icon(if info.powered {
+                ICON_BT_ON
+            } else {
+                ICON_BT_OFF
+            })
             .with_meta(ROLE, "hero")
             .with_meta("eyebrow", adapter_op.unwrap_or("Bluetooth adapter"))
             .with_meta("on", bit(info.powered))
@@ -1061,7 +1088,11 @@ fn adapter_page(jobs: &Jobs) -> Page {
             adapter_op
                 .filter(|_| power_busy)
                 .unwrap_or(if info.powered { "On" } else { "Off" }),
-            if info.powered { ICON_BT_ON } else { ICON_BT_OFF },
+            if info.powered {
+                ICON_BT_ON
+            } else {
+                ICON_BT_OFF
+            },
             info.powered || power_busy,
         )
         .with_meta("scanning", bit(power_busy)),
@@ -1093,8 +1124,15 @@ fn adapter_page(jobs: &Jobs) -> Page {
         ));
     }
     header.push(
-        shortcut("__adapter_rename", 'n', "Rename", "Set alias", ICON_RENAME, false)
-            .with_meta("alias", info.alias.clone()),
+        shortcut(
+            "__adapter_rename",
+            'n',
+            "Rename",
+            "Set alias",
+            ICON_RENAME,
+            false,
+        )
+        .with_meta("alias", info.alias.clone()),
     );
 
     let mut items = Vec::new();
@@ -1104,7 +1142,11 @@ fn adapter_page(jobs: &Jobs) -> Page {
             "Adapter settings",
             "Bluetooth radio",
             "Turn the local Bluetooth controller on or off",
-            if info.powered { ICON_BT_ON } else { ICON_BT_OFF },
+            if info.powered {
+                ICON_BT_ON
+            } else {
+                ICON_BT_OFF
+            },
             info.powered,
             false,
         )
@@ -1652,10 +1694,7 @@ impl CommandModule for BluetoothModule {
         match self.current_view() {
             View::Main => None,
             View::Adapter => Some("Adapter".to_string()),
-            View::Device {
-                mac,
-                fallback_name,
-            } => Some(
+            View::Device { mac, fallback_name } => Some(
                 bluetooth::device_info(&mac)
                     .map(|d| d.display_name())
                     .unwrap_or(fallback_name),
@@ -1701,10 +1740,7 @@ impl CommandModule for BluetoothModule {
     fn items(&self, _ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
         let (header, items) = match self.current_view() {
             View::Main => main_page(&self.jobs),
-            View::Device {
-                mac,
-                fallback_name,
-            } => device_page(&mac, &fallback_name, &self.jobs),
+            View::Device { mac, fallback_name } => device_page(&mac, &fallback_name, &self.jobs),
             View::Adapter => adapter_page(&self.jobs),
         };
         *self.header.lock().unwrap_or_else(|e| e.into_inner()) = header;
@@ -1738,10 +1774,9 @@ impl CommandModule for BluetoothModule {
     ) -> ModuleOutcome {
         match self.current_view() {
             View::Main => self.activate_main(item, action),
-            View::Device {
-                mac,
-                fallback_name,
-            } => self.activate_device(&mac, &fallback_name, item, action),
+            View::Device { mac, fallback_name } => {
+                self.activate_device(&mac, &fallback_name, item, action)
+            }
             View::Adapter => self.activate_adapter(item, action),
         }
     }
@@ -1886,7 +1921,10 @@ mod tests {
     fn device_row_assigns_section_battery_signal_and_pending_meta() {
         let mut dev = sample_device();
         let row = device_row(&dev, false, None);
-        assert_eq!(row.meta.get("section").map(String::as_str), Some("Connected"));
+        assert_eq!(
+            row.meta.get("section").map(String::as_str),
+            Some("Connected")
+        );
         assert_eq!(row.meta.get("battery").map(String::as_str), Some("78"));
         assert_eq!(row.meta.get("rssi_bars").map(String::as_str), Some("3"));
         assert!(row.subtitle.contains("A2DP"));
@@ -1942,7 +1980,9 @@ mod tests {
             "Connected to Test Headphones".to_string(),
             || Ok("ok".to_string()),
         );
-        assert!(matches!(dup, ModuleOutcome::Stay(Some(ref m)) if m.contains("Already connecting")));
+        assert!(
+            matches!(dup, ModuleOutcome::Stay(Some(ref m)) if m.contains("Already connecting"))
+        );
 
         // Release worker and confirm notice arrives and pending clears.
         tx.send(()).unwrap();

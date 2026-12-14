@@ -130,7 +130,8 @@ fn tag_keys(items: &mut [ModuleItem]) {
         } else {
             continue;
         };
-        it.meta.insert("keys".to_string(), format_keys(&[("↵", what)]));
+        it.meta
+            .insert("keys".to_string(), format_keys(&[("↵", what)]));
     }
 }
 
@@ -218,7 +219,12 @@ impl NixModule {
     fn set_gone_header(&self, title: &str) {
         self.set_header(vec![
             back_item(self.parent_title()),
-            panel_item("__panel", title, "Press Esc to go back and search again", ICON_NIX),
+            panel_item(
+                "__panel",
+                title,
+                "Press Esc to go back and search again",
+                ICON_NIX,
+            ),
         ]);
     }
 
@@ -504,17 +510,17 @@ impl NixModule {
         let (badge, style) = if failed {
             ("Failed".to_string(), BadgeStyle::Warning)
         } else {
-            (
-                format!("{} results", r.packages.len() + r.options.len() + flakes.len()),
-                BadgeStyle::Active,
-            )
+            ("Done".to_string(), BadgeStyle::Active)
         };
         self.set_header(vec![
             back_item("Nix"),
             hero_item(
                 "__hero",
                 format!("“{}”", r.query),
-                format!("nixpkgs {} · Tab switches packages / options / flakes", r.channel),
+                format!(
+                    "nixpkgs {} · Tab switches packages / options / flakes",
+                    r.channel
+                ),
                 ICON_SEARCH,
             )
             .with_meta("eyebrow", "Nix · Results")
@@ -526,7 +532,6 @@ impl NixModule {
                     ("Packages", &r.packages.len().to_string()),
                     ("Options", &r.options.len().to_string()),
                     ("Flakes", &flakes.len().to_string()),
-                    ("Status", if failed { "Failed" } else { "Done" }),
                 ]),
             )
             .with_badge(badge, style),
@@ -769,7 +774,11 @@ impl NixModule {
                 chip_item(
                     "__k:homepage",
                     'o',
-                    if p.homepage.is_empty() { "Open page" } else { "Homepage" },
+                    if p.homepage.is_empty() {
+                        "Open page"
+                    } else {
+                        "Homepage"
+                    },
                     url.clone(),
                     ICON_WEB,
                     false,
@@ -778,8 +787,15 @@ impl NixModule {
             );
         }
         header.push(
-            chip_item("__k:copy", 'y', "Copy name", p.attr.clone(), ICON_COPY, false)
-                .with_meta("copy", p.attr.clone()),
+            chip_item(
+                "__k:copy",
+                'y',
+                "Copy name",
+                p.attr.clone(),
+                ICON_COPY,
+                false,
+            )
+            .with_meta("copy", p.attr.clone()),
         );
         self.set_header(header);
         tag_keys(&mut items);
@@ -883,7 +899,14 @@ impl NixModule {
                     ("Type", if o.kind.is_empty() { "—" } else { &o.kind }),
                     ("Default", &dash(o.default.as_ref())),
                     ("Example", &dash(o.example.as_ref())),
-                    ("Channel", if o.flake.is_some() { "Flake" } else { &r.channel }),
+                    (
+                        "Channel",
+                        if o.flake.is_some() {
+                            "Flake"
+                        } else {
+                            &r.channel
+                        },
+                    ),
                 ]),
             ),
             chip_item(
@@ -1014,8 +1037,7 @@ impl NixModule {
                 false,
             )
             .with_meta("copy", input.clone()),
-            chip_item("__k:web", 'o', "Open", repo.clone(), ICON_WEB, false)
-                .with_meta("url", repo),
+            chip_item("__k:web", 'o', "Open", repo.clone(), ICON_WEB, false).with_meta("url", repo),
         ];
         self.set_header(header);
         tag_keys(&mut items);
@@ -1117,7 +1139,12 @@ fn package_row(p: &Package, idx: usize, flake: bool, tab: &str, icon: &str) -> M
         ))
         .with_meta(
             "keys",
-            format_keys(&[("↵", "details"), ("s", "shell"), ("y", "copy"), ("Space", "web")]),
+            format_keys(&[
+                ("↵", "details"),
+                ("s", "shell"),
+                ("y", "copy"),
+                ("Space", "web"),
+            ]),
         )
         .with_meta("view", "package")
         .with_meta("flake_item", if flake { "1" } else { "0" })

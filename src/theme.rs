@@ -392,7 +392,10 @@ pub fn pywal_colors_path() -> PathBuf {
 /// Colour files the `pywal` theme can read: pywal's own, and the one laishell generates from
 /// each wallpaper it applies (`system::wallcolors`).
 pub fn pywal_sources() -> [PathBuf; 2] {
-    [pywal_colors_path(), crate::system::wallcolors::colors_path()]
+    [
+        pywal_colors_path(),
+        crate::system::wallcolors::colors_path(),
+    ]
 }
 
 /// The `pywal` theme, read fresh on every lookup from the most recently written colour file,
@@ -431,7 +434,10 @@ fn pywal_palette(raw: &str) -> Option<ThemePalette> {
             .and_then(normalize_hex)
     };
     let special = |k: &str| -> Option<String> {
-        json.get("special")?.get(k)?.as_str().and_then(normalize_hex)
+        json.get("special")?
+            .get(k)?
+            .as_str()
+            .and_then(normalize_hex)
     };
 
     let bg = special("background").or_else(|| color(0))?;
@@ -479,7 +485,12 @@ fn mix_hex(a: &str, b: &str, t: f64) -> String {
         return a.to_string();
     };
     let ch = |p: u8, q: u8| (p as f64 + (q as f64 - p as f64) * t).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", ch(x.0, y.0), ch(x.1, y.1), ch(x.2, y.2))
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        ch(x.0, y.0),
+        ch(x.1, y.1),
+        ch(x.2, y.2)
+    )
 }
 
 fn hex_to_rgba(hex: &str, alpha: f64) -> String {
@@ -1212,6 +1223,40 @@ flowboxchild {{
     color: {fg_muted};
 }}
 
+/* Screenshot picker: frozen screens, mode bar and size label */
+.shot-window {{
+    background: transparent;
+}}
+
+.shot-toolbar {{
+    background-color: {bar_bg};
+    border: 1px solid {border};
+    border-radius: {r_tile}px;
+    padding: 8px;
+    margin-top: 28px;
+    box-shadow: 0 8px 28px alpha(black, 0.45);
+}}
+
+.shot-toolbar .ui-chip {{
+    min-width: 150px;
+}}
+
+.shot-toolbar .ui-chip.on {{
+    background-color: alpha({accent}, 0.24);
+    border-color: {accent};
+}}
+
+.shot-size {{
+    background-color: {bar_bg};
+    border: 1px solid {border};
+    border-radius: {r_sm}px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
 /* Multi-monitor Identify OSD badge */
 .display-identify-window {{
     background: transparent;
@@ -1476,6 +1521,63 @@ flowboxchild {{
 
 .confirm-choice.yes {{
     color: {danger};
+}}
+
+/* Command overview (`?`): every key and `:` command of the active module */
+.help-card {{
+    background-color: {bg};
+    border: 1px solid {surface};
+    border-radius: {r_tile}px;
+    padding: 18px 16px 16px 16px;
+    margin: 24px;
+    box-shadow: 0 18px 48px alpha(black, 0.45);
+}}
+
+.help-head {{
+    padding: 0 6px;
+}}
+
+.help-icon {{
+    font-size: 20px;
+    min-width: 44px;
+    min-height: 44px;
+    border-radius: 999px;
+    background-color: alpha({accent2}, 0.16);
+    color: {accent2};
+}}
+
+.help-title {{
+    font-size: 16px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.help-detail {{
+    font-size: 12px;
+    color: {fg_muted};
+}}
+
+.help-row {{
+    padding: 6px 12px;
+    min-height: 28px;
+}}
+
+.help-what {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {fg};
+}}
+
+.help-sep {{
+    font-size: 11px;
+    color: {fg_muted};
+}}
+
+.help-command {{
+    font-family: monospace;
+    font-size: 13px;
+    font-weight: 700;
+    color: {fg};
 }}
 "#,
         bg = p.bg,
@@ -2904,5 +3006,4 @@ mod pywal_tests {
         assert!(pywal_palette("not json").is_none());
         assert!(pywal_palette("{}").is_none());
     }
-
 }

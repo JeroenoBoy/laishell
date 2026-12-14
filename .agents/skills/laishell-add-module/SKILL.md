@@ -192,4 +192,5 @@ All three must pass. Then, if possible, run the shell (`cargo run`, or the **run
 
 - Colours come from theme palette tokens only: no hex, no blended hues, no per-module colour coding.
 - No ALL-CAPS headers, section names or labels. Use sentence case.
+- No item counts on cards, section headers, tabs, titles or badges unless the number is actually useful to the user on its own (pending updates, unread, failures). Never count the rows a card already shows, and never show one number twice. Don't set `meta["section_count"]` without a reason.
 - Write user-facing copy in plain, calm sentences (see `explain()` in `power.rs`).
