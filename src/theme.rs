@@ -743,8 +743,12 @@ window, .laishell-root {{
     background-color: transparent;
 }}
 
-.overlay-panel {{
+.overlay-scrim {{
     background-color: {overlay_bg};
+}}
+
+.overlay-panel {{
+    background-color: transparent;
     border: none;
     border-radius: 0;
     font-size: {overlay_font_size}px;

@@ -1,6 +1,10 @@
+mod anim;
 pub mod bluetooth_view;
 pub mod components;
 mod display_stage;
+mod glyph_cache;
+mod icon_sheet;
+mod motion;
 pub mod overlay;
 mod screenshot;
 pub mod theme_fade;

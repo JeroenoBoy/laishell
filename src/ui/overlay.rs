@@ -1,3 +1,5 @@
+use super::anim;
+use super::motion::Motion;
 use crate::calc;
 use crate::config::{Config, RuntimeState};
 use crate::modules::{
@@ -8,19 +10,22 @@ use crate::system::media::{self, MediaPlayer};
 use crate::system::{audio, bluetooth, display, power, wallpaper, wifi};
 use crate::theme;
 use crate::vim::{
-    ex_command_completions, CommandCompletion, ExCommand, ExReturnMode, KeyInput, ScrollAlign,
-    VimEffect, VimMode, VimState,
+    ex_command_completions, CommandCompletion, ExCommand, ExReturnMode, GridSection, KeyInput,
+    ScrollAlign, VimEffect, VimMode, VimState,
 };
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 /// Columns used by the emoji board (`CompactGrid`).
 const COMPACT_GRID_COLUMNS: usize = 12;
+/// Positions past the selection a compact grid builds ahead, so moving down never waits.
+const COMPACT_LOOKAHEAD: usize = 48;
 /// Columns used by wallpaper thumbnail grids.
 const THUMBNAIL_GRID_COLUMNS: usize = 4;
 
@@ -46,6 +51,32 @@ enum BodyKind {
     Items,
 }
 
+/// A compact grid (the emoji board) being built row by row: the next position to build, in
+/// which section, and that section's grid once started.
+struct CompactBuild {
+    sections: Vec<GridSection>,
+    sec: usize,
+    next: usize,
+    grid: Option<gtk4::Grid>,
+    sectioned: bool,
+}
+
+/// The launcher grid on screen with a tile per item, by item id.
+struct IconGrid {
+    grid: gtk4::Grid,
+    tiles: std::collections::HashMap<String, gtk4::Box>,
+    cols: usize,
+}
+
+/// Which view is on screen, for the switch animations: module, page within it and tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewSig {
+    module: Option<String>,
+    page: Option<String>,
+    depth: usize,
+    category: usize,
+}
+
 /// Identity of the currently built body. While it is unchanged, key presses only move the
 /// selection highlight instead of rebuilding every row/tile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +93,19 @@ pub struct CommandOverlay {
     window: gtk4::ApplicationWindow,
     /// Transparent surfaces covering every other monitor while the overlay is open, so pointer
     /// input there can't reach the windows behind it.
-    input_shields: RefCell<Vec<gtk4::Window>>,
+    input_shields: Rc<RefCell<Vec<gtk4::Window>>>,
+    /// The icon grid currently shown, so filtering can rearrange its tiles in place.
+    icon_grid: RefCell<Option<IconGrid>>,
+    /// The compact grid on screen and how far it is built.
+    compact: RefCell<Option<CompactBuild>>,
+    /// The pieces the open / close and switch animations move.
+    stage: anim::Stage,
+    /// Bumped on every show / close, so a pending hide or open animation from before is dropped.
+    anim_gen: Rc<Cell<u64>>,
+    /// The close animation is playing; the window is hidden when it ends.
+    closing: Rc<Cell<bool>>,
+    /// The view last rendered, to tell when (and which way) a switch animation should play.
+    last_view: RefCell<Option<ViewSig>>,
     body: gtk4::Box,
     mode_badge: gtk4::Label,
     breadcrumb: gtk4::Box,
@@ -220,6 +263,7 @@ impl CommandOverlay {
 
         // Centered column: calculator result (under the search bar) + scrollable content
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        body.add_css_class("overlay-body");
         body.set_halign(gtk4::Align::Center);
         body.set_vexpand(true);
         body.set_size_request(content_w, -1);
@@ -231,6 +275,7 @@ impl CommandOverlay {
 
         // Scrollable main content
         let content_scroll = gtk4::ScrolledWindow::new();
+        content_scroll.add_css_class("overlay-content");
         content_scroll.set_vexpand(true);
         content_scroll.set_hexpand(true);
         content_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
@@ -246,7 +291,8 @@ impl CommandOverlay {
         let tab_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         tab_slot.set_visible(false);
         body.append(&tab_slot);
-        body.append(&content_scroll);
+        let content_motion = Motion::new(&content_scroll);
+        body.append(&content_motion);
 
         // Now-playing cards, pinned to the bottom of the launcher view
         let media_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
@@ -272,9 +318,12 @@ impl CommandOverlay {
         footer.append(&hints_box);
         footer.append(&status_label);
 
-        panel.append(&topbar);
-        panel.append(&body);
-        panel.append(&footer);
+        let topbar_motion = Motion::new(&topbar);
+        let body_motion = Motion::new(&body);
+        let footer_motion = Motion::new(&footer);
+        panel.append(&topbar_motion);
+        panel.append(&body_motion);
+        panel.append(&footer_motion);
         backdrop.append(&panel);
 
         // Confirmation modal: a dimmed layer over the whole panel with a centred y/N card
@@ -390,7 +439,14 @@ impl CommandOverlay {
         jump_layer.set_visible(false);
 
         let root = gtk4::Overlay::new();
-        root.set_child(Some(&backdrop));
+        // The dimmed backdrop colour is its own layer, so it can fade without the content.
+        let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        scrim.add_css_class("overlay-scrim");
+        scrim.set_hexpand(true);
+        scrim.set_vexpand(true);
+        let scrim_motion = Motion::new(&scrim);
+        root.set_child(Some(&scrim_motion));
+        root.add_overlay(&backdrop);
         root.add_overlay(&jump_layer);
         root.add_overlay(&confirm_layer);
         root.add_overlay(&help_layer);
@@ -398,7 +454,19 @@ impl CommandOverlay {
 
         let overlay = Rc::new(RefCell::new(Self {
             window: window.clone(),
-            input_shields: RefCell::new(Vec::new()),
+            input_shields: Rc::new(RefCell::new(Vec::new())),
+            icon_grid: RefCell::new(None),
+            compact: RefCell::new(None),
+            stage: anim::Stage {
+                scrim: scrim_motion,
+                topbar: topbar_motion,
+                body: body_motion,
+                footer: footer_motion,
+                content: content_motion,
+            },
+            anim_gen: Rc::new(Cell::new(0)),
+            closing: Rc::new(Cell::new(false)),
+            last_view: RefCell::new(None),
             body,
             mode_badge,
             breadcrumb,
@@ -520,6 +588,45 @@ impl CommandOverlay {
             });
         }
         backdrop.add_controller(click_ctrl);
+
+        // Scrolling near the end of a partly built compact grid builds the next rows
+        {
+            let weak = Rc::downgrade(&overlay);
+            let adj = overlay.borrow().content_scroll.vadjustment();
+            adj.connect_value_changed(move |adj| {
+                if adj.value() + 2.0 * adj.page_size() < adj.upper() {
+                    return;
+                }
+                let Some(rc) = weak.upgrade() else {
+                    return;
+                };
+                let Ok(ov) = rc.try_borrow() else {
+                    return;
+                };
+                let rows = ov.compact_screen_rows();
+                ov.build_compact_rows(rows, 0, &rc);
+            });
+        }
+
+        // Once the shell has settled, prepare the launcher icons and the emoji board in the
+        // background, so even their first open finds everything drawn.
+        if overlay.borrow().registry.by_id("apps").is_some() {
+            let content = overlay.borrow().content_box.clone();
+            glib::timeout_add_local_once(Duration::from_secs(1), move || {
+                prewarm_app_icons(content.scale_factor());
+            });
+        }
+        if overlay.borrow().registry.by_id("emoji").is_some() {
+            let content = overlay.borrow().content_box.clone();
+            glib::timeout_add_local_once(Duration::from_secs(2), move || {
+                let items = crate::modules::emoji::shared();
+                let (texts, glyphs): (Vec<_>, Vec<_>) =
+                    items.iter().partition(|it| it.meta.contains_key("text"));
+                let icons =
+                    |list: Vec<&ModuleItem>| list.iter().map(|it| it.icon.clone()).collect();
+                super::glyph_cache::prewarm(&content, icons(glyphs), icons(texts));
+            });
+        }
 
         overlay
     }
@@ -737,7 +844,22 @@ impl CommandOverlay {
         self.run_ex_command(cmd, self_rc);
     }
 
+    /// Closes the overlay, playing the close animation first when one is chosen.
     pub fn close(&mut self) {
+        self.close_with(true);
+    }
+
+    /// Hides the overlay at once, without the close animation.
+    fn close_now(&mut self) {
+        self.close_with(false);
+    }
+
+    fn close_with(&mut self, animate: bool) {
+        // Already on its way out: the pending hide finishes the job.
+        if animate && self.closing.get() {
+            return;
+        }
+        let was_open = self.visible;
         self.media_order.borrow_mut().clear();
         self.set_media_focus(None);
         self.visible = false;
@@ -745,14 +867,119 @@ impl CommandOverlay {
         if let Some(toplevel) = self.toplevel() {
             toplevel.restore_system_shortcuts();
         }
-        self.window.set_visible(false);
-        for shield in self.input_shields.borrow_mut().drain(..) {
-            shield.destroy();
+        let gen = self.anim_gen.get() + 1;
+        self.anim_gen.set(gen);
+        let (open_style, _, speed) = self.animations();
+        let duration = if animate && was_open && self.window.is_visible() {
+            anim::close_duration_ms(open_style, speed)
+        } else {
+            0
+        };
+        if duration == 0 {
+            self.closing.set(false);
+            hide_overlay_window(&self.window, &self.input_shields);
+        } else {
+            // Hand the keyboard back right away (to an app just launched, say) and hide the
+            // window once the animation has played.
+            self.window.set_keyboard_mode(KeyboardMode::None);
+            self.stage.close(open_style, speed);
+            self.closing.set(true);
+            let window = self.window.clone();
+            let shields = Rc::clone(&self.input_shields);
+            let gen_cell = Rc::clone(&self.anim_gen);
+            let closing = Rc::clone(&self.closing);
+            glib::timeout_add_local_once(
+                Duration::from_millis(u64::from(duration) + 16),
+                move || {
+                    if gen_cell.get() == gen {
+                        closing.set(false);
+                        hide_overlay_window(&window, &shields);
+                    }
+                },
+            );
         }
         self.vim.reset_to_leader();
         let _ = self
             .signal_tx
             .send_blocking(OverlaySignal::VisibilityChanged(false));
+    }
+
+    /// The chosen animations; all off when the desktop asks for no animations.
+    fn animations(
+        &self,
+    ) -> (
+        crate::config::OpenAnimation,
+        crate::config::SwitchAnimation,
+        crate::config::AnimationSpeed,
+    ) {
+        let vim = self.vim_config();
+        let enabled = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+        if enabled {
+            (
+                vim.open_animation,
+                vim.switch_animation,
+                vim.animation_speed,
+            )
+        } else {
+            (
+                crate::config::OpenAnimation::None,
+                crate::config::SwitchAnimation::None,
+                vim.animation_speed,
+            )
+        }
+    }
+
+    /// Plays the opening; `resume` when reopened while the close animation still plays.
+    fn start_open_animation(&self, resume: bool) {
+        let (open, _, speed) = self.animations();
+        self.stage.open(open, speed, resume);
+    }
+
+    /// Plays the switch animation when the view changed since the last render: into or out of
+    /// a module or one of its pages (the whole column), or to another tab (the list only).
+    fn animate_view_switch(&self) {
+        let module = self.vim.active_module_id.clone();
+        let page = module
+            .as_deref()
+            .and_then(|id| self.registry.by_id(id))
+            .and_then(|m| m.breadcrumb_suffix());
+        let depth = page.as_deref().map_or(0, |p| p.split(" › ").count());
+        let sig = ViewSig {
+            module,
+            page,
+            depth,
+            category: self.vim.category_idx,
+        };
+        let Some(prev) = self.last_view.replace(Some(sig.clone())) else {
+            return;
+        };
+        // A background refresh while closing would replace the close animation of the column.
+        if !self.visible || self.closing.get() {
+            return;
+        }
+        let (_, switch, speed) = self.animations();
+        if prev == sig || switch == crate::config::SwitchAnimation::None {
+            return;
+        }
+        use anim::Direction::{Back, Forward};
+        if prev.module != sig.module {
+            let dir = if sig.module.is_none() { Back } else { Forward };
+            self.stage.switch(switch, speed, dir, true);
+        } else if prev.page != sig.page {
+            let dir = if sig.depth < prev.depth {
+                Back
+            } else {
+                Forward
+            };
+            self.stage.switch(switch, speed, dir, true);
+        } else {
+            let dir = if sig.category < prev.category {
+                Back
+            } else {
+                Forward
+            };
+            self.stage.switch(switch, speed, dir, false);
+        }
     }
 
     fn toplevel(&self) -> Option<gdk::Toplevel> {
@@ -767,6 +994,16 @@ impl CommandOverlay {
         self.body_dirty.set(true);
         self.visible = true;
         let was_visible = self.window.is_visible();
+        // Opening from hidden, or reopening while the close animation still plays.
+        let fresh = !was_visible || self.closing.get();
+        // Cancels a pending hide from the close animation.
+        self.anim_gen.set(self.anim_gen.get() + 1);
+        self.closing.set(false);
+        if fresh {
+            self.window.set_keyboard_mode(KeyboardMode::Exclusive);
+            *self.last_view.borrow_mut() = None;
+            self.start_open_animation(was_visible);
+        }
         if !was_visible {
             // Pin the overlay to the monitor its width was computed for, and block pointer
             // input on every other monitor (keyboard input is already exclusive).
@@ -785,7 +1022,7 @@ impl CommandOverlay {
         }
         self.window.set_visible(true);
         self.window.present();
-        if !was_visible {
+        if fresh {
             // Ask the compositor to stop handling its own keybinds (workspace, focus, group…)
             // while the overlay is open. Binds marked `dont_inhibit` (laishell's) still work.
             if let Some(toplevel) = self.toplevel() {
@@ -1253,7 +1490,7 @@ impl CommandOverlay {
         };
         let was_visible = self.visible;
         if was_visible {
-            self.close();
+            self.close_now();
         }
         let theme_name = self
             .state
@@ -1779,12 +2016,41 @@ impl CommandOverlay {
         };
 
         let prev = self.body_key.borrow().clone();
+        // Typing in an icon grid (the launcher) only changes which tiles show and in what order:
+        // rearrange the tiles already there instead of rebuilding them.
+        let regrid = !self.body_dirty.get()
+            && key.kind == BodyKind::Items
+            && key.calc.is_none()
+            && self.vim.view_mode == ModuleViewMode::IconGrid
+            && self
+                .icon_grid
+                .borrow()
+                .as_ref()
+                .is_some_and(|ig| ig.cols == self.vim.grid_columns.max(1))
+            && prev.as_ref().is_some_and(|p| {
+                p.kind == BodyKind::Items
+                    && p.module == key.module
+                    && p.category == key.category
+                    && p.calc.is_none()
+            });
         if prev.as_ref() == Some(&key) && !self.body_dirty.get() {
+            if let Some(s) = sel {
+                self.build_compact_rows(0, s + COMPACT_LOOKAHEAD, self_rc);
+            }
             self.sync_selection(sel);
+        } else if regrid {
+            self.layout_icon_grid();
+            if prev.as_ref().is_some_and(|p| p.query != key.query) {
+                self.content_scroll.vadjustment().set_value(0.0);
+            }
+            *self.body_key.borrow_mut() = Some(key);
+            self.rendered_sel.set(sel);
         } else {
             let context_changed = prev.as_ref().is_none_or(|p| {
                 p.kind != key.kind || p.module != key.module || p.query != key.query
             });
+            self.icon_grid.borrow_mut().take();
+            self.compact.borrow_mut().take();
 
             while let Some(child) = self.calc_slot.first_child() {
                 self.calc_slot.remove(&child);
@@ -1857,6 +2123,7 @@ impl CommandOverlay {
             *self.body_key.borrow_mut() = Some(key);
             self.rendered_sel.set(sel);
         }
+        self.animate_view_switch();
         self.reveal_selection(sel, self_rc);
         self.render_jump_labels();
 
@@ -2970,7 +3237,6 @@ impl CommandOverlay {
 
     fn render_icon_grid(&self, self_rc: &Rc<RefCell<Self>>) {
         let cols = self.vim.grid_columns.max(1);
-        let has_calc = self.vim.calc_item.is_some();
 
         // 1. Optional full-width Calculator Hero Banner above the app grid
         if let Some(calc) = &self.vim.calc_item {
@@ -3024,13 +3290,8 @@ impl CommandOverlay {
             self.item_widgets.borrow_mut().push(hero.upcast());
         }
 
-        // 2. GNOME-style large app icon grid (every tile is built; scrolling follows the selection)
-        let app_offset = usize::from(has_calc);
-        let app_total = self.vim.filtered_indices.len();
-        if app_total == 0 {
-            return;
-        }
-
+        // 2. GNOME-style large app icon grid. A tile is built for every item once; filtering
+        //    then only moves and hides tiles (see `layout_icon_grid`).
         let grid = gtk4::Grid::new();
         grid.set_row_spacing(14);
         grid.set_column_spacing(14);
@@ -3039,152 +3300,309 @@ impl CommandOverlay {
         grid.set_margin_top(6);
         grid.set_margin_bottom(8);
 
-        for app_idx in 0..app_total {
-            let pos = app_idx + app_offset;
-            let Some(item) = self.vim.visible_item(pos) else {
-                continue;
-            };
-            let is_selected = pos == self.vim.selected;
+        let names: Vec<Option<&str>> = self
+            .vim
+            .all_items
+            .iter()
+            .map(|item| item.icon_name.as_deref())
+            .collect();
+        let icons = app_icons(
+            &names,
+            self.content_box.scale_factor(),
+            self.window.renderer().as_ref(),
+        );
 
-            let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-            tile.add_css_class("app-tile");
-            if is_selected {
-                tile.add_css_class("selected");
-            }
-            tile.set_hexpand(true);
-            // The name is pushed to the bottom with vexpand; stop that from stretching the grid row.
-            tile.set_vexpand(false);
-            tile.set_valign(gtk4::Align::Start);
-            tile.set_halign(gtk4::Align::Fill);
-            tile.set_valign(gtk4::Align::Fill);
-
-            if !item.subtitle.is_empty() {
-                tile.set_tooltip_text(Some(&item.subtitle));
-            } else {
-                tile.set_tooltip_text(Some(&item.title));
-            }
-
-            // Large 56px GTK icon or fallback Nerd Font glyph
-            if let Some(icon_name) = &item.icon_name {
-                let img = if icon_name.starts_with('/') {
-                    gtk4::Image::from_file(icon_name)
-                } else {
-                    gtk4::Image::from_icon_name(icon_name)
-                };
-                img.add_css_class("app-tile-icon");
-                img.set_pixel_size(56);
-                img.set_halign(gtk4::Align::Center);
-                img.set_valign(gtk4::Align::Center);
-                tile.append(&img);
-            } else {
-                let glyph = if item.icon.is_empty() {
-                    "󰀻"
-                } else {
-                    &item.icon
-                };
-                let glyph_lbl = gtk4::Label::new(Some(glyph));
-                glyph_lbl.add_css_class("app-tile-glyph");
-                glyph_lbl.set_size_request(56, 56);
-                glyph_lbl.set_halign(gtk4::Align::Center);
-                glyph_lbl.set_valign(gtk4::Align::Center);
-                tile.append(&glyph_lbl);
-            }
-
-            let title = gtk4::Label::new(Some(&item.title));
-            title.add_css_class("app-tile-title");
-            title.set_wrap(true);
-            title.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-            title.set_lines(2);
-            title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            title.set_justify(gtk4::Justification::Center);
-            title.set_xalign(0.5);
-            title.set_max_width_chars(14);
-            tile.append(&title);
-
-            let click = gtk4::GestureClick::new();
-            let ov = Rc::clone(self_rc);
-            click.connect_released(move |_, _, _, _| {
-                let mut borrow = ov.borrow_mut();
-                borrow.vim.selected = pos;
-                borrow.trigger_module_action(ItemAction::Select, &ov);
-            });
-            tile.add_controller(click);
-
-            grid.attach(
-                &tile,
-                (app_idx % cols) as i32,
-                (app_idx / cols) as i32,
-                1,
-                1,
-            );
-            self.item_widgets.borrow_mut().push(tile.upcast());
+        let mut tiles = HashMap::with_capacity(self.vim.all_items.len());
+        for (item, icon) in self.vim.all_items.iter().zip(icons) {
+            let tile = self.app_tile(item, icon, self_rc);
+            tile.set_visible(false);
+            grid.attach(&tile, 0, 0, 1, 1);
+            tiles.insert(item.id.clone(), tile);
         }
-
+        pin_grid_columns(&grid, cols);
         self.content_box.append(&grid);
+        *self.icon_grid.borrow_mut() = Some(IconGrid { grid, tiles, cols });
+        self.layout_icon_grid();
     }
 
-    fn render_compact_grid(&self, self_rc: &Rc<RefCell<Self>>) {
-        let sectioned = self.vim.filter_query.trim().is_empty();
-
-        for sec in self.vim.grid_sections() {
-            let cols = sec.cols.max(1);
-
-            if sectioned {
-                if let Some(title) = self
-                    .vim
-                    .visible_item(sec.start)
-                    .and_then(|it| it.meta.get("section"))
+    /// Places the tiles of the filtered items in order, hides the rest and marks the
+    /// selection. Cheap: no widget is created and no icon is loaded.
+    fn layout_icon_grid(&self) {
+        let ig = self.icon_grid.borrow();
+        let Some(ig) = ig.as_ref() else {
+            return;
+        };
+        let Some(layout) = ig.grid.layout_manager() else {
+            return;
+        };
+        let offset = usize::from(self.vim.calc_item.is_some());
+        let mut widgets = self.item_widgets.borrow_mut();
+        widgets.truncate(offset);
+        let mut shown = std::collections::HashSet::with_capacity(self.vim.filtered_indices.len());
+        for i in 0..self.vim.filtered_indices.len() {
+            let pos = i + offset;
+            let Some(tile) = self
+                .vim
+                .visible_item(pos)
+                .and_then(|item| ig.tiles.get(&item.id))
+            else {
+                continue;
+            };
+            if let Ok(child) = layout
+                .layout_child(tile)
+                .downcast::<gtk4::GridLayoutChild>()
+            {
+                child.set_column((i % ig.cols) as i32);
+                child.set_row((i / ig.cols) as i32);
+            }
+            if pos == self.vim.selected {
+                tile.add_css_class("selected");
+            } else {
+                tile.remove_css_class("selected");
+            }
+            tile.set_visible(true);
+            shown.insert(tile.clone());
+            widgets.push(tile.clone().upcast());
+        }
+        for tile in ig.tiles.values() {
+            if !shown.contains(tile) {
+                tile.set_visible(false);
+                // Park hidden tiles at the origin: GtkGrid still counts the rows of hidden
+                // children, and with homogeneous rows the space of those empty rows would be
+                // shared out to the few visible ones, stretching them tall.
+                if let Ok(child) = layout
+                    .layout_child(tile)
+                    .downcast::<gtk4::GridLayoutChild>()
                 {
-                    let heading = gtk4::Label::new(Some(title));
-                    heading.add_css_class("section-title");
-                    heading.set_xalign(0.0);
-                    self.content_box.append(&heading);
+                    child.set_column(0);
+                    child.set_row(0);
                 }
             }
+        }
+    }
 
-            let grid = gtk4::Grid::new();
-            grid.set_row_spacing(6);
-            grid.set_column_spacing(6);
-            grid.set_column_homogeneous(true);
-            grid.set_margin_bottom(8);
+    /// One launcher tile: icon (or glyph) over a two-line name. Clicking it launches.
+    fn app_tile(
+        &self,
+        item: &ModuleItem,
+        icon: Option<gdk::Paintable>,
+        self_rc: &Rc<RefCell<Self>>,
+    ) -> gtk4::Box {
+        let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        tile.add_css_class("app-tile");
+        tile.set_hexpand(true);
+        // The name is pushed to the bottom with vexpand; stop that from stretching the grid row.
+        tile.set_vexpand(false);
+        tile.set_halign(gtk4::Align::Fill);
+        tile.set_valign(gtk4::Align::Fill);
 
-            for pos in sec.start..sec.end {
+        if !item.subtitle.is_empty() {
+            tile.set_tooltip_text(Some(&item.subtitle));
+        } else {
+            tile.set_tooltip_text(Some(&item.title));
+        }
+
+        // Large 56px icon, or a Nerd Font glyph
+        if let Some(icon) = icon {
+            let img = gtk4::Image::from_paintable(Some(&icon));
+            img.add_css_class("app-tile-icon");
+            img.set_pixel_size(56);
+            img.set_halign(gtk4::Align::Center);
+            img.set_valign(gtk4::Align::Center);
+            tile.append(&img);
+        } else {
+            let glyph = if item.icon.is_empty() {
+                "󰀻"
+            } else {
+                &item.icon
+            };
+            let glyph_lbl = gtk4::Label::new(Some(glyph));
+            glyph_lbl.add_css_class("app-tile-glyph");
+            glyph_lbl.set_size_request(56, 56);
+            glyph_lbl.set_halign(gtk4::Align::Center);
+            glyph_lbl.set_valign(gtk4::Align::Center);
+            tile.append(&glyph_lbl);
+        }
+
+        let title = gtk4::Label::new(Some(&item.title));
+        title.add_css_class("app-tile-title");
+        title.set_wrap(true);
+        title.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        title.set_lines(2);
+        title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        title.set_justify(gtk4::Justification::Center);
+        title.set_xalign(0.5);
+        title.set_max_width_chars(14);
+        tile.append(&title);
+
+        let click = gtk4::GestureClick::new();
+        let ov = Rc::clone(self_rc);
+        let id = item.id.clone();
+        click.connect_released(move |_, _, _, _| {
+            let mut borrow = ov.borrow_mut();
+            if borrow.vim.select_by_id(&id) {
+                borrow.trigger_module_action(ItemAction::Select, &ov);
+            }
+        });
+        tile.add_controller(click);
+        tile
+    }
+
+    /// Emoji board and other compact grids. Only the rows on screen (plus a margin) are built
+    /// up front; the rest are added as the selection or the scrollbar gets near them (see
+    /// `build_compact_rows`). A tab holds hundreds of glyphs, and laying out a colour emoji is
+    /// costly, so this keeps opening, switching tabs and typing proportional to the screen
+    /// instead of the list.
+    fn render_compact_grid(&self, self_rc: &Rc<RefCell<Self>>) {
+        let sections = self.vim.grid_sections();
+        let Some(first) = sections.first().map(|s| s.start) else {
+            return;
+        };
+        *self.compact.borrow_mut() = Some(CompactBuild {
+            sections,
+            sec: 0,
+            next: first,
+            grid: None,
+            sectioned: self.vim.filter_query.trim().is_empty(),
+        });
+        let rows = self.compact_screen_rows();
+        self.build_compact_rows(rows, self.vim.selected + COMPACT_LOOKAHEAD, self_rc);
+    }
+
+    /// Rows that fit the content area, plus a margin.
+    fn compact_screen_rows(&self) -> usize {
+        // The shortest compact row (text emoticons) is about 40px tall.
+        const MIN_ROW: i32 = 40;
+        let h = match self.content_scroll.height() {
+            h if h > 0 => h,
+            _ => self.window.height().max(900),
+        };
+        (h / MIN_ROW) as usize + 4
+    }
+
+    /// Appends rows to the compact grid: at least `rows` of them, and until position `until`
+    /// exists. Does nothing once every row is built.
+    fn build_compact_rows(&self, rows: usize, until: usize, self_rc: &Rc<RefCell<Self>>) {
+        let mut slot = self.compact.borrow_mut();
+        let Some(cb) = slot.as_mut() else {
+            return;
+        };
+        let mut built = 0;
+        let scale = self.content_box.scale_factor();
+        while let Some(sec) = cb.sections.get(cb.sec).copied() {
+            if cb.next >= sec.end {
+                cb.sec += 1;
+                cb.grid = None;
+                if let Some(s) = cb.sections.get(cb.sec) {
+                    cb.next = s.start;
+                }
+                continue;
+            }
+            if built >= rows && cb.next > until {
+                break;
+            }
+            let grid = match &cb.grid {
+                Some(g) => g.clone(),
+                None => {
+                    if cb.sectioned {
+                        if let Some(title) = self
+                            .vim
+                            .visible_item(sec.start)
+                            .and_then(|it| it.meta.get("section"))
+                        {
+                            let heading = gtk4::Label::new(Some(title));
+                            heading.add_css_class("section-title");
+                            heading.set_xalign(0.0);
+                            self.content_box.append(&heading);
+                        }
+                    }
+                    let g = gtk4::Grid::new();
+                    g.set_row_spacing(6);
+                    g.set_column_spacing(6);
+                    g.set_column_homogeneous(true);
+                    g.set_margin_bottom(8);
+                    pin_grid_columns(&g, sec.cols.max(1));
+                    self.content_box.append(&g);
+                    cb.grid = Some(g.clone());
+                    g
+                }
+            };
+            let cols = sec.cols.max(1);
+            let row_end = (cb.next + cols - (cb.next - sec.start) % cols).min(sec.end);
+            // Single glyphs show pre-drawn pixels (see `glyph_cache`); text emoticons stay text.
+            let row: Vec<&ModuleItem> = (cb.next..row_end)
+                .filter_map(|pos| self.vim.visible_item(pos))
+                .collect();
+            let glyph_texts: Vec<&str> = row
+                .iter()
+                .filter(|it| !it.meta.contains_key("text"))
+                .map(|it| it.icon.as_str())
+                .collect();
+            let mut glyphs =
+                super::glyph_cache::glyphs(&self.content_box, scale, &glyph_texts).into_iter();
+            for pos in cb.next..row_end {
                 let Some(item) = self.vim.visible_item(pos) else {
                     continue;
                 };
-                let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                tile.add_css_class("emoji-tile");
-                if pos == self.vim.selected {
-                    tile.add_css_class("selected");
-                }
-                tile.set_tooltip_text(Some(&item.title));
-
-                let is_text = item.meta.contains_key("text");
-                let glyph = gtk4::Label::new(Some(&item.icon));
-                glyph.add_css_class(if is_text { "emoji-text" } else { "emoji-glyph" });
-                glyph.set_halign(gtk4::Align::Center);
-                glyph.set_valign(gtk4::Align::Center);
-                if is_text {
-                    glyph.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                }
-                tile.append(&glyph);
-
-                let click = gtk4::GestureClick::new();
-                let ov = Rc::clone(self_rc);
-                click.connect_released(move |_, _, _, _| {
-                    let mut borrow = ov.borrow_mut();
-                    borrow.vim.selected = pos;
-                    borrow.trigger_module_action(ItemAction::Select, &ov);
-                });
-                tile.add_controller(click);
-
+                let glyph = if item.meta.contains_key("text") {
+                    None
+                } else {
+                    glyphs.next().flatten()
+                };
+                let tile = self.compact_tile(item, pos, glyph, self_rc);
                 let i = pos - sec.start;
                 grid.attach(&tile, (i % cols) as i32, (i / cols) as i32, 1, 1);
                 self.item_widgets.borrow_mut().push(tile.upcast());
             }
-
-            self.content_box.append(&grid);
+            cb.next = row_end;
+            built += 1;
         }
+    }
+
+    /// One glyph tile of a compact grid; clicking it copies.
+    fn compact_tile(
+        &self,
+        item: &ModuleItem,
+        pos: usize,
+        drawn: Option<gdk::Paintable>,
+        self_rc: &Rc<RefCell<Self>>,
+    ) -> gtk4::Box {
+        let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        tile.add_css_class("emoji-tile");
+        if pos == self.vim.selected {
+            tile.add_css_class("selected");
+        }
+        tile.set_tooltip_text(Some(&item.title));
+
+        let glyph: gtk4::Widget = match drawn {
+            Some(paintable) => {
+                let pic = gtk4::Picture::for_paintable(&paintable);
+                pic.set_can_shrink(false);
+                pic.upcast()
+            }
+            None => {
+                let is_text = item.meta.contains_key("text");
+                let label = gtk4::Label::new(Some(&item.icon));
+                label.add_css_class(if is_text { "emoji-text" } else { "emoji-glyph" });
+                if is_text {
+                    label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                }
+                label.upcast()
+            }
+        };
+        glyph.set_halign(gtk4::Align::Center);
+        glyph.set_valign(gtk4::Align::Center);
+        tile.append(&glyph);
+
+        let click = gtk4::GestureClick::new();
+        let ov = Rc::clone(self_rc);
+        click.connect_released(move |_, _, _, _| {
+            let mut borrow = ov.borrow_mut();
+            borrow.vim.selected = pos;
+            borrow.trigger_module_action(ItemAction::Select, &ov);
+        });
+        tile.add_controller(click);
+        tile
     }
 
     /// Unified framed-card list renderer powered by [`super::components::build_card_view`].
@@ -3407,6 +3825,7 @@ impl CommandOverlay {
             self.item_widgets.borrow_mut().push(card.upcast());
         }
 
+        pin_grid_columns(&grid, cols);
         self.content_box.append(&grid);
     }
 }
@@ -3975,6 +4394,175 @@ fn balance_columns(heights: Vec<usize>, cols: usize) -> Vec<usize> {
         out.push(count);
     }
     out
+}
+
+/// Size of a launcher icon.
+const APP_ICON_PX: i32 = 56;
+
+thread_local! {
+    /// Launcher icons drawn to pixels, by icon name and scale. Kept until the icon theme
+    /// changes, so opening the launcher neither looks icons up nor draws them again.
+    static APP_ICONS: RefCell<HashMap<(String, i32), gdk::Paintable>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The launcher icon for each of `names`, drawn to pixels (see `icon_sheet`) and cached.
+/// Icons not cached yet are looked up together (their files decode on worker threads
+/// meanwhile) and drawn in one pass. Without a `renderer` (never shown yet) the icons are
+/// returned undrawn and not cached.
+fn app_icons(
+    names: &[Option<&str>],
+    scale: i32,
+    renderer: Option<&gtk4::gsk::Renderer>,
+) -> Vec<Option<gdk::Paintable>> {
+    watch_icon_theme();
+    APP_ICONS.with(|c| {
+        let mut cache = c.borrow_mut();
+        let mut missing: Vec<&str> = names
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|n| !cache.contains_key(&(n.to_string(), scale)))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        let looked_up: Vec<(&str, gdk::Paintable)> = missing
+            .into_iter()
+            .filter_map(|n| Some((n, icon_paintable(n, APP_ICON_PX, scale)?)))
+            .collect();
+        let raw: Vec<gdk::Paintable> = looked_up.iter().map(|(_, p)| p.clone()).collect();
+        match super::icon_sheet::rasterize(renderer, &raw, APP_ICON_PX, scale) {
+            Some(drawn) => {
+                for ((name, _), icon) in looked_up.into_iter().zip(drawn) {
+                    cache.insert((name.to_string(), scale), icon);
+                }
+            }
+            None => {
+                let raw: HashMap<&str, gdk::Paintable> = looked_up.into_iter().collect();
+                return names
+                    .iter()
+                    .map(|n| {
+                        let n = (*n)?;
+                        cache
+                            .get(&(n.to_string(), scale))
+                            .or_else(|| raw.get(n))
+                            .cloned()
+                    })
+                    .collect();
+            }
+        }
+        names
+            .iter()
+            .map(|n| cache.get(&((*n)?.to_string(), scale)).cloned())
+            .collect()
+    })
+}
+
+/// Keeps all `cols` columns of a column-homogeneous grid, however few tiles it shows.
+///
+/// `GtkGrid` only counts columns that hold a visible child, so a search with two results
+/// would split the whole width between two columns and blow the tiles up. An empty,
+/// zero-size placeholder in every column of the first row holds the column count; it draws
+/// nothing and lets clicks through to the tile it shares the cell with.
+fn pin_grid_columns(grid: &gtk4::Grid, cols: usize) {
+    for col in 0..cols {
+        let pin = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        pin.set_can_target(false);
+        pin.set_can_focus(false);
+        grid.attach(&pin, col as i32, 0, 1, 1);
+    }
+}
+
+/// Empties [`APP_ICONS`] whenever the icon theme changes.
+fn watch_icon_theme() {
+    thread_local! {
+        static WATCHING: Cell<bool> = const { Cell::new(false) };
+    }
+    if !WATCHING.with(|w| w.replace(true)) {
+        if let Some(display) = gdk::Display::default() {
+            gtk4::IconTheme::for_display(&display)
+                .connect_changed(|_| APP_ICONS.with(|c| c.borrow_mut().clear()));
+        }
+    }
+}
+
+/// Looks every launcher icon up and draws it into [`APP_ICONS`] in the background, a few per
+/// step, so even the first launcher open finds them ready.
+fn prewarm_app_icons(scale: i32) {
+    watch_icon_theme();
+    let mut names: Vec<String> = crate::system::apps::discover_apps(&HashMap::new())
+        .into_iter()
+        .filter_map(|app| app.icon)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    // Their files start decoding on GTK's worker threads now; holding the paintables keeps
+    // the decoded images until they are drawn.
+    let mut queue: std::collections::VecDeque<(String, gdk::Paintable)> = names
+        .into_iter()
+        .filter_map(|n| {
+            let icon = icon_paintable(&n, APP_ICON_PX, scale)?;
+            Some((n, icon))
+        })
+        .collect();
+    // Steps of about 8 ms, so the bar and other windows keep their frames.
+    glib::timeout_add_local_full(Duration::from_millis(50), glib::Priority::LOW, move || {
+        let started = std::time::Instant::now();
+        let renderer = super::icon_sheet::offscreen_renderer();
+        while started.elapsed() < Duration::from_millis(8) {
+            let Some((name, raw)) = queue.pop_front() else {
+                break;
+            };
+            APP_ICONS.with(|c| {
+                let mut cache = c.borrow_mut();
+                let key = (name, scale);
+                if cache.contains_key(&key) {
+                    return;
+                }
+                let drawn = super::icon_sheet::rasterize(
+                    renderer.as_ref(),
+                    std::slice::from_ref(&raw),
+                    APP_ICON_PX,
+                    scale,
+                );
+                if let Some(icon) = drawn.and_then(|d| d.into_iter().next()) {
+                    cache.insert(key, icon);
+                }
+            });
+        }
+        if queue.is_empty() {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+/// An app icon by theme name or file path. Theme icons start decoding on GTK's worker threads
+/// right away, so a batch looked up together loads in parallel.
+fn icon_paintable(name: &str, size: i32, scale: i32) -> Option<gdk::Paintable> {
+    if name.starts_with('/') {
+        let file = gtk4::gio::File::for_path(name);
+        return Some(gtk4::IconPaintable::for_file(&file, size, scale.max(1)).upcast());
+    }
+    let display = gdk::Display::default()?;
+    let paintable = gtk4::IconTheme::for_display(&display).lookup_icon(
+        name,
+        &[],
+        size,
+        scale.max(1),
+        gtk4::TextDirection::None,
+        gtk4::IconLookupFlags::PRELOAD,
+    );
+    Some(paintable.upcast())
+}
+
+/// Hides the overlay window and drops the input shields on the other monitors.
+fn hide_overlay_window(window: &gtk4::ApplicationWindow, shields: &RefCell<Vec<gtk4::Window>>) {
+    window.set_visible(false);
+    for shield in shields.borrow_mut().drain(..) {
+        shield.destroy();
+    }
 }
 
 #[cfg(test)]

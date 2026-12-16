@@ -3,6 +3,8 @@ use crate::system::spawn_shell_detached;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 pub struct DesktopApp {
@@ -65,9 +67,33 @@ fn application_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Parsed desktop files by path, with the modification time they were parsed at.
+type ParsedCache = HashMap<PathBuf, (SystemTime, Option<DesktopApp>)>;
+
+/// Opening the launcher only re-reads desktop files that changed since they were last parsed.
+static PARSED: Mutex<Option<ParsedCache>> = Mutex::new(None);
+
+/// [`parse_desktop_file`] through [`PARSED`].
+fn parsed_desktop_file(path: &Path, id: String, cache: &mut ParsedCache) -> Option<DesktopApp> {
+    // Follows symlinks (NixOS profiles), so a rebuilt package counts as changed.
+    let Ok(mtime) = fs::metadata(path).and_then(|m| m.modified()) else {
+        return parse_desktop_file(path, id);
+    };
+    if let Some((at, app)) = cache.get(path) {
+        if *at == mtime && app.as_ref().is_none_or(|a| a.id == id) {
+            return app.clone();
+        }
+    }
+    let app = parse_desktop_file(path, id);
+    cache.insert(path.to_path_buf(), (mtime, app.clone()));
+    app
+}
+
 pub fn discover_apps(launch_counts: &HashMap<String, u32>) -> Vec<DesktopApp> {
     let mut apps: Vec<DesktopApp> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut guard = PARSED.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
 
     for dir in application_dirs() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -85,11 +111,12 @@ pub fn discover_apps(launch_counts: &HashMap<String, u32>) -> Vec<DesktopApp> {
             if !seen_ids.insert(id.clone()) {
                 continue;
             }
-            if let Some(app) = parse_desktop_file(&path, id) {
+            if let Some(app) = parsed_desktop_file(&path, id, cache) {
                 apps.push(app);
             }
         }
     }
+    drop(guard);
 
     apps.sort_by(|a, b| {
         let ca = launch_counts.get(&a.id).copied().unwrap_or(0);

@@ -42,10 +42,10 @@ How it works, so you can answer "why doesn't it fire":
 
 ```yaml
 keybinds:
-  modules: { wifi: "W", bluetooth: "" }   # "" = no leader key
+  modules: { github: "G", bluetooth: "" }   # "" = no leader key
 ```
 
-Merged with the `o` › Keybinds page into `ModuleRegistry::key_overrides`; `key_of` resolves it. Keys are case-sensitive (`W` ≠ `w`).
+Merged with the `o` › Keybinds page into `ModuleRegistry::key_overrides`; `key_of` resolves it. Keys are case-sensitive (`G` ≠ `g`).
 
 ### B'. Built-in leader key for a new module
 

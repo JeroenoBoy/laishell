@@ -2,7 +2,10 @@ use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome, ModuleViewMode,
 };
 use crate::system::apps::discover_apps;
-use crate::system::hyprland::{active_workspace_id, focus_window, list_clients, HyprClient};
+use crate::system::hyprland::{
+    active_workspace_id, focus_window, list_clients, list_workspaces, move_workspace_to_monitor,
+    workspace_monitors, HyprClient,
+};
 use crate::ui::components::{bit, chip_item, format_facts, format_keys, hero_item, panel_item};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -12,6 +15,7 @@ const ICON_WINDOW: &str = "󱂬";
 /// Window finder: fuzzy-search every open Hyprland window and jump to it (`:fw <query>`).
 /// Windows are grouped per workspace (in workspace order, scratchpads last); the window you
 /// came from is selected when the finder opens, so `Enter` still switches back Alt-Tab style.
+/// `h`/`l` on a window move its whole workspace to the previous/next monitor (`:movews`).
 #[derive(Default)]
 pub struct WindowsModule {
     /// Address of the previously focused window, picked as the starting selection.
@@ -48,7 +52,7 @@ impl CommandModule for WindowsModule {
     }
 
     fn key(&self) -> char {
-        'g'
+        'w'
     }
 
     fn aliases(&self) -> Vec<&str> {
@@ -64,6 +68,7 @@ impl CommandModule for WindowsModule {
             ("j/k", "move"),
             ("/", "search"),
             ("Enter", "go to window"),
+            ("h/l", "move workspace"),
             ("r", "refresh"),
             ("Esc", "back"),
         ]
@@ -87,6 +92,16 @@ impl CommandModule for WindowsModule {
 
         group_by_workspace(&mut clients);
         let apps = AppLookup::new();
+        // Which monitor each workspace is on; only worth showing with more than one.
+        let multi_monitor = workspace_monitors().len() > 1;
+        let ws_monitor: HashMap<i32, String> = if multi_monitor {
+            list_workspaces()
+                .into_iter()
+                .map(|w| (w.id, w.monitor))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         clients
             .iter()
             .map(|c| {
@@ -94,7 +109,9 @@ impl CommandModule for WindowsModule {
                     .iter()
                     .filter(|o| o.workspace.id == c.workspace.id)
                     .count();
-                window_item(c, &apps).with_section(workspace_section(c, count, current_ws))
+                let monitor = ws_monitor.get(&c.workspace.id).map(String::as_str);
+                window_item(c, &apps, multi_monitor)
+                    .with_section(workspace_section(c, count, current_ws, monitor))
             })
             .collect()
     }
@@ -129,12 +146,108 @@ impl CommandModule for WindowsModule {
                     Err(e) => ModuleOutcome::Error(format!("Could not focus window: {e}")),
                 }
             }
+            ItemAction::Increment | ItemAction::Decrement => {
+                let Some(item) = item else {
+                    return ModuleOutcome::Stay(None);
+                };
+                let Some(ws) = item.meta.get("workspace") else {
+                    return ModuleOutcome::Error(
+                        "Scratchpads follow the focused monitor and can't be moved".into(),
+                    );
+                };
+                let forward = action == ItemAction::Increment;
+                move_workspace(ws, MoveTarget::Step { forward })
+            }
             _ => ModuleOutcome::Stay(None),
+        }
+    }
+
+    /// `:movews <monitor|next|prev> [workspace]` (arrives as `move …`): moves a workspace, the
+    /// focused one by default, to another monitor.
+    fn run_command(&self, args: &str, _ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        let mut words = args.split_whitespace();
+        if words.next() != Some("move") {
+            return ModuleOutcome::Error(format!("Unknown command: {args}"));
+        }
+        let Some(target) = words.next() else {
+            return ModuleOutcome::Error("Usage: :movews <monitor|next|prev> [workspace]".into());
+        };
+        let ws = words
+            .next()
+            .map(str::to_string)
+            .unwrap_or_else(|| active_workspace_id().to_string());
+        let target = match target.to_lowercase().as_str() {
+            "next" | "right" => MoveTarget::Step { forward: true },
+            "prev" | "previous" | "left" => MoveTarget::Step { forward: false },
+            _ => MoveTarget::Monitor(target.to_string()),
+        };
+        // A command is a one-shot action (often from a hotkey): close the overlay once it's
+        // done, but keep it open on errors so the message can be read.
+        match move_workspace(&ws, target) {
+            ModuleOutcome::Refresh(msg) | ModuleOutcome::Stay(msg) => ModuleOutcome::Close(msg),
+            other => other,
         }
     }
 }
 
-fn window_item(c: &HyprClient, apps: &AppLookup) -> ModuleItem {
+/// Where `:movews` and `h`/`l` send a workspace.
+enum MoveTarget {
+    /// The monitor right of (`forward`) or left of the workspace's own, wrapping around.
+    Step { forward: bool },
+    /// A monitor by connector name (case-insensitive).
+    Monitor(String),
+}
+
+/// Moves workspace `ws` (id or name) to `target` and reports where it went.
+fn move_workspace(ws: &str, target: MoveTarget) -> ModuleOutcome {
+    let monitors = workspace_monitors();
+    if monitors.len() < 2 {
+        return ModuleOutcome::Error("Only one monitor: nowhere to move the workspace".into());
+    }
+    let current = list_workspaces()
+        .into_iter()
+        .find(|w| w.id.to_string() == ws || w.name == ws)
+        .map(|w| w.monitor);
+    let dest = match target {
+        MoveTarget::Step { forward } => neighbour_monitor(&monitors, current.as_deref(), forward),
+        MoveTarget::Monitor(name) => monitors
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(&name))
+            .cloned(),
+    };
+    let Some(dest) = dest else {
+        return ModuleOutcome::Error(format!("No such monitor (have {})", monitors.join(", ")));
+    };
+    if current.as_deref() == Some(dest.as_str()) {
+        return ModuleOutcome::Stay(Some(format!("Workspace {ws} is already on {dest}")));
+    }
+    match move_workspace_to_monitor(ws, &dest) {
+        Ok(()) => ModuleOutcome::Refresh(Some(format!("Moved workspace {ws} to {dest}"))),
+        Err(e) => ModuleOutcome::Error(format!("Could not move workspace {ws}: {e}")),
+    }
+}
+
+/// The monitor after (or before) `current` in left-to-right order, wrapping around. A workspace
+/// on an unknown monitor goes to the first (or last) one.
+fn neighbour_monitor(monitors: &[String], current: Option<&str>, forward: bool) -> Option<String> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let n = monitors.len();
+    let idx = match current.and_then(|c| monitors.iter().position(|m| m == c)) {
+        Some(i) if forward => (i + 1) % n,
+        Some(i) => (i + n - 1) % n,
+        None if forward => 0,
+        None => n - 1,
+    };
+    Some(monitors[idx].clone())
+}
+
+fn is_scratchpad(c: &HyprClient) -> bool {
+    c.workspace.id < 0 || c.workspace.name.starts_with("special:")
+}
+
+fn window_item(c: &HyprClient, apps: &AppLookup, multi_monitor: bool) -> ModuleItem {
     let class = if c.class.is_empty() {
         &c.initial_class
     } else {
@@ -168,8 +281,18 @@ fn window_item(c: &HyprClient, apps: &AppLookup) -> ModuleItem {
             "{title} {app_name} {class} {} workspace {}",
             c.initial_class, c.workspace.name
         ))
-        .with_meta("address", c.address.clone())
-        .with_meta("keys", format_keys(&[("↵", "go to window")]));
+        .with_meta("address", c.address.clone());
+    let keys: &[(&str, &str)] = if is_scratchpad(c) {
+        &[("↵", "go to window")]
+    } else {
+        item = item.with_meta("workspace", c.workspace.id.to_string());
+        if multi_monitor {
+            &[("↵", "go to window"), ("h/l", "move workspace")]
+        } else {
+            &[("↵", "go to window")]
+        }
+    };
+    item = item.with_meta("keys", format_keys(keys));
     if c.focus_history_id == 0 {
         item = item.with_badge("Current", BadgeStyle::Normal);
     }
@@ -182,7 +305,7 @@ fn window_header(clients: &[HyprClient], current_ws: i32) -> Vec<ModuleItem> {
     let mut workspaces: Vec<i32> = Vec::new();
     let mut scratchpads = 0usize;
     for c in clients {
-        if c.workspace.id < 0 || c.workspace.name.starts_with("special:") {
+        if is_scratchpad(c) {
             scratchpads += 1;
         } else if !workspaces.contains(&c.workspace.id) {
             workspaces.push(c.workspace.id);
@@ -291,7 +414,7 @@ fn previous_window(clients: &[HyprClient]) -> Option<String> {
 /// most recently used window first within each workspace.
 fn group_by_workspace(clients: &mut [HyprClient]) {
     clients.sort_by_key(|c| {
-        let special = c.workspace.id < 0 || c.workspace.name.starts_with("special:");
+        let special = is_scratchpad(c);
         let recency = if c.focus_history_id < 0 {
             i32::MAX
         } else {
@@ -306,13 +429,22 @@ fn group_by_workspace(clients: &mut [HyprClient]) {
     });
 }
 
-/// Heading for a workspace group: `Workspace 2 · 3 windows · current`.
-fn workspace_section(c: &HyprClient, count: usize, current_ws: i32) -> String {
+/// Heading for a workspace group: `Workspace 2 · 3 windows · DP-1 · current` (the monitor only
+/// when there is more than one).
+fn workspace_section(
+    c: &HyprClient,
+    count: usize,
+    current_ws: i32,
+    monitor: Option<&str>,
+) -> String {
     let mut label = workspace_label(c);
     label.push_str(&format!(
         " · {count} window{}",
         if count == 1 { "" } else { "s" }
     ));
+    if let Some(m) = monitor.filter(|m| !m.is_empty()) {
+        label.push_str(&format!(" · {m}"));
+    }
     if c.workspace.id == current_ws {
         label.push_str(" · current");
     }
@@ -450,13 +582,53 @@ mod tests {
         let order: Vec<&str> = list.iter().map(|c| c.address.as_str()).collect();
         assert_eq!(order, vec!["c", "e", "a", "d", "b"]);
         assert_eq!(
-            workspace_section(&list[2], 2, 3),
+            workspace_section(&list[2], 2, 3, None),
             "Workspace 3 · 2 windows · current"
         );
         assert_eq!(
-            workspace_section(&list[4], 1, 3),
+            workspace_section(&list[2], 2, 3, Some("DP-2")),
+            "Workspace 3 · 2 windows · DP-2 · current"
+        );
+        assert_eq!(
+            workspace_section(&list[4], 1, 3, None),
             "Scratchpad magic · 1 window"
         );
+    }
+
+    #[test]
+    fn neighbour_monitor_wraps_both_ways() {
+        let mons: Vec<String> = ["eDP-1", "DP-1", "DP-2"].map(String::from).to_vec();
+        assert_eq!(
+            neighbour_monitor(&mons, Some("eDP-1"), true).as_deref(),
+            Some("DP-1")
+        );
+        assert_eq!(
+            neighbour_monitor(&mons, Some("DP-2"), true).as_deref(),
+            Some("eDP-1")
+        );
+        assert_eq!(
+            neighbour_monitor(&mons, Some("eDP-1"), false).as_deref(),
+            Some("DP-2")
+        );
+        assert_eq!(
+            neighbour_monitor(&mons, None, false).as_deref(),
+            Some("DP-2")
+        );
+        assert_eq!(neighbour_monitor(&[], Some("DP-1"), true), None);
+    }
+
+    #[test]
+    fn only_regular_workspaces_are_movable() {
+        let apps = AppLookup {
+            by_key: HashMap::new(),
+            apps: Vec::new(),
+        };
+        let normal = window_item(&client("a", 3, "3", 0), &apps, true);
+        assert_eq!(normal.meta.get("workspace").map(String::as_str), Some("3"));
+        assert!(normal.meta["keys"].contains("move workspace"));
+        let scratch = window_item(&client("b", -98, "special:magic", 1), &apps, true);
+        assert!(!scratch.meta.contains_key("workspace"));
+        assert!(!scratch.meta["keys"].contains("move workspace"));
     }
 
     fn role(item: &ModuleItem) -> Option<&str> {

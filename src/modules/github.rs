@@ -1,4 +1,4 @@
-//! `h` — GitHub (`:gh`): your open pull requests and issues through the `gh` CLI, in two tabs
+//! `g` — GitHub (`:gh`): your open pull requests and issues through the `gh` CLI, in two tabs
 //! (`Tab` switches). **Pull requests**: review requests first, then your own, then those of the
 //! repositories in `github.repos`. **Issues**: assigned to you, opened by you, then the repos.
 //!
@@ -1223,7 +1223,7 @@ impl CommandModule for GithubModule {
     }
 
     fn key(&self) -> char {
-        'h'
+        'g'
     }
 
     fn aliases(&self) -> Vec<&str> {

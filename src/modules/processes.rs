@@ -1,4 +1,4 @@
-//! `j` — Process manager (`:kill <name|pid>`), in three tabs (`Tab` switches):
+//! `p` — Process manager (`:kill <name|pid>`), in three tabs (`Tab` switches):
 //! - **Apps**: processes grouped by the application they belong to (a terminal and everything
 //!   started in it, a browser and its content processes…), with their total CPU and memory.
 //!   `Enter` lists the group's processes, `d` ends the whole app.
@@ -1092,7 +1092,7 @@ impl CommandModule for ProcessesModule {
     }
 
     fn key(&self) -> char {
-        'j'
+        'p'
     }
 
     fn aliases(&self) -> Vec<&str> {

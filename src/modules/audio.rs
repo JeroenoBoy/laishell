@@ -1,4 +1,4 @@
-//! `s` — Audio & devices: a status hero (default output, volume, microphone, streams), mute and
+//! `v` — Audio & devices: a status hero (default output, volume, microphone, streams), mute and
 //! refresh chips, and drill-down pages for output devices, input devices and hardware profiles.
 //! `h/l` change a device's volume (or skip tracks on a media player), `t` / `Space` mutes.
 
@@ -84,7 +84,7 @@ impl CommandModule for AudioModule {
     }
 
     fn key(&self) -> char {
-        's'
+        'v'
     }
 
     fn aliases(&self) -> Vec<&str> {

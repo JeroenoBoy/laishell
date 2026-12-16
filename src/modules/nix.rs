@@ -1,4 +1,4 @@
-//! `n` — Nix search (`:nix <query>`): nixpkgs packages, NixOS options and flakes from
+//! `N` — Nix search (`:nix <query>`): nixpkgs packages, NixOS options and flakes from
 //! search.nixos.org. One search fills three tabs (`Tab` switches); `Enter` opens a result with
 //! everything known about it plus actions: copy the attribute or option, `nix run` / `nix shell`
 //! in a terminal, open the source, the homepage or the search.nixos.org page.
@@ -1270,7 +1270,7 @@ impl CommandModule for NixModule {
     }
 
     fn key(&self) -> char {
-        'n'
+        'N'
     }
 
     fn aliases(&self) -> Vec<&str> {

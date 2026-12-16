@@ -16,8 +16,8 @@
 //! once. `d` on a menu row, or the reset row at the bottom of a page, forgets one group's changes.
 
 use crate::config::{
-    BarConfig, BarLayer, BarPosition, IdleConfig, KeybindsConfig, SettingsGroup, SettingsState,
-    ShortcutConfig, VimConfig,
+    AnimationSpeed, BarConfig, BarLayer, BarPosition, IdleConfig, KeybindsConfig, OpenAnimation,
+    SettingsGroup, SettingsState, ShortcutConfig, SwitchAnimation, VimConfig,
 };
 use crate::modules::lock::{duration as lock_duration, LockModule};
 use crate::modules::{
@@ -389,6 +389,28 @@ fn step<T: PartialOrd + Copy>(list: &[T], current: T, forward: bool, wrap: bool)
     }
 }
 
+/// Next / previous entry of a fixed list of choices; wraps when `wrap`.
+fn cycle<T: PartialEq + Copy>(list: &[T], current: T, forward: bool, wrap: bool) -> T {
+    let n = list.len();
+    let i = list.iter().position(|v| *v == current).unwrap_or(0);
+    let next = if forward {
+        if i + 1 < n {
+            i + 1
+        } else if wrap {
+            0
+        } else {
+            i
+        }
+    } else if i > 0 {
+        i - 1
+    } else if wrap {
+        n - 1
+    } else {
+        0
+    };
+    list[next]
+}
+
 fn px(v: i32) -> String {
     format!("{v} px")
 }
@@ -491,7 +513,7 @@ impl SettingsModule {
                     ),
                 ),
                 SettingsView::Overlay => (
-                    "Line numbers and content width, in every module",
+                    "Line numbers, content width and animations, in every module",
                     "󰩨".to_string(),
                     overlay_width_label(vim.overlay_width),
                 ),
@@ -705,6 +727,31 @@ impl SettingsModule {
             "󰩨",
             overlay_width_label(vim.overlay_width),
             ov,
+        ));
+        let motion = "Motion";
+        items.push(value_item(
+            "open-animation",
+            "Open animation",
+            "How the overlay appears and goes away",
+            "󰁌",
+            vim.open_animation.label().to_string(),
+            motion,
+        ));
+        items.push(value_item(
+            "switch-animation",
+            "Switch animation",
+            "How the view changes between modules, pages and tabs",
+            "󰓡",
+            vim.switch_animation.label().to_string(),
+            motion,
+        ));
+        items.push(value_item(
+            "animation-speed",
+            "Animation speed",
+            "How long both animations take",
+            "󰓅",
+            vim.animation_speed.label().to_string(),
+            motion,
         ));
     }
 
@@ -1857,6 +1904,21 @@ impl CommandModule for SettingsModule {
                         "Closing the lid does the system default again"
                     }
                     .to_string()
+                }
+                "open-animation" => {
+                    let v = cycle(&OpenAnimation::ALL, vim.open_animation, forward, wrap);
+                    s.overlay.open_animation = Some(v);
+                    format!("Open animation → {}", v.label())
+                }
+                "switch-animation" => {
+                    let v = cycle(&SwitchAnimation::ALL, vim.switch_animation, forward, wrap);
+                    s.overlay.switch_animation = Some(v);
+                    format!("Switch animation → {}", v.label())
+                }
+                "animation-speed" => {
+                    let v = cycle(&AnimationSpeed::ALL, vim.animation_speed, forward, wrap);
+                    s.overlay.animation_speed = Some(v);
+                    format!("Animation speed → {}", v.label())
                 }
                 "overlay-width" => {
                     let v = step(OVERLAY_WIDTHS, vim.overlay_width.max(0), forward, wrap);

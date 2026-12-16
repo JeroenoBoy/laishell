@@ -25,6 +25,13 @@ vim:
   relative_numbers: true # Vim-style hybrid line numbers in list menus (for 5j / 12G)
   # Width of the centered content column inside the full-screen overlay (0 = automatic)
   overlay_width: 0
+  # Overlay animations (also under `o` › Overlay › Motion):
+  #   open_animation:   none | fade | rise | zoom | drop | focus   (how the overlay appears and closes)
+  #   switch_animation: none | fade | slide | lift | zoom | blur   (between modules, pages and tabs)
+  #   animation_speed:  fast | normal | relaxed
+  open_animation: zoom
+  switch_animation: slide
+  animation_speed: normal
 
 bar:
   enabled: true
@@ -213,7 +220,7 @@ monitor:
 
 # Leader keys and shortcuts (also editable under `o` › Keybinds; changes there go to overrides.yaml)
 keybinds:
-  modules: {}               # e.g. { wifi: "W", bluetooth: "" }  ("" = no leader key)
+  modules: {}               # e.g. { github: "G", bluetooth: "" }  ("" = no leader key)
   shortcuts: []
   # shortcuts:
   #   - name: "Half volume"

@@ -1,4 +1,4 @@
-//! `S` — Screenshot: freezes every screen, then you drag a region or click a window or a
+//! `s` — Screenshot: freezes every screen, then you drag a region or click a window or a
 //! screen (`r` / `w` / `s` switch, `a` takes all screens, `Esc` cancels). The pick is copied
 //! to the clipboard and saved as a PNG. This module is an action: it has no page of its own.
 
@@ -25,7 +25,7 @@ impl CommandModule for ScreenshotModule {
     }
 
     fn key(&self) -> char {
-        'S'
+        's'
     }
 
     fn aliases(&self) -> Vec<&str> {

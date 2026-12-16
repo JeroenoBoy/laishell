@@ -1,4 +1,4 @@
-//! `y` — Hyprland: switch between Hyprland config profiles on the fly (`Enter`), edit (`l`) or
+//! `h` — Hyprland: switch between Hyprland config profiles on the fly (`Enter`), edit (`l`) or
 //! delete (`d`) them, create one (`n`), reload Hyprland (`r`), and choose whether Hyprland's
 //! borders, group bars and shadows follow the laishell theme.
 //!
@@ -14,7 +14,7 @@ use crate::system::spawn_detached;
 use crate::ui::components::{chip_item, format_facts, format_keys, hero_item, switch_item};
 use std::sync::Mutex;
 
-const ICON_HYPR: &str = "";
+const ICON_HYPR: &str = "\u{f359}"; // nf-linux-hyprland
 const ICON_PROFILE: &str = "󰒓";
 const ICON_DEFAULT: &str = "󰋜";
 const ICON_NEW: &str = "󰐕";
@@ -291,7 +291,7 @@ impl CommandModule for HyprlandModule {
     }
 
     fn key(&self) -> char {
-        'y'
+        'h'
     }
 
     fn aliases(&self) -> Vec<&str> {

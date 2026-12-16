@@ -641,9 +641,9 @@ mod tests {
     #[test]
     fn keybinds_rebind_and_unbind_modules() {
         let mut reg = ModuleRegistry::from_config(&Config::default());
-        assert_eq!(reg.by_key('w').map(|m| m.id()), Some("wifi"));
+        assert_eq!(reg.by_key('n').map(|m| m.id()), Some("wifi"));
         let mut modules = BTreeMap::new();
-        modules.insert("wifi".to_string(), "W".to_string());
+        modules.insert("wifi".to_string(), "Y".to_string());
         modules.insert("bluetooth".to_string(), String::new());
         reg.set_keybinds(&KeybindsConfig {
             modules,
@@ -654,8 +654,8 @@ mod tests {
                 global: String::new(),
             }],
         });
-        assert!(reg.by_key('w').is_none());
-        assert_eq!(reg.by_key('W').map(|m| m.id()), Some("wifi"));
+        assert!(reg.by_key('n').is_none());
+        assert_eq!(reg.by_key('Y').map(|m| m.id()), Some("wifi"));
         assert!(reg.by_key('b').is_none());
         assert_eq!(
             reg.shortcut_by_key('z').map(|s| s.command.as_str()),
@@ -663,7 +663,7 @@ mod tests {
         );
         assert!(module_catalog()
             .iter()
-            .any(|m| m.id == "wifi" && m.default_key == 'w'));
+            .any(|m| m.id == "wifi" && m.default_key == 'n'));
     }
 
     #[test]
@@ -697,6 +697,14 @@ mod tests {
                     m.id()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn every_built_in_module_has_an_icon() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        for m in reg.all() {
+            assert!(!m.icon().trim().is_empty(), "module {} has no icon", m.id());
         }
     }
 

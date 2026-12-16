@@ -259,6 +259,31 @@ pub fn switch_workspace(id: i32) -> Result<(), String> {
     lua_then_legacy(&["eval", &lua], &["dispatch", "workspace", &id])
 }
 
+/// Moves workspace `workspace` (an id or name) and its windows to monitor `monitor`
+/// (a connector name such as `DP-2`).
+pub fn move_workspace_to_monitor(workspace: &str, monitor: &str) -> Result<(), String> {
+    let lua = format!(
+        "hl.dispatch(hl.dsp.workspace.move({{ workspace = {}, monitor = {} }}))",
+        lua_str(workspace),
+        lua_str(monitor)
+    );
+    lua_then_legacy(
+        &["eval", &lua],
+        &["dispatch", "moveworkspacetomonitor", workspace, monitor],
+    )
+}
+
+/// Connector names of the monitors a workspace can live on (enabled, not mirroring another),
+/// left to right.
+pub fn workspace_monitors() -> Vec<String> {
+    let mut monitors: Vec<HyprMonitor> = list_monitors()
+        .into_iter()
+        .filter(|m| !m.disabled && !m.is_mirror())
+        .collect();
+    monitors.sort_by_key(|m| (m.x, m.y, m.id));
+    monitors.into_iter().map(|m| m.name).collect()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct HyprClientWorkspace {
     #[serde(default)]

@@ -488,3 +488,37 @@ mod tests {
         assert_eq!(sorted, (0..50).collect::<Vec<_>>());
     }
 }
+
+/// Deletes a wallpaper's files from disk (its image and/or video). A pack folder left empty
+/// afterwards (`<pack>/<name>/`) is removed too. Clears the saved active wallpaper if it was
+/// this one, so nothing tries to reapply a file that's gone.
+pub fn delete_wallpaper(
+    entry: &WallpaperEntry,
+    state: &mut RuntimeState,
+) -> Result<String, String> {
+    let files: Vec<&PathBuf> = entry.static_path.iter().chain(&entry.video_path).collect();
+    if files.is_empty() {
+        return Err(format!("{} has no files to delete", entry.name));
+    }
+    for file in &files {
+        fs::remove_file(file).map_err(|e| format!("Couldn't delete {}: {e}", file.display()))?;
+    }
+    // Pack folders hold one wallpaper each; drop the folder once it's empty.
+    if let Some(dir) = files[0].parent() {
+        let is_pack = files.iter().all(|f| {
+            f.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_lowercase)
+                .as_deref()
+                == Some("wallpaper")
+        });
+        if is_pack {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    if state.active_wallpaper.as_deref() == Some(entry.id.as_str()) {
+        state.active_wallpaper = None;
+        let _ = state.save();
+    }
+    Ok(format!("Deleted {}", entry.name))
+}

@@ -1486,6 +1486,10 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             module: "hyprland".to_string(),
             args: arg.to_string(),
         },
+        "movews" | "wsmove" | "mvws" => ExCommand::ModuleCommand {
+            module: "windows".to_string(),
+            args: format!("move {arg}").trim().to_string(),
+        },
         "fw" | "windows" | "window" | "win" if !arg.is_empty() => {
             ExCommand::FindWindow(arg.to_string())
         }
@@ -1647,6 +1651,12 @@ const SETTING_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "󰏌",
     ),
     (
+        "movews ",
+        ":movews <monitor|next|prev> [workspace]",
+        "Move a workspace (the focused one by default) to another monitor",
+        "󰍺",
+    ),
+    (
         "dnd",
         ":dnd [on|off]",
         "Toggle do not disturb (notification pop-ups)",
@@ -1728,6 +1738,7 @@ fn command_module(insert: &str) -> Option<&'static str> {
         "timer" | "sw" => "clock",
         "nix" => "nix",
         "dnd" | "notify" => "notifications",
+        "movews" => "windows",
         "kill" => "processes",
         "gh" => "github",
         "docker" | "compose" => "containers",
@@ -1897,7 +1908,7 @@ pub fn ex_command_completions(
         .enumerate()
         .filter_map(|(idx, c)| {
             let cmd_name = c.insert_text.trim().to_lowercase();
-            // Check exact single-letter key shortcut for modules (e.g. `:b` -> bluetooth, `:w` -> wifi)
+            // Check exact single-letter key shortcut for modules (e.g. `:b` -> bluetooth, `:n` -> wifi)
             if lower.chars().count() == 1 {
                 let ch = lower.chars().next().unwrap();
                 if c.category == "Module"
@@ -1910,9 +1921,6 @@ pub fn ex_command_completions(
                 }
                 if ch == 'q' && cmd_name == "quit" {
                     return Some((500, idx, c));
-                }
-                if ch == 'v' && cmd_name == "audio" {
-                    return Some((450, idx, c));
                 }
             }
             if cmd_name == lower {
@@ -2204,6 +2212,25 @@ fn complete_arguments(
                     });
                 }
             });
+        }
+        "movews" | "wsmove" | "mvws" => {
+            let mut push = |val: &str, desc: String| {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc,
+                    icon: "󰍺".to_string(),
+                    category: "Windows".to_string(),
+                });
+            };
+            push(
+                "next",
+                "Move the focused workspace one monitor right".into(),
+            );
+            push("prev", "Move the focused workspace one monitor left".into());
+            for m in crate::system::hyprland::workspace_monitors() {
+                push(&m, format!("Move the focused workspace to {m}"));
+            }
         }
         "hyprland" | "hypr" | "profile" => {
             let mut push = |val: &str, desc: String, icon: &str| {
@@ -2635,7 +2662,7 @@ mod tests {
             parse_ex_command(":fw fire fox", &reg),
             ExCommand::FindWindow("fire fox".to_string())
         );
-        for bare in [":fw", ":windows", ":g"] {
+        for bare in [":fw", ":windows", ":w"] {
             assert_eq!(
                 parse_ex_command(bare, &reg),
                 ExCommand::OpenModule("windows".to_string()),
@@ -2645,6 +2672,27 @@ mod tests {
         let comps = ex_command_completions("fw kitty", &reg, &[]);
         assert_eq!(comps.len(), 1);
         assert_eq!(comps[0].insert_text, "fw kitty");
+    }
+
+    #[test]
+    fn movews_routes_to_the_window_finder() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(
+            parse_ex_command(":movews DP-2", &reg),
+            ExCommand::ModuleCommand {
+                module: "windows".to_string(),
+                args: "move DP-2".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_ex_command(":movews next 3", &reg),
+            ExCommand::ModuleCommand {
+                module: "windows".to_string(),
+                args: "move next 3".to_string(),
+            }
+        );
+        let comps = ex_command_completions("movews ", &reg, &[]);
+        assert!(comps.iter().any(|c| c.insert_text == "movews next"));
     }
 
     #[test]
@@ -2669,9 +2717,16 @@ mod tests {
         let mut state = VimState::default();
 
         assert_eq!(
-            state.handle_key(KeyInput::Char('w'), &reg, &[]),
+            state.handle_key(KeyInput::Char('n'), &reg, &[]),
             VimEffect::OpenModule {
                 id: "wifi".to_string(),
+                start_filter: false,
+            }
+        );
+        assert_eq!(
+            state.handle_key(KeyInput::Char('w'), &reg, &[]),
+            VimEffect::OpenModule {
+                id: "windows".to_string(),
                 start_filter: false,
             }
         );
@@ -2877,7 +2932,7 @@ mod tests {
             ExCommand::OpenModule("bluetooth".to_string())
         );
         assert_eq!(
-            parse_ex_command(":w", &reg),
+            parse_ex_command(":n", &reg),
             ExCommand::OpenModule("wifi".to_string())
         );
         assert_eq!(
@@ -3173,7 +3228,7 @@ mod tests {
             ExCommand::OpenModule("hyprland".into())
         );
         assert_eq!(
-            parse_ex_command("y", &reg),
+            parse_ex_command("h", &reg),
             ExCommand::OpenModule("hyprland".into())
         );
     }

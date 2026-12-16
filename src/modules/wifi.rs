@@ -1520,7 +1520,7 @@ impl CommandModule for WifiModule {
     }
 
     fn key(&self) -> char {
-        'w'
+        'n'
     }
 
     fn aliases(&self) -> Vec<&str> {

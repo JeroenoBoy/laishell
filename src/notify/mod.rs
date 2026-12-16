@@ -551,6 +551,12 @@ impl NotificationDaemon {
         chip.set_valign(gtk4::Align::Center);
         let app_icon = icon_widget(n.icon_name().as_deref(), &n.app_icon, 16);
         app_icon.add_css_class("notif-app-icon");
+        // The chip is wider than the icon (min-width); centre the icon in it
+        // instead of letting the box pack it at the start.
+        app_icon.set_hexpand(true);
+        app_icon.set_vexpand(true);
+        app_icon.set_halign(gtk4::Align::Center);
+        app_icon.set_valign(gtk4::Align::Center);
         chip.append(&app_icon);
         header.append(&chip);
         let app = gtk4::Label::new(Some(&n.app_label()));
@@ -558,6 +564,9 @@ impl NotificationDaemon {
         app.set_xalign(0.0);
         app.set_hexpand(true);
         app.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        // Labels report their full text as natural width; cap it so long text ellipsizes
+        // or wraps inside the fixed card width instead of stretching the pop-up.
+        app.set_max_width_chars(1);
         header.append(&app);
         let time = gtk4::Label::new(Some(&n.time.format("%H:%M").to_string()));
         time.add_css_class("notif-time");
@@ -591,6 +600,7 @@ impl NotificationDaemon {
         summary.set_wrap(true);
         summary.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         summary.set_lines(2);
+        summary.set_max_width_chars(1);
         summary.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         text.append(&summary);
         if !n.body.trim().is_empty() {
@@ -606,6 +616,7 @@ impl NotificationDaemon {
             body.set_wrap(true);
             body.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
             body.set_lines(4);
+            body.set_max_width_chars(1);
             body.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             text.append(&body);
         }
@@ -620,6 +631,11 @@ impl NotificationDaemon {
             for (key, label) in buttons.into_iter().take(4) {
                 let b = gtk4::Button::with_label(&label);
                 b.add_css_class("notif-action");
+                b.set_tooltip_text(Some(&label));
+                if let Some(l) = b.child().and_downcast::<gtk4::Label>() {
+                    l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    l.set_max_width_chars(1);
+                }
                 let id = n.id;
                 b.connect_clicked(move |_| store::invoke(id, &key));
                 row.append(&b);

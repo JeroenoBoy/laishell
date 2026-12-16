@@ -1,4 +1,4 @@
-//! `p` — Wallpapers: your collection as a grid of previews (`Enter` applies, `t` switches
+//! `W` — Wallpapers: your collection as a grid of previews (`Enter` applies, `t` switches
 //! static / animated playback), plus an online search on wallhaven.cc (`:wh <query>`): results
 //! come in as a grid too, `Enter` downloads one into the wallpaper folder and applies it,
 //! `Space` opens its page in the browser.
@@ -54,6 +54,9 @@ const ICON_SHUFFLE: &str = "󰒝";
 const ICON_SEARCH: &str = "󰍉";
 const ICON_MODE: &str = "󰕧";
 const ICON_RAPID: &str = "󰉁";
+
+/// `confirm` action id prefix for deleting a wallpaper (followed by its id).
+const CTX_DELETE: &str = "delete:";
 
 impl WallpaperModule {
     pub fn new() -> Self {
@@ -319,7 +322,7 @@ impl CommandModule for WallpaperModule {
     }
 
     fn key(&self) -> char {
-        'p'
+        'W'
     }
 
     fn aliases(&self) -> Vec<&str> {
@@ -380,6 +383,7 @@ impl CommandModule for WallpaperModule {
                 ("f", "rapid fire"),
                 ("a/t", "playback mode"),
                 ("w", "wallhaven"),
+                ("d", "delete"),
                 ("/", "filter"),
                 ("r", "rescan"),
             ]
@@ -448,6 +452,16 @@ impl CommandModule for WallpaperModule {
                 ModuleOutcome::Refresh(Some("Rescanned wallpaper directories".to_string()))
             }
             ItemAction::Toggle => cycle_mode_and_reapply(ctx),
+            ItemAction::Delete => {
+                let Some((item, wp_id)) = item.and_then(|i| i.meta.get("wp_id").map(|id| (i, id)))
+                else {
+                    return ModuleOutcome::Stay(None);
+                };
+                ModuleOutcome::Confirm {
+                    prompt: format!("Delete \"{}\" from disk?", item.title),
+                    action_id: format!("{CTX_DELETE}{wp_id}"),
+                }
+            }
             ItemAction::Select => {
                 let Some(item) = item else {
                     return ModuleOutcome::Stay(None);
@@ -483,6 +497,20 @@ impl CommandModule for WallpaperModule {
                 }
             }
             _ => ModuleOutcome::Stay(None),
+        }
+    }
+
+    fn confirm(&self, action_id: &str, ctx: &mut ModuleContext<'_>) -> ModuleOutcome {
+        let Some(wp_id) = action_id.strip_prefix(CTX_DELETE) else {
+            return ModuleOutcome::Stay(None);
+        };
+        let all = wallpaper::discover_wallpapers(&ctx.config.wallpaper);
+        let Some(entry) = all.into_iter().find(|w| w.id == wp_id) else {
+            return ModuleOutcome::Error("Wallpaper no longer exists on disk".to_string());
+        };
+        match wallpaper::delete_wallpaper(&entry, ctx.state) {
+            Ok(msg) => ModuleOutcome::Refresh(Some(msg)),
+            Err(e) => ModuleOutcome::Error(e),
         }
     }
 

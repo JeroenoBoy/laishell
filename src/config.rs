@@ -109,6 +109,12 @@ pub struct VimConfig {
     /// Width of the centered content column inside the full-screen overlay (clamped to the screen).
     /// The same for every view; `0` (default) = 1120px.
     pub overlay_width: i32,
+    /// How the overlay appears and disappears.
+    pub open_animation: OpenAnimation,
+    /// How the content changes when switching modules, pages or tabs.
+    pub switch_animation: SwitchAnimation,
+    /// Speed of the open and switch animations.
+    pub animation_speed: AnimationSpeed,
     /// Directories indexed by the file finder (`~` allowed). Empty means your home directory.
     pub file_roots: Vec<String>,
 }
@@ -125,7 +131,121 @@ impl Default for VimConfig {
             leader_columns: 3,
             relative_numbers: true,
             overlay_width: 0,
+            open_animation: OpenAnimation::default(),
+            switch_animation: SwitchAnimation::default(),
+            animation_speed: AnimationSpeed::default(),
             file_roots: Vec::new(),
+        }
+    }
+}
+
+/// Overlay open / close animation (`vim.open_animation`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenAnimation {
+    None,
+    /// The overlay fades in.
+    Fade,
+    /// Top bar, content and statusline glide up one after another.
+    Rise,
+    /// The content grows out of the centre.
+    #[default]
+    Zoom,
+    /// The content falls in from above and settles with a small bounce.
+    Drop,
+    /// The content comes into focus out of a blur.
+    Focus,
+}
+
+impl OpenAnimation {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Fade,
+        Self::Rise,
+        Self::Zoom,
+        Self::Drop,
+        Self::Focus,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Fade => "Fade",
+            Self::Rise => "Rise",
+            Self::Zoom => "Zoom",
+            Self::Drop => "Drop",
+            Self::Focus => "Focus",
+        }
+    }
+}
+
+/// Animation between modules, pages and tabs (`vim.switch_animation`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchAnimation {
+    None,
+    /// Cross-fade.
+    Fade,
+    /// Sideways: a deeper page comes in from the right, going back from the left.
+    #[default]
+    Slide,
+    /// Rises in going deeper, sinks in going back.
+    Lift,
+    /// Zooms in going deeper, out going back.
+    Zoom,
+    /// Sharpens out of a blur.
+    Blur,
+}
+
+impl SwitchAnimation {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Fade,
+        Self::Slide,
+        Self::Lift,
+        Self::Zoom,
+        Self::Blur,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Fade => "Fade",
+            Self::Slide => "Slide",
+            Self::Lift => "Lift",
+            Self::Zoom => "Zoom",
+            Self::Blur => "Blur",
+        }
+    }
+}
+
+/// Speed of the overlay animations (`vim.animation_speed`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnimationSpeed {
+    Fast,
+    #[default]
+    Normal,
+    Relaxed,
+}
+
+impl AnimationSpeed {
+    pub const ALL: [Self; 3] = [Self::Fast, Self::Normal, Self::Relaxed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Normal => "Normal",
+            Self::Relaxed => "Relaxed",
+        }
+    }
+
+    /// Multiplier for the base durations.
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::Fast => 0.6,
+            Self::Normal => 1.0,
+            Self::Relaxed => 1.6,
         }
     }
 }
@@ -1017,7 +1137,7 @@ impl Default for MonitorConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeybindsConfig {
-    /// Leader key per module id, replacing the built-in one (`wifi: "W"`). `""` = no key.
+    /// Leader key per module id, replacing the built-in one (`github: "G"`). `""` = no key.
     pub modules: BTreeMap<String, String>,
     /// Commands bound to a leader key and/or a global Hyprland hotkey.
     pub shortcuts: Vec<ShortcutConfig>,
@@ -1300,6 +1420,12 @@ pub struct OverlaySettings {
     pub width: Option<i32>,
     /// `vim.leader_columns`.
     pub leader_columns: Option<u32>,
+    /// `vim.open_animation`.
+    pub open_animation: Option<OpenAnimation>,
+    /// `vim.switch_animation`.
+    pub switch_animation: Option<SwitchAnimation>,
+    /// `vim.animation_speed`.
+    pub animation_speed: Option<AnimationSpeed>,
 }
 
 /// App launcher module (`apps`).
@@ -1551,6 +1677,9 @@ impl Config {
         vim.leader_columns = ov.leader_columns.unwrap_or(vim.leader_columns);
         vim.relative_numbers = ov.relative_numbers.unwrap_or(vim.relative_numbers);
         vim.overlay_width = ov.width.unwrap_or(vim.overlay_width);
+        vim.open_animation = ov.open_animation.unwrap_or(vim.open_animation);
+        vim.switch_animation = ov.switch_animation.unwrap_or(vim.switch_animation);
+        vim.animation_speed = ov.animation_speed.unwrap_or(vim.animation_speed);
         vim
     }
 
