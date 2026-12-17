@@ -10,14 +10,14 @@
 //! - **Modules**: one page per module with settings
 //!   - **Applications**: launcher grid/list and columns
 //!   - **Lock & idle**: auto lock, screen off, suspend, keep awake, lockscreen look
-//!   - **Power**: keep running with the lid closed
+//!   - **Power**: power mode, shell adaptation, keep running with the lid closed
 //!
 //! Changes are saved per group in the overrides file (they win over config.yaml) and apply at
 //! once. `d` on a menu row, or the reset row at the bottom of a page, forgets one group's changes.
 
 use crate::config::{
     AnimationSpeed, BarConfig, BarLayer, BarPosition, IdleConfig, KeybindsConfig, OpenAnimation,
-    SettingsGroup, SettingsState, ShortcutConfig, SwitchAnimation, VimConfig,
+    PowerConfig, SettingsGroup, SettingsState, ShortcutConfig, SwitchAnimation, VimConfig,
 };
 use crate::modules::lock::{duration as lock_duration, LockModule};
 use crate::modules::{
@@ -25,6 +25,7 @@ use crate::modules::{
     ModuleOutcome,
 };
 use crate::system::keybinds::{self, Combo};
+use crate::system::power;
 use crate::ui::components::{
     back_item, bit, chip_item, format_facts, format_keys, hero_item, switch_item, value_item,
 };
@@ -181,6 +182,7 @@ const WIDGETS: &[(&str, &str, &str)] = &[
     ("active_window", "Active window title", "󰖯"),
     ("clock", "Clock", "󰥔"),
     ("battery", "Battery", "󰁹"),
+    ("power_mode", "Power mode", "󰾅"),
     ("cpu", "CPU usage", "󰻠"),
     ("memory", "Memory", "󰍛"),
     ("storage", "Disk usage", "󰋊"),
@@ -330,6 +332,7 @@ fn canonical(name: &str, bar: &BarConfig) -> String {
         "ram" => "memory",
         "disk" => "storage",
         "temperature" => "temp",
+        "power_profile" | "power" => "power_mode",
         "display" => "brightness",
         "refresh" | "hz" => "refresh_rate",
         "wifi" => "network",
@@ -457,11 +460,12 @@ impl SettingsModule {
         }
     }
 
-    fn current(ctx: &ModuleContext<'_>) -> (BarConfig, VimConfig, IdleConfig) {
+    fn current(ctx: &ModuleContext<'_>) -> (BarConfig, VimConfig, IdleConfig, PowerConfig) {
         (
             ctx.config.effective_bar(ctx.state),
             ctx.config.effective_vim(ctx.state),
             ctx.config.effective_idle(ctx.state),
+            ctx.config.effective_power(ctx.state),
         )
     }
 
@@ -543,14 +547,15 @@ impl SettingsModule {
                     },
                 ),
                 SettingsView::Power => (
-                    "What closing the lid does",
+                    "Power mode, shell power saving and lid close",
                     "󰌢".to_string(),
-                    if idle.ignore_lid {
-                        "Lid: stay on"
+                    if let Some(profile) = power::cached_profile() {
+                        profile.label().to_string()
+                    } else if idle.ignore_lid {
+                        "Lid: stay on".to_string()
                     } else {
-                        "Lid: system default"
-                    }
-                    .to_string(),
+                        "Lid: system default".to_string()
+                    },
                 ),
                 SettingsView::Menu | SettingsView::Shortcut(_) => continue,
             };
@@ -755,7 +760,25 @@ impl SettingsModule {
         ));
     }
 
-    fn power_items(idle: &IdleConfig, items: &mut Vec<ModuleItem>) {
+    fn power_items(idle: &IdleConfig, power_cfg: &PowerConfig, items: &mut Vec<ModuleItem>) {
+        if let Some(profile_state) = power::refresh_profile_cache() {
+            items.push(value_item(
+                "power-mode",
+                "Power mode",
+                profile_state.active.description(power_cfg.adapt_shell),
+                profile_state.active.icon(),
+                profile_state.active.label().to_string(),
+                "Power mode",
+            ));
+        }
+        items.push(switch_item(
+            "adapt-shell",
+            "Adapt shell to power saver",
+            "Pause live wallpapers, skip shell animations and poll less often in Power saver",
+            "󰌪",
+            power_cfg.adapt_shell,
+            "Power mode",
+        ));
         items.push(switch_item(
             "ignore-lid",
             "Keep running with the lid closed",
@@ -1691,7 +1714,7 @@ impl CommandModule for SettingsModule {
     }
 
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
-        let (bar, vim, idle) = Self::current(ctx);
+        let (bar, vim, idle, power_cfg) = Self::current(ctx);
         let mut items = Vec::new();
         let view = self.view();
         if let Ok(mut h) = self.header.lock() {
@@ -1704,7 +1727,7 @@ impl CommandModule for SettingsModule {
             SettingsView::Widgets => Self::widget_items(&bar, &mut items),
             SettingsView::Overlay => Self::overlay_items(&vim, &mut items),
             SettingsView::Apps => Self::apps_items(&vim, &mut items),
-            SettingsView::Power => Self::power_items(&idle, &mut items),
+            SettingsView::Power => Self::power_items(&idle, &power_cfg, &mut items),
             // The lock module's rows bring their own reset row.
             SettingsView::Lock => return LockModule.items(ctx),
             SettingsView::Keybinds => {
@@ -1729,6 +1752,13 @@ impl CommandModule for SettingsModule {
 
     fn header_items(&self) -> Vec<ModuleItem> {
         self.header.lock().map(|h| h.clone()).unwrap_or_default()
+    }
+
+    fn live_generation(&self) -> Option<u64> {
+        match self.view() {
+            SettingsView::Menu | SettingsView::Power => Some(power::profile_generation()),
+            _ => None,
+        }
     }
 
     fn activate(
@@ -1801,7 +1831,7 @@ impl CommandModule for SettingsModule {
             return ModuleOutcome::Refresh(None);
         }
 
-        let (bar, vim, idle) = Self::current(ctx);
+        let (bar, vim, idle, power_cfg) = Self::current(ctx);
         let s: &mut SettingsState = &mut ctx.state.settings;
 
         let message = if item.id.starts_with("w:") {
@@ -1894,6 +1924,26 @@ impl CommandModule for SettingsModule {
                     let v = !vim.relative_numbers;
                     s.overlay.relative_numbers = Some(v);
                     format!("Relative line numbers {}", if v { "on" } else { "off" })
+                }
+                "power-mode" => {
+                    return match power::step_profile(forward) {
+                        Ok(p) => ModuleOutcome::PowerProfileChanged(Some(format!(
+                            "Power mode → {}",
+                            p.label()
+                        ))),
+                        Err(e) => ModuleOutcome::Error(e),
+                    };
+                }
+                "adapt-shell" => {
+                    let v = !power_cfg.adapt_shell;
+                    s.power.adapt_shell = Some(v);
+                    power::set_adapt_shell(v);
+                    if v {
+                        "Shell adapts to Power saver"
+                    } else {
+                        "Shell keeps full effects in Power saver"
+                    }
+                    .to_string()
                 }
                 "ignore-lid" => {
                     let v = !idle.ignore_lid;
@@ -1994,7 +2044,25 @@ mod tests {
         let bar = BarConfig::default();
         assert_eq!(canonical("ram", &bar), "memory");
         assert_eq!(canonical("wifi", &bar), "network");
+        assert_eq!(canonical("power_profile", &bar), "power_mode");
+        assert_eq!(canonical("power", &bar), "power_mode");
         assert_eq!(canonical("custom:kernel", &bar), "custom:kernel");
+    }
+
+    #[test]
+    fn power_page_exposes_adapt_shell_switch() {
+        with_ctx(|ctx| {
+            let m = SettingsModule::new();
+            m.set_view(SettingsView::Power);
+            let items = m.items(ctx);
+            let adapt = items
+                .iter()
+                .find(|i| i.id == "adapt-shell")
+                .expect("adapt-shell switch should exist on Power settings page");
+            assert_eq!(adapt.meta["control_kind"], "switch");
+            assert_eq!(adapt.meta["on"], "1");
+            assert!(items.iter().any(|i| i.id == "ignore-lid"));
+        });
     }
 
     /// Keys the overlay never hands to a module (movement, modes, counts).

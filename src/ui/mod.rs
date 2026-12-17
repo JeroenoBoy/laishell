@@ -18,13 +18,13 @@ use crate::bar::BarManager;
 use crate::config::{load_config, RuntimeState};
 use crate::ipc::{self, IpcRequest};
 use crate::modules::ModuleRegistry;
-use crate::system::{hyprland, stats, wallcolors, wallpaper};
+use crate::system::{hyprland, power, wallcolors, wallpaper};
 use crate::theme;
 use crate::ui::overlay::{CommandOverlay, OverlaySignal};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -42,7 +42,7 @@ pub fn run_daemon(
         .build();
 
     let custom_register = Rc::new(custom_register);
-    let activated = std::cell::Cell::new(false);
+    let activated = Cell::new(false);
 
     app.connect_activate(move |app| {
         if activated.replace(true) {
@@ -56,6 +56,11 @@ pub fn run_daemon(
 
         let (config, resolved_cfg_path) = load_config(config_path.as_deref());
         let mut state = RuntimeState::load();
+
+        // Populate power-mode policy before restoring wallpaper so `animation_mode: auto`
+        // starts static right away when booted into Power saver.
+        power::set_adapt_shell(config.effective_power(&state).adapt_shell);
+        let _ = power::refresh_profile_cache();
 
         // Restore last active wallpaper if enabled
         wallpaper::restore_last_wallpaper(&config.wallpaper, &mut state);
@@ -131,26 +136,46 @@ pub fn run_daemon(
         // Auto lock / screen off / suspend timers, lock before sleep, `loginctl lock-session`.
         let idle_ctl = crate::lock::idle::IdleController::start(lock_screen.clone(), &config);
 
-        // Monitor AC power transitions so `animation_mode: auto` automatically switches between
-        // mpvpaper (plugged in) and hyprpaper (on battery).
-        {
+        // Keeps bar power pills, auto live-wallpaper state, and user profile hooks in sync
+        // whenever the system power profile, AC power state, or `power.adapt_shell` changes.
+        let last_profile = Rc::new(Cell::new(power::cached_profile()));
+        let last_want_animated = Rc::new(Cell::new(wallpaper::should_use_animation(
+            &config.wallpaper,
+            &state,
+        )));
+        let sync_power_state: Rc<dyn Fn()> = {
             let cfg_ref = Rc::clone(&current_config);
-            let last_ac = Rc::new(RefCell::new(stats::is_on_ac_power(
-                config.wallpaper.ac_power_supply.as_deref(),
-            )));
-            glib::timeout_add_seconds_local(5, move || {
-                let cfg = cfg_ref.borrow();
-                let now_ac = stats::is_on_ac_power(cfg.wallpaper.ac_power_supply.as_deref());
-                let mut prev = last_ac.borrow_mut();
-                if now_ac != *prev {
-                    *prev = now_ac;
-                    let mut st = RuntimeState::load();
-                    if wallpaper::effective_animation_mode(&cfg.wallpaper, &st)
+            let bar_mgr = Rc::clone(&bar_manager);
+            let last_profile = Rc::clone(&last_profile);
+            let last_want_animated = Rc::clone(&last_want_animated);
+            Rc::new(move || {
+                bar_mgr.borrow().refresh_power_profile();
+                let cfg = cfg_ref.borrow().clone();
+                let mut st = RuntimeState::load();
+                let want_animated = wallpaper::should_use_animation(&cfg.wallpaper, &st);
+                if want_animated != last_want_animated.replace(want_animated)
+                    && wallpaper::effective_animation_mode(&cfg.wallpaper, &st)
                         == crate::config::AnimationMode::Auto
-                    {
-                        wallpaper::restore_last_wallpaper(&cfg.wallpaper, &mut st);
+                {
+                    wallpaper::restore_last_wallpaper(&cfg.wallpaper, &mut st);
+                }
+                let active = power::cached_profile();
+                if active != last_profile.replace(active) {
+                    if let Some(profile) = active {
+                        power::run_profile_hook(&cfg.effective_power(&st), profile);
                     }
                 }
+            })
+        };
+
+        watch_power_profiles(Rc::clone(&sync_power_state));
+
+        // Monitor AC power transitions so `animation_mode: auto` automatically switches between
+        // mpvpaper (plugged in, not in Power saver) and hyprpaper (on battery or Power saver).
+        {
+            let sync_power = Rc::clone(&sync_power_state);
+            glib::timeout_add_seconds_local(5, move || {
+                sync_power();
                 glib::ControlFlow::Continue
             });
         }
@@ -261,6 +286,7 @@ pub fn run_daemon(
             let custom_reg_ref = Rc::clone(&custom_register);
             let schedule_bar_rebuild = Rc::clone(&schedule_bar_rebuild);
             let idle_ctl = idle_ctl.clone();
+            let sync_power = Rc::clone(&sync_power_state);
 
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(sig) = overlay_sig_rx.recv().await {
@@ -274,6 +300,7 @@ pub fn run_daemon(
                         OverlaySignal::ReloadConfig => {
                             let (new_cfg, _) = load_config(Some(&cfg_path_reload));
                             let new_state = RuntimeState::load();
+                            power::set_adapt_shell(new_cfg.effective_power(&new_state).adapt_shell);
                             let mut new_reg = ModuleRegistry::from_config(&new_cfg);
                             if let Some(hook) = custom_reg_ref.as_ref() {
                                 hook(&mut new_reg);
@@ -294,6 +321,7 @@ pub fn run_daemon(
                             apply_global_hotkeys(&new_cfg);
                             idle_ctl.reload(&new_cfg);
                             *cfg_ref.borrow_mut() = new_cfg;
+                            sync_power();
                         }
                         // Mirroring, enabling or disabling an output may not emit a hotplug
                         // event, so the overlay reports its own display changes.
@@ -303,9 +331,15 @@ pub fn run_daemon(
                         }
                         OverlaySignal::SettingsChanged => {
                             let cfg = cfg_ref.borrow().clone();
+                            let st = RuntimeState::load();
+                            power::set_adapt_shell(cfg.effective_power(&st).adapt_shell);
                             apply_global_hotkeys(&cfg);
                             bar_mgr.borrow_mut().rebuild(&app_ref, &cfg, &bar_tx);
                             idle_ctl.reload(&cfg);
+                            sync_power();
+                        }
+                        OverlaySignal::PowerProfileChanged => {
+                            sync_power();
                         }
                         OverlaySignal::VisibilityChanged(open) => {
                             idle_ctl.set_overlay_open(open);
@@ -332,6 +366,8 @@ pub fn run_daemon(
             let polkit_agent = polkit_agent.clone();
             let notify_daemon = notify_daemon.clone();
             let idle_ctl = idle_ctl.clone();
+            let sync_power = Rc::clone(&sync_power_state);
+            let last_want_animated = Rc::clone(&last_want_animated);
 
             glib::MainContext::default().spawn_local(async move {
                 while let Ok(req) = ipc_rx.recv().await {
@@ -357,6 +393,7 @@ pub fn run_daemon(
                         IpcRequest::Reload => {
                             let (new_cfg, _) = load_config(Some(&cfg_path_reload));
                             let new_state = RuntimeState::load();
+                            power::set_adapt_shell(new_cfg.effective_power(&new_state).adapt_shell);
                             let mut new_reg = ModuleRegistry::from_config(&new_cfg);
                             if let Some(hook) = custom_reg_ref.as_ref() {
                                 hook(&mut new_reg);
@@ -381,6 +418,7 @@ pub fn run_daemon(
                             apply_global_hotkeys(&new_cfg);
                             idle_ctl.reload(&new_cfg);
                             *cfg_ref.borrow_mut() = new_cfg;
+                            sync_power();
                         }
                         IpcRequest::WallpaperSet { query } => {
                             let cfg = cfg_ref.borrow().clone();
@@ -405,6 +443,8 @@ pub fn run_daemon(
                                 wallpaper::effective_animation_mode(&cfg.wallpaper, &st).next();
                             st.animation_mode = Some(next);
                             let _ = st.save();
+                            last_want_animated
+                                .set(wallpaper::should_use_animation(&cfg.wallpaper, &st));
                             wallpaper::restore_last_wallpaper(&cfg.wallpaper, &mut st);
                         }
                         IpcRequest::Lock => {
@@ -435,9 +475,72 @@ pub fn run_daemon(
     Ok(())
 }
 
+type PowerProfileWatchHandle = (
+    gtk4::gio::DBusConnection,
+    Vec<gtk4::gio::SignalSubscription>,
+);
+
 thread_local! {
     /// Keeps the colour-file monitors alive for the daemon's lifetime.
     static PYWAL_MONITORS: RefCell<Vec<gtk4::gio::FileMonitor>> = const { RefCell::new(Vec::new()) };
+    /// Keeps system D-Bus power-profile signal subscriptions alive for the daemon's lifetime.
+    static POWER_PROFILE_WATCH: RefCell<Option<PowerProfileWatchHandle>> = const { RefCell::new(None) };
+}
+
+/// Watches `power-profiles-daemon` / `tuned-ppd` on the system D-Bus so external profile changes
+/// immediately update LaiShell's bar pill, Power module, live wallpapers, and hooks.
+fn watch_power_profiles(on_change: Rc<dyn Fn()>) {
+    use gtk4::gio;
+
+    glib::MainContext::default().spawn_local(async move {
+        let Ok(bus) = gio::bus_get_future(gio::BusType::System).await else {
+            return;
+        };
+
+        let targets = [
+            (
+                "org.freedesktop.UPower.PowerProfiles",
+                "/org/freedesktop/UPower/PowerProfiles",
+            ),
+            ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles"),
+        ];
+
+        let mut subs = Vec::new();
+        for (bus_name, obj_path) in targets {
+            let on_change = Rc::clone(&on_change);
+            let sub = bus.subscribe_to_signal(
+                Some(bus_name),
+                Some("org.freedesktop.DBus.Properties"),
+                Some("PropertiesChanged"),
+                Some(obj_path),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    let Some((_, props, _)) = signal.parameters.get::<(
+                        String,
+                        std::collections::HashMap<String, glib::Variant>,
+                        Vec<String>,
+                    )>() else {
+                        return;
+                    };
+                    let active_name = props.get("ActiveProfile").and_then(|v| {
+                        v.get::<String>()
+                            .or_else(|| v.as_variant().and_then(|inner| inner.get::<String>()))
+                    });
+                    if let Some(profile) = active_name
+                        .as_deref()
+                        .and_then(power::PowerProfile::from_ppd_name)
+                    {
+                        power::set_cached_profile(Some(profile));
+                        on_change();
+                    }
+                },
+            );
+            subs.push(sub);
+        }
+
+        POWER_PROFILE_WATCH.with(|w| *w.borrow_mut() = Some((bus, subs)));
+    });
 }
 
 /// Restyles the shell when the `pywal` theme is active and its colours change: laishell writes

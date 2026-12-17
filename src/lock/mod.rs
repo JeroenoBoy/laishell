@@ -418,7 +418,7 @@ impl LockScreen {
 
         let root = gtk4::Overlay::new();
         root.add_css_class("lock-root");
-        if cfg.fade_in_ms > 0 {
+        if cfg.fade_in_ms > 0 && crate::system::power::animations_enabled() {
             root.add_css_class("lock-fade-in");
         }
 

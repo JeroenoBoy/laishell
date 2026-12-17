@@ -220,7 +220,8 @@ impl MonitorModule {
                     *s = snap;
                 }
                 live.generation.fetch_add(1, Ordering::SeqCst);
-                wait = Duration::from_millis(live.interval_ms.load(Ordering::SeqCst).max(250));
+                let base_ms = live.interval_ms.load(Ordering::SeqCst);
+                wait = Duration::from_millis(crate::system::power::monitor_interval_ms(base_ms));
             }
         });
     }

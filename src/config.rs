@@ -473,6 +473,12 @@ pub struct PowerConfig {
     pub logout_cmd: String,
     pub reboot_cmd: String,
     pub shutdown_cmd: String,
+    /// In power-saver mode, pause animated video wallpapers (when `wallpaper.animation_mode`
+    /// is `auto`), skip shell animations and transitions, and poll bar/monitor stats less often.
+    pub adapt_shell: bool,
+    /// Optional shell command run whenever the active power profile changes.
+    /// Placeholder: `{profile}` (`power-saver`, `balanced`, `performance`).
+    pub on_profile_change: Option<String>,
 }
 
 impl Default for PowerConfig {
@@ -485,6 +491,8 @@ impl Default for PowerConfig {
                 .to_string(),
             reboot_cmd: "systemctl reboot".to_string(),
             shutdown_cmd: "systemctl poweroff".to_string(),
+            adapt_shell: true,
+            on_profile_change: None,
         }
     }
 }
@@ -1444,6 +1452,8 @@ pub struct AppsSettings {
 pub struct PowerSettings {
     /// Keep running with the lid closed (`idle.ignore_lid`).
     pub ignore_lid: Option<bool>,
+    /// Adapt shell behaviour in power-saver mode (`power.adapt_shell`).
+    pub adapt_shell: Option<bool>,
 }
 
 /// Lock & idle (`lock`): the `idle` and `lock` options the overlay can change.
@@ -1726,6 +1736,17 @@ impl Config {
             lock.time_format = fmt.clone();
         }
         lock
+    }
+
+    /// Power settings with the overlay's changes applied.
+    pub fn effective_power(&self, state: &RuntimeState) -> PowerConfig {
+        let mut power = self.power.clone();
+        power.adapt_shell = state
+            .settings
+            .power
+            .adapt_shell
+            .unwrap_or(power.adapt_shell);
+        power
     }
 }
 

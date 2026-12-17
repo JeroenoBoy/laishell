@@ -173,7 +173,10 @@ pub fn should_use_animation(cfg: &WallpaperConfig, state: &RuntimeState) -> bool
     match effective_animation_mode(cfg, state) {
         AnimationMode::Always => true,
         AnimationMode::Never => false,
-        AnimationMode::Auto => is_on_ac_power(cfg.ac_power_supply.as_deref()),
+        AnimationMode::Auto => {
+            !crate::system::power::is_power_saving()
+                && is_on_ac_power(cfg.ac_power_supply.as_deref())
+        }
     }
 }
 

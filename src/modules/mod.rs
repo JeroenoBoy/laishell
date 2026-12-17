@@ -268,6 +268,8 @@ pub enum ModuleOutcome {
     LockSettingsChanged(Option<String>),
     /// `o` settings were saved: rebuild the bars, refit the overlay, re-apply power settings.
     SettingsChanged(Option<String>),
+    /// Active system power profile changed: update bar, live wallpaper, and shell power policy.
+    PowerProfileChanged(Option<String>),
     /// Briefly flash an identifying badge (number + connector) on every connected monitor.
     IdentifyDisplays,
     /// Close the overlay and take a screenshot (open the picker, or capture every screen).
@@ -503,7 +505,7 @@ impl ModuleRegistry {
         reg.register(Box::new(theme::ThemeModule));
         reg.register(Box::new(hyprland::HyprlandModule::new(config)));
         reg.register(Box::new(settings::SettingsModule::new()));
-        reg.register(Box::new(power::PowerModule));
+        reg.register(Box::new(power::PowerModule::new()));
 
         for custom_cfg in &config.custom_modules {
             reg.register(Box::new(custom::CustomCommandModule::new(

@@ -84,6 +84,7 @@ impl BarManager {
 
         self.handles.refresh_workspaces();
         self.handles.refresh_display_info();
+        self.handles.refresh_power_profile();
     }
 
     /// Rebuilds only if the set of monitors that should have a bar changed (e.g. an output
@@ -120,6 +121,10 @@ impl BarManager {
 
     pub fn refresh_workspaces(&self) {
         self.handles.refresh_workspaces();
+    }
+
+    pub fn refresh_power_profile(&self) {
+        self.handles.refresh_power_profile();
     }
 
     pub fn set_active_window(&self, title: &str) {

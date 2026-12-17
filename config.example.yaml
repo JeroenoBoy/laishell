@@ -50,7 +50,8 @@ bar:
 
   # Available built-in widgets:
   # mode_indicator, workspaces, active_window, clock, cpu, memory, storage, temp,
-  # battery, brightness, refresh_rate, network, bluetooth, audio, wallpaper, separator, custom:<id>
+  # battery, power_mode, brightness, refresh_rate, network, bluetooth, audio, wallpaper,
+  # timer, notifications, separator, custom:<id>
   left:
     - battery
     - memory
@@ -77,7 +78,7 @@ bar:
 wallpaper:
   directories:
     - "~/Documents/Wallpapers"
-  animation_mode: auto # auto (animated on AC, static on battery) | always | never
+  animation_mode: auto # auto (animated on AC outside Power saver, static on battery / Power saver) | always | never
   restore_on_start: true
   hyprpaper_fit_mode: cover # cover | contain | tile | fill
   transition: random        # random | none | fade | zoom | circle | wipe | blinds | tiles | push
@@ -99,6 +100,11 @@ power:
   logout_cmd: "hyprctl dispatch 'hl.dsp.exit()' | grep -qx ok || hyprctl dispatch exit"
   reboot_cmd: "systemctl reboot"
   shutdown_cmd: "systemctl poweroff"
+  # In Power saver mode: pause `animation_mode: auto` live wallpapers, skip shell animations
+  # (overlay, wallpaper/theme transitions, lock fade) and slow background polling.
+  adapt_shell: true
+  # Optional hook executed whenever the power mode changes (placeholder: {profile}):
+  # on_profile_change: "hyprctl notify 1 2500 0 'Power mode: {profile}'"
 
 # Built-in lockscreen: `laishell lock` (bind it in Hyprland / use as hypridle's lock_cmd).
 lock:

@@ -1,6 +1,6 @@
 use crate::config::{Config, CustomBarWidgetConfig, RuntimeState};
 use crate::ipc::IpcRequest;
-use crate::system::{audio, bluetooth, clock, display, hyprland, stats, wifi};
+use crate::system::{audio, bluetooth, clock, display, hyprland, power, stats, wifi};
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -258,6 +258,8 @@ pub struct BuiltBarWidgets {
     pub active_window_labels: Vec<gtk4::Label>,
     pub mode_labels: Vec<gtk4::Label>,
     refresh_rate_labels: Vec<(String, gtk4::Label)>,
+    power_mode_pills: Vec<(gtk4::Button, gtk4::Label)>,
+    battery_pills: Vec<(gtk4::Button, gtk4::Label)>,
 }
 
 impl BuiltBarWidgets {
@@ -322,6 +324,15 @@ impl BuiltBarWidgets {
         }
     }
 
+    pub fn refresh_power_profile(&self) {
+        for (btn, label) in &self.power_mode_pills {
+            apply_power_mode_pill(btn, label);
+        }
+        for (btn, label) in &self.battery_pills {
+            update_battery_pill(btn, label);
+        }
+    }
+
     pub fn set_active_window(&self, title: &str) {
         for label in &self.active_window_labels {
             label.set_text(title);
@@ -363,7 +374,10 @@ pub fn build_widget_by_name(
         "memory" | "ram" => Some(opens_monitor(build_memory(), &ctx.action_tx)),
         "storage" | "disk" => Some(opens_monitor(build_storage(), &ctx.action_tx)),
         "temp" | "temperature" => Some(opens_monitor(build_temp(), &ctx.action_tx)),
-        "battery" => Some(build_battery()),
+        "battery" => Some(build_battery(ctx.action_tx.clone(), handles)),
+        "power_mode" | "power_profile" | "power" => {
+            Some(build_power_mode(ctx.action_tx.clone(), handles))
+        }
         "brightness" | "display" => Some(build_brightness(ctx.action_tx.clone())),
         "refresh_rate" | "refresh" | "hz" => Some(build_refresh_rate(ctx, handles)),
         "network" | "wifi" => Some(build_network(ctx.action_tx.clone())),
@@ -609,15 +623,33 @@ fn timer_widget_text() -> (String, Option<String>, bool) {
     let tooltip = (!tips.is_empty()).then(|| tips.join("\n"));
     (parts.join("  "), tooltip, alert)
 }
+/// Schedules `tick` on the GTK main loop every `base_secs * power::poll_scale()`, re-reading the
+/// active power-mode scale after each firing. Stops when `tick()` returns `false`.
+fn schedule_power_aware_seconds<F>(base_secs: u32, tick: F)
+where
+    F: FnMut() -> bool + 'static,
+{
+    fn arm(base_secs: u32, tick: Rc<RefCell<dyn FnMut() -> bool>>) {
+        let delay = base_secs.saturating_mul(power::poll_scale()).max(1);
+        glib::timeout_add_seconds_local_once(delay, move || {
+            let keep_going = (tick.borrow_mut())();
+            if keep_going {
+                arm(base_secs, tick);
+            }
+        });
+    }
+    arm(base_secs, Rc::new(RefCell::new(tick)));
+}
+
 fn build_cpu() -> gtk4::Widget {
     let label = gtk4::Label::new(Some("  --%"));
     label.add_css_class("bar-pill");
     let prev = Rc::new(RefCell::new(stats::read_cpu_snapshot()));
 
     let label_weak = label.downgrade();
-    glib::timeout_add_seconds_local(2, move || {
+    schedule_power_aware_seconds(2, move || {
         let Some(lbl) = label_weak.upgrade() else {
-            return glib::ControlFlow::Break;
+            return false;
         };
         if let Some(curr) = stats::read_cpu_snapshot() {
             if let Some(old) = prev.borrow().as_ref() {
@@ -633,7 +665,7 @@ fn build_cpu() -> gtk4::Widget {
             }
             *prev.borrow_mut() = Some(curr);
         }
-        glib::ControlFlow::Continue
+        true
     });
 
     label.upcast()
@@ -662,12 +694,12 @@ fn build_memory() -> gtk4::Widget {
     update_once(&label);
 
     let label_weak = label.downgrade();
-    glib::timeout_add_seconds_local(3, move || {
+    schedule_power_aware_seconds(3, move || {
         let Some(lbl) = label_weak.upgrade() else {
-            return glib::ControlFlow::Break;
+            return false;
         };
         update_once(&lbl);
-        glib::ControlFlow::Continue
+        true
     });
 
     label.upcast()
@@ -717,61 +749,124 @@ fn build_temp() -> gtk4::Widget {
     update_once(&label);
 
     let label_weak = label.downgrade();
-    glib::timeout_add_seconds_local(3, move || {
+    schedule_power_aware_seconds(3, move || {
         let Some(lbl) = label_weak.upgrade() else {
-            return glib::ControlFlow::Break;
+            return false;
         };
         update_once(&lbl);
-        glib::ControlFlow::Continue
+        true
     });
 
     label.upcast()
 }
 
-fn build_battery() -> gtk4::Widget {
+fn update_battery_pill(btn: &gtk4::Button, lbl: &gtk4::Label) {
     const ICONS_CHARGING: &[&str] = &["󰢟", "󰢜", "󰂆", "󰂇", "󰂈", "󰢝", "󰂉", "󰢞", "󰂊", "󰂋", "󰂅"];
     const ICONS_DISCHARGING: &[&str] = &["󰂎", "󱊡", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"];
 
+    if let Some(bat) = stats::read_battery_stats() {
+        let idx = ((bat.percent as usize).saturating_add(9) / 10).min(10);
+        let icon = if bat.charging {
+            ICONS_CHARGING[idx]
+        } else {
+            ICONS_DISCHARGING[idx]
+        };
+        btn.set_visible(true);
+        lbl.set_text(&format!("{icon} {}%", bat.percent));
+        let mut tip = format!("{} ({}%)", bat.status, bat.percent);
+        if let Some(profile) = power::cached_profile() {
+            tip.push_str(&format!("\nPower mode: {}", profile.label()));
+        }
+        tip.push_str("\nClick to open Power");
+        btn.set_tooltip_text(Some(&tip));
+        lbl.remove_css_class("bar-warn");
+        lbl.remove_css_class("bar-danger");
+        lbl.remove_css_class("bar-crit");
+        if !bat.charging && bat.percent < 10 {
+            lbl.add_css_class("bar-crit");
+        } else if !bat.charging && bat.percent < 15 {
+            lbl.add_css_class("bar-danger");
+        } else if !bat.charging && bat.percent < 30 {
+            lbl.add_css_class("bar-warn");
+        }
+    } else {
+        btn.set_visible(false);
+    }
+}
+
+fn build_battery(
+    action_tx: async_channel::Sender<BarAction>,
+    handles: &mut BuiltBarWidgets,
+) -> gtk4::Widget {
     let label = gtk4::Label::new(None);
     label.add_css_class("bar-pill");
+    let btn = make_clickable_pill(
+        &label,
+        action_tx,
+        BarAction::OpenModule("power".to_string()),
+    );
+    update_battery_pill(&btn, &label);
+    handles.battery_pills.push((btn.clone(), label.clone()));
 
-    let update_once = |lbl: &gtk4::Label| {
-        if let Some(bat) = stats::read_battery_stats() {
-            let idx = ((bat.percent as usize).saturating_add(9) / 10).min(10);
-            let icon = if bat.charging {
-                ICONS_CHARGING[idx]
-            } else {
-                ICONS_DISCHARGING[idx]
-            };
-            lbl.set_visible(true);
-            lbl.set_text(&format!("{icon} {}%", bat.percent));
-            lbl.set_tooltip_text(Some(&format!("{} ({}%)", bat.status, bat.percent)));
-            lbl.remove_css_class("bar-warn");
-            lbl.remove_css_class("bar-danger");
-            lbl.remove_css_class("bar-crit");
-            if !bat.charging && bat.percent < 10 {
-                lbl.add_css_class("bar-crit");
-            } else if !bat.charging && bat.percent < 15 {
-                lbl.add_css_class("bar-danger");
-            } else if !bat.charging && bat.percent < 30 {
-                lbl.add_css_class("bar-warn");
-            }
-        } else {
-            lbl.set_visible(false);
-        }
-    };
-    update_once(&label);
-
+    let btn_weak = btn.downgrade();
     let label_weak = label.downgrade();
-    glib::timeout_add_seconds_local(10, move || {
-        let Some(lbl) = label_weak.upgrade() else {
-            return glib::ControlFlow::Break;
+    schedule_power_aware_seconds(10, move || {
+        let (Some(b), Some(lbl)) = (btn_weak.upgrade(), label_weak.upgrade()) else {
+            return false;
         };
-        update_once(&lbl);
-        glib::ControlFlow::Continue
+        update_battery_pill(&b, &lbl);
+        true
     });
 
-    label.upcast()
+    btn.upcast()
+}
+
+fn apply_power_mode_pill(btn: &gtk4::Button, lbl: &gtk4::Label) {
+    let Some(profile) = power::cached_profile() else {
+        btn.set_visible(false);
+        return;
+    };
+    btn.set_visible(true);
+    lbl.set_text(&format!("{} {}", profile.icon(), profile.short_label()));
+    lbl.remove_css_class("bar-power-saver");
+    lbl.remove_css_class("bar-power-perf");
+    match profile {
+        power::PowerProfile::PowerSaver => lbl.add_css_class("bar-power-saver"),
+        power::PowerProfile::Balanced => {}
+        power::PowerProfile::Performance => lbl.add_css_class("bar-power-perf"),
+    }
+    let note = if power::is_power_saving() {
+        "\nShell saving power (live wallpaper paused, animations off)"
+    } else {
+        ""
+    };
+    btn.set_tooltip_text(Some(&format!(
+        "Power mode: {}{note}\nLeft-click to cycle · Right-click to open Power",
+        profile.label()
+    )));
+}
+
+fn build_power_mode(
+    action_tx: async_channel::Sender<BarAction>,
+    handles: &mut BuiltBarWidgets,
+) -> gtk4::Widget {
+    let label = gtk4::Label::new(None);
+    label.add_css_class("bar-pill");
+    let btn = make_clickable_pill(
+        &label,
+        action_tx.clone(),
+        BarAction::ExecExCommand("power cycle".to_string()),
+    );
+    let rclick = gtk4::GestureClick::new();
+    rclick.set_button(3);
+    rclick.connect_released(move |_, _, _, _| {
+        let _ = action_tx.try_send(BarAction::OpenModule("power".to_string()));
+    });
+    btn.add_controller(rclick);
+
+    apply_power_mode_pill(&btn, &label);
+    handles.power_mode_pills.push((btn.clone(), label));
+    btn.upcast()
 }
 
 fn build_network(action_tx: async_channel::Sender<BarAction>) -> gtk4::Widget {
@@ -1014,15 +1109,16 @@ fn spawn_polled_label_with_wake<F>(
         if tx.send_blocking(value).is_err() {
             break;
         }
+        let wait = interval.saturating_mul(power::poll_scale());
         match &wake {
             Some(wake) => {
-                if let Ok(()) = wake.recv_timeout(interval) {
+                if let Ok(()) = wake.recv_timeout(wait) {
                     // Events come in bursts during a transition; settle, then coalesce.
                     std::thread::sleep(Duration::from_millis(150));
                     while wake.try_recv().is_ok() {}
                 }
             }
-            None => std::thread::sleep(interval),
+            None => std::thread::sleep(wait),
         }
     });
 

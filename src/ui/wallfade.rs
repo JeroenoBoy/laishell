@@ -87,7 +87,8 @@ pub fn show(
     }
     let generation = GENERATION.with(Cell::get);
     let fit = Fit::parse(fit_mode);
-    let animate = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+    let animate = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations())
+        && crate::system::power::animations_enabled();
     let transition = if animate {
         Transition::pick(transition).map(|t| match max_duration {
             Some(max) => t.capped(max),

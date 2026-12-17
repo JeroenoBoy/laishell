@@ -561,7 +561,9 @@ fn local_header(
     }
     let power = match mode {
         AnimationMode::Auto => {
-            if wallpaper::should_use_animation(&ctx.config.wallpaper, ctx.state) {
+            if crate::system::power::is_power_saving() {
+                "Power saver · static"
+            } else if wallpaper::should_use_animation(&ctx.config.wallpaper, ctx.state) {
                 "On AC · animated"
             } else {
                 "On battery · static"

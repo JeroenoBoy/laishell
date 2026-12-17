@@ -738,6 +738,24 @@ window, .laishell-root {{
     color: {fg_muted};
 }}
 
+.bar-power-saver {{
+    background-color: alpha({success}, 0.16);
+    border: 1px solid alpha({success}, 0.45);
+    color: {success};
+    border-radius: 999px;
+    padding: 0 7px;
+    font-weight: 600;
+}}
+
+.bar-power-perf {{
+    background-color: alpha({warning}, 0.2);
+    border: 1px solid alpha({warning}, 0.55);
+    color: {warning};
+    border-radius: 999px;
+    padding: 0 7px;
+    font-weight: 600;
+}}
+
 /* ================= VIM COMMAND OVERLAY ================= */
 .overlay-backdrop {{
     background-color: transparent;
@@ -1592,6 +1610,7 @@ flowboxchild {{
         fg_muted = p.fg_muted,
         accent = p.accent,
         accent2 = p.accent2,
+        success = p.success,
         warning = p.warning,
         danger = p.danger,
     );

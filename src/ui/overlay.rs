@@ -41,6 +41,8 @@ pub enum OverlaySignal {
     LockSettingsChanged,
     /// Settings changed (`o`): rebuild the bars, re-apply the lid switch setting.
     SettingsChanged,
+    /// Active system power profile changed: update bar, live wallpaper, and shell power policy.
+    PowerProfileChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -913,7 +915,8 @@ impl CommandOverlay {
         crate::config::AnimationSpeed,
     ) {
         let vim = self.vim_config();
-        let enabled = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+        let enabled = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations())
+            && crate::system::power::animations_enabled();
         if enabled {
             (
                 vim.open_animation,
@@ -1611,6 +1614,16 @@ impl CommandOverlay {
                 }
                 self.render(self_rc);
             }
+            ModuleOutcome::PowerProfileChanged(msg) => {
+                let _ = self
+                    .signal_tx
+                    .send_blocking(OverlaySignal::PowerProfileChanged);
+                self.reload_active_module_items();
+                if let Some(m) = msg {
+                    self.vim.set_status(m, false);
+                }
+                self.render(self_rc);
+            }
             ModuleOutcome::Screenshot(request) => {
                 self.start_screenshot(request);
             }
@@ -1802,6 +1815,20 @@ impl CommandOverlay {
                         self.close();
                     }
                 }
+            }
+            ExCommand::SetPowerProfile(arg) => {
+                let res = power::set_profile_arg(&arg).map(|p| {
+                    let _ = self
+                        .signal_tx
+                        .send_blocking(OverlaySignal::PowerProfileChanged);
+                    format!("Power mode → {}", p.label())
+                });
+                let refresh = match self.vim.active_module_id.as_deref() {
+                    Some("settings") => Some("settings"),
+                    Some("wallpaper") => Some("wallpaper"),
+                    _ => Some("power"),
+                };
+                self.finish_ex_result(res, refresh, self_rc);
             }
             ExCommand::Unknown(text) => {
                 if !text.is_empty() {

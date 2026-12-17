@@ -54,6 +54,10 @@ impl ThemeFader {
     /// Transitions from the colours on screen to `theme`. Loads it at once when nothing is
     /// loaded yet or the colours are unchanged.
     pub fn fade_to(self: &Rc<Self>, config: &Config, theme: NamedTheme) {
+        if !crate::system::power::animations_enabled() {
+            self.set(config, &theme);
+            return;
+        }
         crate::system::hyprconf::sync_theme(config, &theme);
         let css = theme::generate_css(config, &theme);
         let changed = self

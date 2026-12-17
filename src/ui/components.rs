@@ -1048,6 +1048,7 @@ pub fn section_icon_for(title: &str) -> &'static str {
         "Memory" | "RAM" | "Swap" => "󰍛",
         "Storage" | "Disks" | "Filesystems" => "󰋊",
         "Temperatures" | "Sensors" | "Battery" | "Power" => "󰂄",
+        "Power mode" => "󰾅",
         "Processes" | "Running processes" => "󰒓",
         // Docker & GitHub & Nix
         "Running" | "Active" | "Containers" => "󰡨",

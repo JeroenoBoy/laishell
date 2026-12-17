@@ -1,18 +1,42 @@
-//! `x` — Power & session: a status hero (battery or mains, uptime, session), single-key chips for
-//! the safe actions (lock, sleep) and one row per action. Anything that ends the session keeps
-//! its confirmation prompt.
+//! `x` — Power & session: a status hero (battery or mains, power mode, uptime, session),
+//! single-key chips for cycling power mode and safe actions (lock, sleep), power mode rows
+//! (`power-profiles-daemon` or ACPI `platform_profile`), and one row per session action. Anything
+//! that ends the session keeps its confirmation prompt.
 
 use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
 use crate::system::monitor;
-use crate::system::power::{execute_power_action, PowerAction};
-use crate::ui::components::{chip_item, format_facts, format_keys, hero_item};
+use crate::system::power::{
+    self, execute_power_action, PowerAction, PowerProfile, PowerProfileState,
+};
+use crate::ui::components::{bit, chip_item, format_facts, format_keys, hero_item};
+use std::sync::Mutex;
 
-pub struct PowerModule;
+pub struct PowerModule {
+    header: Mutex<Vec<ModuleItem>>,
+}
+
+impl Default for PowerModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PowerModule {
+    pub fn new() -> Self {
+        Self {
+            header: Mutex::new(Vec::new()),
+        }
+    }
+}
 
 /// Id prefix of the quick-action chips (`chip:lock`); the rest is a [`PowerAction`] id.
 const CHIP_PREFIX: &str = "chip:";
+/// Id of the header chip that cycles the active system power profile.
+const CHIP_CYCLE_PROFILE: &str = "chip:cycle-profile";
+/// Id prefix of power profile rows (`profile:power-saver`).
+const PROFILE_PREFIX: &str = "profile:";
 
 /// One plain sentence on what the action does (shown as tooltip and in confirmations).
 fn explain(action: PowerAction) -> &'static str {
@@ -101,8 +125,14 @@ fn session_name() -> String {
     .unwrap_or_else(|| "—".to_string())
 }
 
-/// The hero card: what the machine is running on, for how long, and in which session.
-fn status_hero(supply: &Supply, uptime: Option<u64>, session: &str) -> ModuleItem {
+/// The hero card: what the machine is running on, active power mode, uptime, and session.
+fn status_hero(
+    supply: &Supply,
+    uptime: Option<u64>,
+    session: &str,
+    profile: Option<&PowerProfileState>,
+    adapt_shell: bool,
+) -> ModuleItem {
     let uptime_label = uptime.map_or_else(|| "—".to_string(), monitor::duration);
     let (icon, title, state, eyebrow, badge) = match (supply.percent, supply.status.as_str()) {
         (Some(_), "Charging") => (
@@ -158,10 +188,19 @@ fn status_hero(supply: &Supply, uptime: Option<u64>, session: &str) -> ModuleIte
         .percent
         .map_or_else(|| "Mains".to_string(), |p| format!("{p}%"));
 
-    let subtitle = match uptime {
+    let (second_key, second_val) = match profile {
+        Some(ps) => ("Mode", ps.active.label()),
+        None => ("Status", state),
+    };
+
+    let mut subtitle = match uptime {
         Some(_) => format!("Up for {uptime_label} · {session}"),
         None => session.to_string(),
     };
+    if power::is_power_saving_for(profile.map(|p| p.active), adapt_shell) {
+        subtitle.push_str(" · shell saving power");
+    }
+
     let mut hero = hero_item("__hero", title, subtitle, icon)
         .with_meta("eyebrow", eyebrow)
         .with_meta("on", "1")
@@ -169,7 +208,7 @@ fn status_hero(supply: &Supply, uptime: Option<u64>, session: &str) -> ModuleIte
             "facts",
             format_facts(&[
                 (source_key, &source_value),
-                ("Status", state),
+                (second_key, second_val),
                 ("Uptime", &uptime_label),
                 ("Session", session),
             ]),
@@ -185,25 +224,107 @@ fn status_hero(supply: &Supply, uptime: Option<u64>, session: &str) -> ModuleIte
 }
 
 /// The safe quick actions as single-key chips. Ending the session is never one keypress away.
-fn quick_chips() -> Vec<ModuleItem> {
-    vec![
-        chip_item(
-            format!("{CHIP_PREFIX}{}", PowerAction::Lock.id()),
-            'L',
-            "Lock",
-            "Lock the screen",
-            PowerAction::Lock.icon(),
-            false,
-        ),
-        chip_item(
-            format!("{CHIP_PREFIX}{}", PowerAction::Suspend.id()),
-            's',
-            "Sleep",
-            "Suspend to RAM",
-            PowerAction::Suspend.icon(),
-            false,
-        ),
-    ]
+fn quick_chips(profile: Option<&PowerProfileState>) -> Vec<ModuleItem> {
+    let mut chips = Vec::new();
+    if let Some(ps) = profile.filter(|p| p.available.len() > 1) {
+        chips.push(chip_item(
+            CHIP_CYCLE_PROFILE,
+            'p',
+            "Mode",
+            ps.active.label(),
+            ps.active.icon(),
+            ps.active != PowerProfile::Balanced,
+        ));
+    }
+    chips.push(chip_item(
+        format!("{CHIP_PREFIX}{}", PowerAction::Lock.id()),
+        'L',
+        "Lock",
+        "Lock the screen",
+        PowerAction::Lock.icon(),
+        false,
+    ));
+    chips.push(chip_item(
+        format!("{CHIP_PREFIX}{}", PowerAction::Suspend.id()),
+        's',
+        "Sleep",
+        "Suspend to RAM",
+        PowerAction::Suspend.icon(),
+        false,
+    ));
+    chips
+}
+
+/// Builds the selectable rows for the `"Power mode"` section.
+fn profile_items(state: &PowerProfileState, adapt_shell: bool) -> Vec<ModuleItem> {
+    state
+        .available
+        .iter()
+        .map(|&p| {
+            let active = p == state.active;
+            let mut sub = p.description(adapt_shell).to_string();
+            if p == PowerProfile::Performance {
+                if let Some(reason) = &state.degraded {
+                    sub = format!("Degraded ({reason}). {sub}");
+                }
+            }
+            let search = match p {
+                PowerProfile::PowerSaver => "power-saver power saver eco battery low quiet mode",
+                PowerProfile::Balanced => "balanced normal default mode profile",
+                PowerProfile::Performance => "performance perf fast turbo high max mode profile",
+            };
+            let mut item = ModuleItem::new(format!("{PROFILE_PREFIX}{}", p.id()), p.label())
+                .with_subtitle(sub)
+                .with_icon(p.icon())
+                .with_section("Power mode")
+                .with_search(search)
+                .with_meta("on", bit(active));
+            if active {
+                let style = if p == PowerProfile::Performance && state.degraded.is_some() {
+                    BadgeStyle::Warning
+                } else {
+                    BadgeStyle::Active
+                };
+                item = item.with_badge("Active", style);
+            } else {
+                item = item.with_meta("keys", format_keys(&[("↵", "switch")]));
+            }
+            item
+        })
+        .collect()
+}
+
+fn build_items_for(
+    profile: Option<&PowerProfileState>,
+    ctx: &ModuleContext<'_>,
+) -> Vec<ModuleItem> {
+    let effective_power = ctx.config.effective_power(ctx.state);
+    let mut items = Vec::new();
+    if let Some(ps) = profile {
+        items.extend(profile_items(ps, effective_power.adapt_shell));
+    }
+    items.extend(PowerAction::all().iter().map(|&action| {
+        let asks = action.is_destructive() && ctx.config.vim.confirm_destructive;
+        let mut item = ModuleItem::new(action.id(), action.label())
+            .with_subtitle(explain(action))
+            .with_icon(action.icon())
+            .with_section(section(action))
+            .with_search(format!(
+                "{} {} {}",
+                action.id(),
+                action.label(),
+                action.command(&ctx.config.power)
+            ))
+            .with_meta("keys", format_keys(&[("↵", "run")]));
+        if let Some(tone) = tone(action) {
+            item = item.with_meta("tone", tone);
+        }
+        if asks {
+            item = item.with_badge("Asks first", BadgeStyle::Warning);
+        }
+        item
+    }));
+    items
 }
 
 impl CommandModule for PowerModule {
@@ -216,7 +337,7 @@ impl CommandModule for PowerModule {
     }
 
     fn description(&self) -> &str {
-        "Lock, sleep, hibernate, logout, reboot & shutdown"
+        "Power mode, lock, sleep, hibernate, logout, reboot & shutdown"
     }
 
     fn icon(&self) -> &str {
@@ -235,6 +356,7 @@ impl CommandModule for PowerModule {
         vec![
             ("j/k", "move"),
             ("Enter", "run"),
+            ("p", "mode"),
             ("L", "lock"),
             ("s", "sleep"),
             ("Esc", "back"),
@@ -246,37 +368,43 @@ impl CommandModule for PowerModule {
         crate::modules::ModuleViewMode::List
     }
 
+    fn live_generation(&self) -> Option<u64> {
+        Some(power::profile_generation())
+    }
+
     fn header_items(&self) -> Vec<ModuleItem> {
-        let mut header = vec![status_hero(&read_supply(), read_uptime(), &session_name())];
-        header.extend(quick_chips());
+        if let Ok(cached) = self.header.lock() {
+            if !cached.is_empty() {
+                return cached.clone();
+            }
+        }
+        let profile = power::refresh_profile_cache();
+        let mut header = vec![status_hero(
+            &read_supply(),
+            read_uptime(),
+            &session_name(),
+            profile.as_ref(),
+            power::adapt_shell_enabled(),
+        )];
+        header.extend(quick_chips(profile.as_ref()));
         header
     }
 
     fn items(&self, ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
-        PowerAction::all()
-            .iter()
-            .map(|&action| {
-                let asks = action.is_destructive() && ctx.config.vim.confirm_destructive;
-                let mut item = ModuleItem::new(action.id(), action.label())
-                    .with_subtitle(explain(action))
-                    .with_icon(action.icon())
-                    .with_section(section(action))
-                    .with_search(format!(
-                        "{} {} {}",
-                        action.id(),
-                        action.label(),
-                        action.command(&ctx.config.power)
-                    ))
-                    .with_meta("keys", format_keys(&[("↵", "run")]));
-                if let Some(tone) = tone(action) {
-                    item = item.with_meta("tone", tone);
-                }
-                if asks {
-                    item = item.with_badge("Asks first", BadgeStyle::Warning);
-                }
-                item
-            })
-            .collect()
+        let profile = power::refresh_profile_cache();
+        let effective_power = ctx.config.effective_power(ctx.state);
+        let mut header = vec![status_hero(
+            &read_supply(),
+            read_uptime(),
+            &session_name(),
+            profile.as_ref(),
+            effective_power.adapt_shell,
+        )];
+        header.extend(quick_chips(profile.as_ref()));
+        if let Ok(mut cached) = self.header.lock() {
+            *cached = header;
+        }
+        build_items_for(profile.as_ref(), ctx)
     }
 
     fn activate(
@@ -285,12 +413,50 @@ impl CommandModule for PowerModule {
         action: ItemAction,
         ctx: &mut ModuleContext<'_>,
     ) -> ModuleOutcome {
-        if action != ItemAction::Select {
-            return ModuleOutcome::Stay(None);
+        if action == ItemAction::Refresh {
+            let _ = power::refresh_profile_cache();
+            return ModuleOutcome::Refresh(None);
         }
         let Some(item) = item else {
             return ModuleOutcome::Stay(None);
         };
+
+        if matches!(action, ItemAction::Increment | ItemAction::Decrement)
+            && item.id.starts_with(PROFILE_PREFIX)
+        {
+            return match power::step_profile(action == ItemAction::Increment) {
+                Ok(p) => {
+                    ModuleOutcome::PowerProfileChanged(Some(format!("Power mode → {}", p.label())))
+                }
+                Err(e) => ModuleOutcome::Error(e),
+            };
+        }
+
+        if action != ItemAction::Select {
+            return ModuleOutcome::Stay(None);
+        }
+
+        if item.id == CHIP_CYCLE_PROFILE {
+            return match power::cycle_profile() {
+                Ok(p) => {
+                    ModuleOutcome::PowerProfileChanged(Some(format!("Power mode → {}", p.label())))
+                }
+                Err(e) => ModuleOutcome::Error(e),
+            };
+        }
+
+        if let Some(profile_id) = item.id.strip_prefix(PROFILE_PREFIX) {
+            let Some(profile) = PowerProfile::parse(profile_id) else {
+                return ModuleOutcome::Error(format!("Unknown power mode `{profile_id}`"));
+            };
+            return match power::set_profile(profile) {
+                Ok(p) => {
+                    ModuleOutcome::PowerProfileChanged(Some(format!("Power mode → {}", p.label())))
+                }
+                Err(e) => ModuleOutcome::Error(e),
+            };
+        }
+
         // Chips answer to their key; their id is `chip:<action>`.
         let id = item.id.strip_prefix(CHIP_PREFIX).unwrap_or(&item.id);
         let Some(power_action) = PowerAction::from_id(id) else {
@@ -337,15 +503,30 @@ mod tests {
         }
     }
 
+    fn sample_profiles(active: PowerProfile) -> PowerProfileState {
+        PowerProfileState {
+            active,
+            available: PowerProfile::ALL.to_vec(),
+            degraded: None,
+            driver: Some("amd_pstate".to_string()),
+        }
+    }
+
     #[test]
     fn chips_use_free_keys_and_only_safe_actions() {
-        for chip in quick_chips() {
+        let state = sample_profiles(PowerProfile::PowerSaver);
+        let chips = quick_chips(Some(&state));
+        assert_eq!(chips.len(), 3);
+        for chip in chips {
             assert_eq!(item_role(&chip), "chip");
             let key = chip.meta["key"].chars().next().unwrap();
             assert!(
                 !RESERVED.contains(key),
                 "chip key `{key}` shadows navigation"
             );
+            if chip.id == CHIP_CYCLE_PROFILE {
+                continue;
+            }
             let action = PowerAction::from_id(chip.id.strip_prefix(CHIP_PREFIX).unwrap())
                 .expect("chip maps to an action");
             assert!(
@@ -364,10 +545,14 @@ mod tests {
             config: &cfg,
             state: &mut state,
         };
-        let items = PowerModule.items(&ModuleContext {
-            config: &cfg,
-            state: &mut RuntimeState::default(),
-        });
+        let module = PowerModule::new();
+        let items = build_items_for(
+            None,
+            &ModuleContext {
+                config: &cfg,
+                state: &mut RuntimeState::default(),
+            },
+        );
         assert_eq!(items.len(), PowerAction::all().len());
         for item in &items {
             assert!(item.meta["keys"].contains("run"));
@@ -375,7 +560,7 @@ mod tests {
             assert_eq!(item.meta.contains_key("tone"), action.is_destructive());
             if action.is_destructive() {
                 assert!(matches!(
-                    PowerModule.activate(Some(item), ItemAction::Select, &mut ctx),
+                    module.activate(Some(item), ItemAction::Select, &mut ctx),
                     ModuleOutcome::Confirm { .. }
                 ));
             }
@@ -385,20 +570,48 @@ mod tests {
     }
 
     #[test]
-    fn hero_summarises_battery_and_mains() {
+    fn power_mode_rows_appear_first_with_active_badge() {
+        let cfg = Config::default();
+        let mut state = RuntimeState::default();
+        let ctx = ModuleContext {
+            config: &cfg,
+            state: &mut state,
+        };
+        let ps = sample_profiles(PowerProfile::PowerSaver);
+        let items = build_items_for(Some(&ps), &ctx);
+        assert_eq!(
+            items.len(),
+            PowerProfile::ALL.len() + PowerAction::all().len()
+        );
+        assert_eq!(items[0].id, "profile:power-saver");
+        assert_eq!(items[0].meta["section"], "Power mode");
+        assert_eq!(items[0].badge.as_deref(), Some("Active"));
+        assert_eq!(items[0].meta["on"], "1");
+        assert_eq!(items[1].id, "profile:balanced");
+        assert_eq!(items[1].badge, None);
+        assert!(items[1].meta["keys"].contains("switch"));
+    }
+
+    #[test]
+    fn hero_summarises_battery_mode_and_mains() {
+        let ps = sample_profiles(PowerProfile::PowerSaver);
         let hero = status_hero(
             &on_battery(82, "Discharging"),
             Some(3 * 3600 + 120),
             "Hyprland",
+            Some(&ps),
+            true,
         );
         assert_eq!(hero.title, "On battery");
         assert_eq!(hero.meta["battery"], "82");
+        assert!(hero.subtitle.contains("shell saving power"));
         let facts = &hero.meta["facts"];
         assert!(facts.contains("Battery\t82%"));
+        assert!(facts.contains("Mode\tPower saver"));
         assert!(facts.contains("Uptime\t3h 2m"));
         assert!(facts.contains("Session\tHyprland"));
 
-        let low = status_hero(&on_battery(9, "Discharging"), None, "—");
+        let low = status_hero(&on_battery(9, "Discharging"), None, "—", None, true);
         assert_eq!(low.title, "Battery is low");
         assert_eq!(low.meta["tone"], "danger");
 
@@ -409,6 +622,8 @@ mod tests {
             },
             Some(90),
             "sway",
+            None,
+            true,
         );
         assert!(mains.meta["facts"].starts_with("Power\tMains"));
         assert!(!mains.meta.contains_key("battery"));

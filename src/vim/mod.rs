@@ -213,6 +213,8 @@ pub enum ExCommand {
     /// `:fw <query>` opens the window finder with the query prefilled.
     FindWindow(String),
     Power(String),
+    /// `:power <power-saver|balanced|performance|cycle>` switches the system power mode.
+    SetPowerProfile(String),
     /// A command a module handles itself (`:docker stop web` → `containers`, `"docker stop web"`).
     ModuleCommand {
         module: String,
@@ -1367,6 +1369,9 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
         },
         "lock" | "sleep" | "suspend" | "hibernate" | "logout" | "reboot" | "restart"
         | "shutdown" | "poweroff" => ExCommand::Power(verb),
+        "power" | "power-mode" | "powermode" if !arg.is_empty() => {
+            ExCommand::SetPowerProfile(arg.to_string())
+        }
         "mute" => ExCommand::ToggleMute,
         "mic-mute" | "micmute" => ExCommand::ToggleMicMute,
         "vol" | "volume" if !arg.is_empty() => ExCommand::SetVolume(arg.to_string()),
@@ -1696,6 +1701,13 @@ const SETTING_COMMANDS: &[(&str, &str, &str, &str)] = &[
 
 /// Power and shell `:` commands: `(insert, label, description, icon, category)`.
 const SHELL_COMMANDS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "power ",
+        ":power <power-saver | balanced | performance | cycle>",
+        "Switch system power mode",
+        "󰾅",
+        "Power",
+    ),
     ("lock", ":lock", "Lock the screen now", "󰌾", "Power"),
     ("sleep", ":sleep", "Suspend system to RAM", "󰤄", "Power"),
     (
@@ -1742,7 +1754,7 @@ fn command_module(insert: &str) -> Option<&'static str> {
         "kill" => "processes",
         "gh" => "github",
         "docker" | "compose" => "containers",
-        "lock" | "sleep" | "hibernate" | "logout" | "reboot" | "shutdown" => "power",
+        "power" | "lock" | "sleep" | "hibernate" | "logout" | "reboot" | "shutdown" => "power",
         _ => return None,
     })
 }
@@ -2463,6 +2475,26 @@ fn complete_arguments(
                     description: desc.to_string(),
                     icon: "󰍬".to_string(),
                     category: "Audio".to_string(),
+                });
+            }
+        }
+        "power" | "power-mode" | "powermode" => {
+            for (val, desc, icon) in [
+                (
+                    "power-saver",
+                    "Save battery (pauses live wallpapers & shell animations)",
+                    "󰌪",
+                ),
+                ("balanced", "Default mix of speed and battery life", "󰾅"),
+                ("performance", "Maximum CPU & platform performance", "󰓅"),
+                ("cycle", "Cycle to the next available power mode", "󰑓"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: icon.to_string(),
+                    category: "Power".to_string(),
                 });
             }
         }
@@ -3356,5 +3388,32 @@ mod tests {
                 action_id: "rm:web".into()
             }
         );
+    }
+
+    #[test]
+    fn power_ex_command_parses_and_completes() {
+        let reg = ModuleRegistry::from_config(&Config::default());
+        assert_eq!(
+            parse_ex_command("power", &reg),
+            ExCommand::OpenModule("power".into())
+        );
+        assert_eq!(
+            parse_ex_command("power saver", &reg),
+            ExCommand::SetPowerProfile("saver".into())
+        );
+        assert_eq!(
+            parse_ex_command("power-mode performance", &reg),
+            ExCommand::SetPowerProfile("performance".into())
+        );
+        assert_eq!(
+            parse_ex_command("power cycle", &reg),
+            ExCommand::SetPowerProfile("cycle".into())
+        );
+
+        let comps = ex_command_completions("power ", &reg, &[]);
+        assert!(comps.iter().any(|c| c.insert_text == "power power-saver"));
+        assert!(comps.iter().any(|c| c.insert_text == "power balanced"));
+        assert!(comps.iter().any(|c| c.insert_text == "power performance"));
+        assert!(comps.iter().any(|c| c.insert_text == "power cycle"));
     }
 }
