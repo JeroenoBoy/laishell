@@ -1,8 +1,14 @@
 //! `x` — Power & session: a status hero (battery or mains, power mode, uptime, session),
 //! single-key chips for cycling power mode and safe actions (lock, sleep), power mode rows
-//! (`power-profiles-daemon` or ACPI `platform_profile`), and one row per session action. Anything
+//! (`power-profiles-daemon` or ACPI `platform_profile`), one row per session action, and the
+//! power settings (adapt the shell to Power saver, keep running with the lid closed). Anything
 //! that ends the session keeps its confirmation prompt.
+//!
+//! The power mode and settings rows are also the `o` Settings › Power page
+//! ([`settings_page_items`], [`settings_activate`]). Settings changes are saved in the runtime
+//! state file (they win over config.yaml) and apply at once.
 
+use crate::config::{PowerSettings, SettingsGroup};
 use crate::modules::{
     BadgeStyle, CommandModule, ItemAction, ModuleContext, ModuleItem, ModuleOutcome,
 };
@@ -10,7 +16,7 @@ use crate::system::monitor;
 use crate::system::power::{
     self, execute_power_action, PowerAction, PowerProfile, PowerProfileState,
 };
-use crate::ui::components::{bit, chip_item, format_facts, format_keys, hero_item};
+use crate::ui::components::{bit, chip_item, format_facts, format_keys, hero_item, switch_item};
 use std::sync::Mutex;
 
 pub struct PowerModule {
@@ -37,6 +43,12 @@ const CHIP_PREFIX: &str = "chip:";
 const CHIP_CYCLE_PROFILE: &str = "chip:cycle-profile";
 /// Id prefix of power profile rows (`profile:power-saver`).
 const PROFILE_PREFIX: &str = "profile:";
+/// Ids of the settings rows.
+const ADAPT_SHELL: &str = "adapt-shell";
+const IGNORE_LID: &str = "ignore-lid";
+const RESET: &str = "reset";
+/// Heading of the settings rows.
+const SETTINGS_SECTION: &str = "Settings";
 
 /// One plain sentence on what the action does (shown as tooltip and in confirmations).
 fn explain(action: PowerAction) -> &'static str {
@@ -285,13 +297,140 @@ fn profile_items(state: &PowerProfileState, adapt_shell: bool) -> Vec<ModuleItem
                 } else {
                     BadgeStyle::Active
                 };
-                item = item.with_badge("Active", style);
+                item = item
+                    .with_badge("Active", style)
+                    .with_meta("keys", format_keys(&[("h/l", "prev/next")]));
             } else {
-                item = item.with_meta("keys", format_keys(&[("↵", "switch")]));
+                item = item.with_meta(
+                    "keys",
+                    format_keys(&[("↵", "switch"), ("h/l", "prev/next")]),
+                );
             }
             item
         })
         .collect()
+}
+
+/// The settings rows: adapt the shell to Power saver, keep running with the lid closed, and a
+/// reset row once something differs from config.yaml.
+fn settings_items(ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
+    let adapt_shell = ctx.config.effective_power(ctx.state).adapt_shell;
+    let ignore_lid = ctx.config.effective_idle(ctx.state).ignore_lid;
+    let mut items = vec![
+        switch_item(
+            ADAPT_SHELL,
+            "Adapt shell to power saver",
+            "Pause live wallpapers, skip shell animations and poll less often in Power saver",
+            "󰌪",
+            adapt_shell,
+            SETTINGS_SECTION,
+        ),
+        switch_item(
+            IGNORE_LID,
+            "Keep running with the lid closed",
+            "Closing the lid leaves the laptop on instead of suspending",
+            "󰌢",
+            ignore_lid,
+            SETTINGS_SECTION,
+        ),
+    ];
+    if !ctx.state.settings.group_is_empty(SettingsGroup::Power) {
+        items.push(
+            ModuleItem::new(RESET, "Reset to config.yaml")
+                .with_subtitle("Forget the power settings changed here")
+                .with_icon("󰑓")
+                .with_section("Reset")
+                .with_meta("tone", "warning")
+                .with_meta("keys", format_keys(&[("↵", "reset")])),
+        );
+    }
+    items
+}
+
+/// The `o` Settings › Power page: power mode rows, then the settings rows.
+pub(crate) fn settings_page_items(ctx: &ModuleContext<'_>) -> Vec<ModuleItem> {
+    let mut items = Vec::new();
+    if let Some(ps) = power::refresh_profile_cache() {
+        let adapt_shell = ctx.config.effective_power(ctx.state).adapt_shell;
+        items.extend(profile_items(&ps, adapt_shell));
+    }
+    items.extend(settings_items(ctx));
+    items
+}
+
+fn profile_changed(result: Result<PowerProfile, String>) -> ModuleOutcome {
+    match result {
+        Ok(p) => ModuleOutcome::PowerProfileChanged(Some(format!("Power mode → {}", p.label()))),
+        Err(e) => ModuleOutcome::Error(e),
+    }
+}
+
+/// Handles the power mode and settings rows (here and on the Settings › Power page); `None`
+/// for any other row.
+pub(crate) fn settings_activate(
+    item: &ModuleItem,
+    action: ItemAction,
+    ctx: &mut ModuleContext<'_>,
+) -> Option<ModuleOutcome> {
+    if let Some(profile_id) = item.id.strip_prefix(PROFILE_PREFIX) {
+        return Some(match action {
+            ItemAction::Increment | ItemAction::Decrement => {
+                profile_changed(power::step_profile(action == ItemAction::Increment))
+            }
+            ItemAction::Select => match PowerProfile::parse(profile_id) {
+                Some(profile) => profile_changed(power::set_profile(profile)),
+                None => ModuleOutcome::Error(format!("Unknown power mode `{profile_id}`")),
+            },
+            _ => ModuleOutcome::Stay(None),
+        });
+    }
+    if !matches!(item.id.as_str(), ADAPT_SHELL | IGNORE_LID | RESET) {
+        return None;
+    }
+    // Switches flip on Enter / Space / h / l; the reset row only on Enter.
+    let adjusts = matches!(
+        action,
+        ItemAction::Select | ItemAction::Toggle | ItemAction::Increment | ItemAction::Decrement
+    );
+    if !adjusts || (item.id == RESET && action != ItemAction::Select) {
+        return Some(ModuleOutcome::Stay(None));
+    }
+
+    let adapt_shell = ctx.config.effective_power(ctx.state).adapt_shell;
+    let ignore_lid = ctx.config.effective_idle(ctx.state).ignore_lid;
+    let s: &mut PowerSettings = &mut ctx.state.settings.power;
+    let message = match item.id.as_str() {
+        ADAPT_SHELL => {
+            let v = !adapt_shell;
+            s.adapt_shell = Some(v);
+            if v {
+                "Shell adapts to Power saver"
+            } else {
+                "Shell keeps full effects in Power saver"
+            }
+        }
+        IGNORE_LID => {
+            let v = !ignore_lid;
+            s.ignore_lid = Some(v);
+            if v {
+                "Closing the lid keeps the laptop on"
+            } else {
+                "Closing the lid does the system default again"
+            }
+        }
+        _ => {
+            *s = PowerSettings::default();
+            "Power settings reset to config.yaml"
+        }
+    };
+    power::set_adapt_shell(ctx.config.effective_power(ctx.state).adapt_shell);
+
+    if let Err(e) = ctx.state.save() {
+        return Some(ModuleOutcome::Error(format!(
+            "Could not save settings: {e}"
+        )));
+    }
+    Some(ModuleOutcome::SettingsChanged(Some(message.to_string())))
 }
 
 fn build_items_for(
@@ -324,6 +463,7 @@ fn build_items_for(
         }
         item
     }));
+    items.extend(settings_items(ctx));
     items
 }
 
@@ -421,15 +561,8 @@ impl CommandModule for PowerModule {
             return ModuleOutcome::Stay(None);
         };
 
-        if matches!(action, ItemAction::Increment | ItemAction::Decrement)
-            && item.id.starts_with(PROFILE_PREFIX)
-        {
-            return match power::step_profile(action == ItemAction::Increment) {
-                Ok(p) => {
-                    ModuleOutcome::PowerProfileChanged(Some(format!("Power mode → {}", p.label())))
-                }
-                Err(e) => ModuleOutcome::Error(e),
-            };
+        if let Some(outcome) = settings_activate(item, action, ctx) {
+            return outcome;
         }
 
         if action != ItemAction::Select {
@@ -437,24 +570,7 @@ impl CommandModule for PowerModule {
         }
 
         if item.id == CHIP_CYCLE_PROFILE {
-            return match power::cycle_profile() {
-                Ok(p) => {
-                    ModuleOutcome::PowerProfileChanged(Some(format!("Power mode → {}", p.label())))
-                }
-                Err(e) => ModuleOutcome::Error(e),
-            };
-        }
-
-        if let Some(profile_id) = item.id.strip_prefix(PROFILE_PREFIX) {
-            let Some(profile) = PowerProfile::parse(profile_id) else {
-                return ModuleOutcome::Error(format!("Unknown power mode `{profile_id}`"));
-            };
-            return match power::set_profile(profile) {
-                Ok(p) => {
-                    ModuleOutcome::PowerProfileChanged(Some(format!("Power mode → {}", p.label())))
-                }
-                Err(e) => ModuleOutcome::Error(e),
-            };
+            return profile_changed(power::cycle_profile());
         }
 
         // Chips answer to their key; their id is `chip:<action>`.
@@ -553,8 +669,12 @@ mod tests {
                 state: &mut RuntimeState::default(),
             },
         );
-        assert_eq!(items.len(), PowerAction::all().len());
-        for item in &items {
+        let session: Vec<_> = items
+            .iter()
+            .filter(|i| i.meta["section"] != SETTINGS_SECTION)
+            .collect();
+        assert_eq!(session.len(), PowerAction::all().len());
+        for item in session {
             assert!(item.meta["keys"].contains("run"));
             let action = PowerAction::from_id(&item.id).unwrap();
             assert_eq!(item.meta.contains_key("tone"), action.is_destructive());
@@ -581,7 +701,7 @@ mod tests {
         let items = build_items_for(Some(&ps), &ctx);
         assert_eq!(
             items.len(),
-            PowerProfile::ALL.len() + PowerAction::all().len()
+            PowerProfile::ALL.len() + PowerAction::all().len() + 2
         );
         assert_eq!(items[0].id, "profile:power-saver");
         assert_eq!(items[0].meta["section"], "Power mode");
@@ -590,6 +710,25 @@ mod tests {
         assert_eq!(items[1].id, "profile:balanced");
         assert_eq!(items[1].badge, None);
         assert!(items[1].meta["keys"].contains("switch"));
+    }
+
+    #[test]
+    fn settings_rows_follow_the_session_actions() {
+        let cfg = Config::default();
+        let mut state = RuntimeState::default();
+        let ctx = ModuleContext {
+            config: &cfg,
+            state: &mut state,
+        };
+        let items = build_items_for(None, &ctx);
+        let tail: Vec<_> = items.iter().rev().take(2).rev().collect();
+        assert_eq!(tail[0].id, ADAPT_SHELL);
+        assert_eq!(tail[0].meta["control_kind"], "switch");
+        assert_eq!(tail[0].meta["on"], "1");
+        assert_eq!(tail[1].id, IGNORE_LID);
+        assert!(tail.iter().all(|i| i.meta["section"] == SETTINGS_SECTION));
+        // Nothing changed yet, so there is nothing to reset.
+        assert!(!items.iter().any(|i| i.id == RESET));
     }
 
     #[test]
