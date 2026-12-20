@@ -428,6 +428,16 @@ fn read_acpi_platform_profile() -> Option<PowerProfileState> {
     parse_platform_profile(&active, &choices)
 }
 
+/// Seeds the cached power profile from ACPI `platform_profile` (a sysfs read) without touching
+/// `powerprofilesctl`. That is a Python script, and at login it also D-Bus-activates
+/// power-profiles-daemon, so calling it before the first frame held the bar back for seconds.
+/// Call [`refresh_profile_cache`] off the main thread afterwards for the authoritative value.
+pub fn seed_profile_cache() {
+    if let Some(state) = read_acpi_platform_profile() {
+        set_cached_profile(Some(state.active));
+    }
+}
+
 /// Refreshes the cached power profile from the system and returns the full state if supported.
 pub fn refresh_profile_cache() -> Option<PowerProfileState> {
     read_profile_state()

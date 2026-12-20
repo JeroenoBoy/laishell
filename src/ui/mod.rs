@@ -59,8 +59,9 @@ pub fn run_daemon(
 
         // Populate power-mode policy before restoring wallpaper so `animation_mode: auto`
         // starts static right away when booted into Power saver.
+        // Seeded from sysfs here; `powerprofilesctl` is queried in the background further down.
         power::set_adapt_shell(config.effective_power(&state).adapt_shell);
-        let _ = power::refresh_profile_cache();
+        power::seed_profile_cache();
 
         // Restore last active wallpaper if enabled
         wallpaper::restore_last_wallpaper(&config.wallpaper, &mut state);
@@ -169,6 +170,23 @@ pub fn run_daemon(
         };
 
         watch_power_profiles(Rc::clone(&sync_power_state));
+
+        // Authoritative profile from power-profiles-daemon, read off the main thread. When it
+        // differs from the sysfs seed, refresh the pill and wallpaper mode, but don't treat
+        // the correction as a profile switch (no profile hook).
+        {
+            let sync_power = Rc::clone(&sync_power_state);
+            let last_profile = Rc::clone(&last_profile);
+            glib::MainContext::default().spawn_local(async move {
+                let seeded = power::cached_profile();
+                let _ = gtk4::gio::spawn_blocking(power::refresh_profile_cache).await;
+                let active = power::cached_profile();
+                if active != seeded {
+                    last_profile.set(active);
+                    sync_power();
+                }
+            });
+        }
 
         // Monitor AC power transitions so `animation_mode: auto` automatically switches between
         // mpvpaper (plugged in, not in Power saver) and hyprpaper (on battery or Power saver).
