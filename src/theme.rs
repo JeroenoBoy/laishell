@@ -1618,6 +1618,7 @@ flowboxchild {{
     css.push_str(&components_css(theme));
     css.push_str(&lock_and_polkit_css(config, theme));
     css.push_str(&notification_css(theme));
+    css.push_str(&weather_popover_css(theme));
 
     let custom_css_path = config_dir().join("custom.css");
     if let Ok(extra) = fs::read_to_string(custom_css_path) {
@@ -2132,6 +2133,226 @@ window.notif-window {{
         danger = p.danger,
         radius = (p.radius + 4).max(14),
         radius_sm = (p.radius * 3 / 4).max(6),
+    )
+}
+
+/// Top-bar weather pill + live Weather Preview Popover (`weather-pop-*`).
+fn weather_popover_css(theme: &NamedTheme) -> String {
+    let p = &theme.palette;
+    format!(
+        r#"
+/* ================= WEATHER BAR & POPOVER ================= */
+.bar-weather {{
+    font-weight: 600;
+    font-feature-settings: "tnum";
+}}
+
+.bar-weather-preview {{
+    background-color: alpha({accent}, 0.22);
+    border: 1px solid alpha({accent}, 0.55);
+    color: {accent};
+    border-radius: 999px;
+    padding: 0 7px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+}}
+
+window.weather-pop-backdrop,
+window.weather-pop-window {{
+    background: transparent;
+}}
+
+.weather-pop-card {{
+    background: {card_bg};
+    border: 1px solid {border};
+    border-radius: {radius_lg}px;
+    padding: 12px;
+    box-shadow: 0 18px 44px alpha(black, 0.45);
+}}
+
+.weather-pop-stage {{
+    border-radius: {radius_sm}px;
+    border: 1px solid {surface};
+    background-color: {bg};
+}}
+
+.weather-pop-hud-pill {{
+    background-color: {hud_bg};
+    border: 1px solid alpha({border}, 0.65);
+    border-radius: {radius_sm}px;
+    padding: 5px 9px;
+}}
+
+.weather-pop-loc {{
+    font-size: 12px;
+    font-weight: 800;
+    color: {fg};
+}}
+
+.weather-pop-meta {{
+    font-size: 10px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+.weather-pop-temp {{
+    font-size: 14px;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.weather-pop-cond {{
+    font-size: 10px;
+    font-weight: 700;
+    color: {accent2};
+}}
+
+.weather-pop-pill {{
+    background-color: {surface};
+    background-image: none;
+    border: 1px solid alpha({border}, 0.70);
+    border-radius: {radius_sm}px;
+    box-shadow: none;
+    outline: none;
+    color: {fg};
+    padding: 5px 10px;
+    min-height: 26px;
+    font-size: 11px;
+    font-weight: 700;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}}
+
+.weather-pop-pill:hover {{
+    background-color: alpha({fg}, 0.08);
+    border-color: {fg_muted};
+}}
+
+.weather-pop-pill.active {{
+    background-color: alpha({accent}, 0.24);
+    border-color: {accent};
+    color: {fg};
+}}
+
+.weather-pop-primary {{
+    background-color: {accent};
+    background-image: none;
+    border: 1px solid {accent};
+    border-radius: {radius_sm}px;
+    box-shadow: none;
+    outline: none;
+    color: {bg};
+    padding: 5px 12px;
+    min-height: 26px;
+    font-size: 11px;
+    font-weight: 800;
+    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}}
+
+.weather-pop-primary:hover {{
+    opacity: 0.92;
+}}
+
+.weather-pop-primary.is-active {{
+    background-color: alpha({success}, 0.22);
+    border-color: {success};
+    color: {success};
+}}
+
+.weather-pop-chip {{
+    background-color: {bg};
+    background-image: none;
+    border: 1px solid {surface};
+    border-radius: 999px;
+    box-shadow: none;
+    outline: none;
+    color: {fg_muted};
+    padding: 3px 6px;
+    min-height: 22px;
+    font-size: 10px;
+    font-weight: 700;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}}
+
+.weather-pop-chip:hover {{
+    color: {fg};
+    border-color: {border};
+}}
+
+.weather-pop-chip.active {{
+    background-color: alpha({accent2}, 0.22);
+    border-color: {accent2};
+    color: {fg};
+}}
+
+.weather-pop-hourly-scroll {{
+    background-color: {bg};
+    border: 1px solid {surface};
+    border-radius: {radius_sm}px;
+    padding: 4px;
+}}
+
+.weather-pop-hr-btn {{
+    background: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: {radius_xs}px;
+    box-shadow: none;
+    outline: none;
+    padding: 5px 8px;
+    min-width: 44px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.weather-pop-hr-btn:hover {{
+    background-color: alpha({fg}, 0.06);
+    border-color: {surface};
+}}
+
+.weather-pop-hr-btn.active {{
+    background-color: alpha({accent}, 0.24);
+    border-color: {accent};
+}}
+
+.weather-pop-hr-time {{
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+.weather-pop-hr-icon {{
+    font-size: 14px;
+    color: {accent2};
+}}
+
+.weather-pop-hr-temp {{
+    font-size: 11px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.weather-pop-empty {{
+    font-size: 11px;
+    color: {fg_muted};
+    padding: 10px 12px;
+}}
+"#,
+        card_bg = hex_to_rgba(&p.bg_alt, p.overlay_opacity.max(0.94)),
+        hud_bg = hex_to_rgba(&p.bg, 0.72),
+        bg = p.bg,
+        border = p.border,
+        surface = p.surface,
+        fg = p.fg,
+        fg_muted = p.fg_muted,
+        accent = p.accent,
+        accent2 = p.accent2,
+        success = p.success,
+        radius_lg = (p.radius + 4).max(14),
+        radius_sm = (p.radius * 3 / 4).max(6),
+        radius_xs = (p.radius / 2).max(4),
     )
 }
 

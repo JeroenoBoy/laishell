@@ -51,7 +51,7 @@ bar:
   # Available built-in widgets:
   # mode_indicator, workspaces, active_window, clock, cpu, memory, storage, temp,
   # battery, power_mode, brightness, refresh_rate, network, bluetooth, audio, wallpaper,
-  # timer, notifications, separator, custom:<id>
+  # weather, timer, notifications, separator, custom:<id>
   left:
     - battery
     - memory
@@ -64,6 +64,7 @@ bar:
     - audio
     - network
     - bluetooth
+    - weather
     - clock
     - mode_indicator
 
@@ -92,6 +93,25 @@ wallpaper:
     atleast: "1920x1080"
     ratios: ""              # e.g. "16x9,16x10"
     download_dir: null      # default: <first directory>/wallhaven
+  weather:                  # live animated pixel-art weather scenes + weather auto-switch for your collection
+    enabled: true           # enables built-in live scenes (`weather:train`, `weather:train-window`, `weather:train-bridge`, `weather:fjord`, `weather:harbor`, `weather:tarn`) & weather fetch
+    auto_switch: false      # automatically pick from your wallpaper collection when weather/day-night changes
+    location: ""            # empty = IP geolocation; or city name (e.g. "Amsterdam" / "Bergen")
+    latitude: null          # optional fixed coordinates (skips geolocation & geocoding)
+    longitude: null
+    temp_unit: c            # c | f | k
+    refresh_minutes: 20     # Open-Meteo poll interval (minimum 5 minutes)
+    # Optional condition -> wallpaper query/path/folder mapping (used when `auto_switch: true`).
+    # Most-specific key wins: `<cond>_<day|night>` -> `<cond>` -> `day`/`night` -> `default`.
+    # Conditions: clear, partly_cloudy, overcast, fog, drizzle, rain, storm, snow, freezing.
+    # If a key is omitted, laishell also checks folders named after the condition under `wallpaper.directories`.
+    # rules:
+    #   clear_day: "weather:train"
+    #   clear_night: "weather:train-bridge"
+    #   rain: "weather:train-window"
+    #   snow: "winter-cabin"
+    #   storm: "weather:fjord"
+    #   default: "weather:harbor"
 
 power:
   lock_cmd: "laishell lock"

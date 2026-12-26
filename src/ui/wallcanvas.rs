@@ -128,6 +128,8 @@ mod imp {
     pub struct WallCanvas {
         pub current: RefCell<Option<gdk::Texture>>,
         pub previous: RefCell<Option<gdk::Texture>>,
+        pub current_nearest: Cell<bool>,
+        pub previous_nearest: Cell<bool>,
         pub fit: Cell<Fit>,
         pub transition: Cell<Option<Transition>>,
         pub progress: Cell<f32>,
@@ -154,6 +156,16 @@ mod imp {
                 return;
             }
             let fit = self.fit.get();
+            let cur_filter = if self.current_nearest.get() {
+                gsk::ScalingFilter::Nearest
+            } else {
+                gsk::ScalingFilter::Linear
+            };
+            let prev_filter = if self.previous_nearest.get() {
+                gsk::ScalingFilter::Nearest
+            } else {
+                gsk::ScalingFilter::Linear
+            };
             snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w, h));
             let previous = self.previous.borrow().clone();
             match (previous, self.transition.get()) {
@@ -163,6 +175,8 @@ mod imp {
                         fit,
                         w,
                         h,
+                        cur_filter,
+                        prev_filter,
                     };
                     frame.transition(t.kind, &prev, &current, self.progress.get());
                 }
@@ -171,8 +185,10 @@ mod imp {
                     fit,
                     w,
                     h,
+                    cur_filter,
+                    prev_filter,
                 }
-                .paint(&current),
+                .paint(&current, cur_filter),
             }
             snapshot.pop();
         }
@@ -202,10 +218,22 @@ impl WallCanvas {
 
     /// Shows `texture`, animating from the current picture with `transition` (or at once).
     pub fn set_picture(&self, texture: &gdk::Texture, fit: Fit, transition: Option<Transition>) {
+        self.set_picture_filtered(texture, fit, false, transition);
+    }
+
+    /// Shows `texture` with explicit nearest-neighbor (pixel art) or linear scaling.
+    pub fn set_picture_filtered(
+        &self,
+        texture: &gdk::Texture,
+        fit: Fit,
+        nearest: bool,
+        transition: Option<Transition>,
+    ) {
         let imp = self.imp();
         imp.generation.set(imp.generation.get() + 1);
         let generation = imp.generation.get();
         imp.fit.set(fit);
+        let prev_nearest = imp.current_nearest.replace(nearest);
         let previous = imp.current.replace(Some(texture.clone()));
 
         let (Some(previous), Some(transition), true) = (previous, transition, self.is_mapped())
@@ -215,6 +243,7 @@ impl WallCanvas {
             self.queue_draw();
             return;
         };
+        imp.previous_nearest.set(prev_nearest);
         imp.previous.replace(Some(previous));
         imp.transition.set(Some(transition));
         imp.progress.set(0.0);
@@ -244,6 +273,16 @@ impl WallCanvas {
             }
         });
     }
+
+    /// Swaps the active texture in-place for live animated scenes (keeps any ongoing transition
+    /// running so transitions reveal an already-animating scene).
+    pub fn update_live_frame(&self, texture: &gdk::Texture, fit: Fit, nearest: bool) {
+        let imp = self.imp();
+        imp.fit.set(fit);
+        imp.current_nearest.set(nearest);
+        imp.current.replace(Some(texture.clone()));
+        self.queue_draw();
+    }
 }
 
 /// One frame's drawing context.
@@ -252,6 +291,8 @@ struct Frame<'a> {
     fit: Fit,
     w: f32,
     h: f32,
+    cur_filter: gsk::ScalingFilter,
+    prev_filter: gsk::ScalingFilter,
 }
 
 impl Frame<'_> {
@@ -259,7 +300,7 @@ impl Frame<'_> {
         graphene::Rect::new(0.0, 0.0, self.w, self.h)
     }
 
-    fn paint(&self, tex: &gdk::Texture) {
+    fn paint(&self, tex: &gdk::Texture, filter: gsk::ScalingFilter) {
         let (tw, th) = (tex.width() as f32, tex.height() as f32);
         let rect = match self.fit {
             Fit::Fill => self.bounds(),
@@ -274,14 +315,13 @@ impl Frame<'_> {
                 graphene::Rect::new((self.w - rw) / 2.0, (self.h - rh) / 2.0, rw, rh)
             }
         };
-        self.s
-            .append_scaled_texture(tex, gsk::ScalingFilter::Linear, &rect);
+        self.s.append_scaled_texture(tex, filter, &rect);
     }
 
     /// Paints scaled by `k` around the centre.
-    fn paint_scaled(&self, tex: &gdk::Texture, k: f32) {
+    fn paint_scaled(&self, tex: &gdk::Texture, filter: gsk::ScalingFilter, k: f32) {
         if (k - 1.0).abs() < 1e-4 {
-            return self.paint(tex);
+            return self.paint(tex, filter);
         }
         self.s.save();
         self.s
@@ -289,14 +329,14 @@ impl Frame<'_> {
         self.s.scale(k, k);
         self.s
             .translate(&graphene::Point::new(-self.w / 2.0, -self.h / 2.0));
-        self.paint(tex);
+        self.paint(tex, filter);
         self.s.restore();
     }
 
-    fn paint_offset(&self, tex: &gdk::Texture, x: f32, y: f32) {
+    fn paint_offset(&self, tex: &gdk::Texture, filter: gsk::ScalingFilter, x: f32, y: f32) {
         self.s.save();
         self.s.translate(&graphene::Point::new(x, y));
-        self.paint(tex);
+        self.paint(tex, filter);
         self.s.restore();
     }
 
@@ -316,13 +356,15 @@ impl Frame<'_> {
         let (w, h) = (self.w, self.h);
         match kind {
             Kind::Fade => {
-                self.paint(prev);
-                self.with_opacity(ease_in_out(p), || self.paint(cur));
+                self.paint(prev, self.prev_filter);
+                self.with_opacity(ease_in_out(p), || self.paint(cur, self.cur_filter));
             }
             Kind::Zoom => {
                 let e = ease_in_out(p);
-                self.paint_scaled(cur, 1.0 + 0.07 * (1.0 - e));
-                self.with_opacity(1.0 - e, || self.paint_scaled(prev, 1.0 + 0.14 * e));
+                self.paint_scaled(cur, self.cur_filter, 1.0 + 0.07 * (1.0 - e));
+                self.with_opacity(1.0 - e, || {
+                    self.paint_scaled(prev, self.prev_filter, 1.0 + 0.14 * e)
+                });
             }
             Kind::Circle { x, y } => {
                 let e = ease_in_out(p);
@@ -332,14 +374,14 @@ impl Frame<'_> {
                     .map(|(px, py)| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt())
                     .fold(0.0, f32::max);
                 let r = e * reach;
-                self.paint(prev);
+                self.paint(prev, self.prev_filter);
                 if r > 0.5 {
                     let circle = gsk::RoundedRect::from_rect(
                         graphene::Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r),
                         r,
                     );
                     self.s.push_rounded_clip(&circle);
-                    self.paint_scaled(cur, 1.0 + 0.06 * (1.0 - e));
+                    self.paint_scaled(cur, self.cur_filter, 1.0 + 0.06 * (1.0 - e));
                     self.s.pop();
                 }
             }
@@ -354,7 +396,7 @@ impl Frame<'_> {
                 let start = graphene::Point::new(cx + dx * edge, cy + dy * edge);
                 let end =
                     graphene::Point::new(cx + dx * (edge + feather), cy + dy * (edge + feather));
-                self.paint(prev);
+                self.paint(prev, self.prev_filter);
                 self.s.push_mask(gsk::MaskMode::Alpha);
                 self.s.append_linear_gradient(
                     &self.bounds(),
@@ -366,13 +408,13 @@ impl Frame<'_> {
                     ],
                 );
                 self.s.pop();
-                self.paint(cur);
+                self.paint(cur, self.cur_filter);
                 self.s.pop();
             }
             Kind::Blinds { vertical, count } => {
                 let n = count.max(1) as f32;
                 let stagger = 0.6 / n;
-                self.paint(prev);
+                self.paint(prev, self.prev_filter);
                 for i in 0..count {
                     let local =
                         (p * (1.0 + (n - 1.0) * stagger) - i as f32 * stagger).clamp(0.0, 1.0);
@@ -388,7 +430,7 @@ impl Frame<'_> {
                         graphene::Rect::new(0.0, i as f32 * sh, w, sh * l + 1.0)
                     };
                     self.s.push_clip(&rect);
-                    self.paint(cur);
+                    self.paint(cur, self.cur_filter);
                     self.s.pop();
                 }
             }
@@ -396,7 +438,7 @@ impl Frame<'_> {
                 let cols = 16usize;
                 let rows = ((cols as f32 * h / w).round() as usize).max(1);
                 let (tw, th) = (w / cols as f32, h / rows as f32);
-                self.paint(prev);
+                self.paint(prev, self.prev_filter);
                 for r in 0..rows {
                     for c in 0..cols {
                         let col = if flip { cols - 1 - c } else { c };
@@ -413,7 +455,7 @@ impl Frame<'_> {
                         let rect =
                             graphene::Rect::new(x + (tw - gw) / 2.0, y + (th - gh) / 2.0, gw, gh);
                         self.s.push_clip(&rect);
-                        self.with_opacity(ease_out(local), || self.paint(cur));
+                        self.with_opacity(ease_out(local), || self.paint(cur, self.cur_filter));
                         self.s.pop();
                     }
                 }
@@ -421,10 +463,10 @@ impl Frame<'_> {
             Kind::Push { dx, dy } => {
                 let e = ease_in_out_cubic(p);
                 // Old picture drifts a third of the way and darkens beneath the incoming one.
-                self.paint_offset(prev, -dx * w * 0.33 * e, -dy * h * 0.33 * e);
+                self.paint_offset(prev, self.prev_filter, -dx * w * 0.33 * e, -dy * h * 0.33 * e);
                 self.s
                     .append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.45 * e), &self.bounds());
-                self.paint_offset(cur, dx * w * (1.0 - e), dy * h * (1.0 - e));
+                self.paint_offset(cur, self.cur_filter, dx * w * (1.0 - e), dy * h * (1.0 - e));
             }
         }
     }

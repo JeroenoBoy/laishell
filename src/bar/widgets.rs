@@ -1,6 +1,6 @@
-use crate::config::{Config, CustomBarWidgetConfig, RuntimeState};
+use crate::config::{Config, CustomBarWidgetConfig, RuntimeState, WeatherWallpaperConfig};
 use crate::ipc::IpcRequest;
-use crate::system::{audio, bluetooth, clock, display, hyprland, power, stats, wifi};
+use crate::system::{audio, bluetooth, clock, display, hyprland, power, stats, weather, weather_scene, wifi};
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -12,6 +12,7 @@ use std::time::Duration;
 pub enum BarAction {
     ToggleOverlay,
     OpenModule(String),
+    ToggleWeatherPopover(String),
     ExecExCommand(String),
     RunShell(String),
 }
@@ -260,6 +261,7 @@ pub struct BuiltBarWidgets {
     refresh_rate_labels: Vec<(String, gtk4::Label)>,
     power_mode_pills: Vec<(gtk4::Button, gtk4::Label)>,
     battery_pills: Vec<(gtk4::Button, gtk4::Label)>,
+    weather_pills: Vec<(gtk4::Button, gtk4::Label, WeatherWallpaperConfig)>,
 }
 
 impl BuiltBarWidgets {
@@ -333,6 +335,12 @@ impl BuiltBarWidgets {
         }
     }
 
+    pub fn refresh_weather(&self) {
+        for (btn, label, cfg) in &self.weather_pills {
+            update_weather_pill(btn, label, cfg);
+        }
+    }
+
     pub fn set_active_window(&self, title: &str) {
         for label in &self.active_window_labels {
             label.set_text(title);
@@ -384,6 +392,7 @@ pub fn build_widget_by_name(
         "bluetooth" | "bt" => Some(build_bluetooth(ctx.action_tx.clone())),
         "audio" | "volume" => Some(build_audio(ctx.action_tx.clone())),
         "wallpaper" => Some(build_wallpaper(ctx.action_tx.clone())),
+        "weather" => Some(build_weather(ctx, handles)),
         "timer" | "stopwatch" | "timers" => Some(build_timer(ctx)),
         "notifications" | "notification" | "notif" => Some(build_notifications(ctx)),
         "separator" | "sep" => {
@@ -1011,7 +1020,13 @@ fn build_wallpaper(action_tx: async_channel::Sender<BarAction>) -> gtk4::Widget 
         let name = state
             .active_wallpaper
             .as_deref()
-            .and_then(|id| id.rsplit('/').next())
+            .map(|id| {
+                if let Some(scene) = weather_scene::WeatherSceneId::parse(id) {
+                    scene.name()
+                } else {
+                    id.rsplit('/').next().unwrap_or("Wallpaper")
+                }
+            })
             .unwrap_or("Wallpaper");
         (format!("󰸉 {name}"), None, None)
     });
@@ -1021,6 +1036,89 @@ fn build_wallpaper(action_tx: async_channel::Sender<BarAction>) -> gtk4::Widget 
         BarAction::OpenModule("wallpaper".to_string()),
     )
     .upcast()
+}
+
+fn update_weather_pill(
+    btn: &gtk4::Button,
+    lbl: &gtk4::Label,
+    cfg: &WeatherWallpaperConfig,
+) {
+    if !cfg.enabled {
+        btn.set_visible(false);
+        return;
+    }
+    btn.set_visible(true);
+    let eff = weather::effective_weather(cfg);
+    let temp = cfg.temp_unit.format(eff.temp_c);
+    let text = if eff.has_live_data || eff.is_preview {
+        format!("{} {temp}", eff.icon())
+    } else {
+        format!("{} --°", eff.icon())
+    };
+    lbl.set_text(&text);
+
+    if eff.is_preview {
+        lbl.add_css_class("bar-weather-preview");
+    } else {
+        lbl.remove_css_class("bar-weather-preview");
+    }
+
+    let mut tip = format!(
+        "{}\n{} · {}\nFeels like {} · Wind {} km/h · Humidity {}%",
+        eff.location_name,
+        eff.condition.label(),
+        temp,
+        cfg.temp_unit.format(eff.apparent_temp_c),
+        eff.wind_kmh.round() as i32,
+        eff.humidity
+    );
+    if let Some(preview_lbl) = eff.preview_label {
+        tip.push_str(&format!("\nPreviewing: {preview_lbl}"));
+    }
+    tip.push_str("\nLeft-click: live weather preview\nRight-click: Wallpapers → Weather");
+    btn.set_tooltip_text(Some(&tip));
+}
+
+fn build_weather(ctx: &BarWidgetContext, handles: &mut BuiltBarWidgets) -> gtk4::Widget {
+    let label = gtk4::Label::new(Some("󰖕 --°"));
+    label.add_css_class("bar-pill");
+    label.add_css_class("bar-weather");
+
+    let wcfg = ctx.config.wallpaper.weather.clone();
+    let btn = make_clickable_pill(
+        &label,
+        ctx.action_tx.clone(),
+        BarAction::ToggleWeatherPopover(ctx.connector.clone()),
+    );
+
+    // Right-click opens Wallpapers -> Weather directly in the command overlay.
+    let rclick = gtk4::GestureClick::builder().button(3).build();
+    let tx_r = ctx.action_tx.clone();
+    rclick.connect_released(move |_, _, _, _| {
+        let _ = tx_r.send_blocking(BarAction::ExecExCommand("weather".to_string()));
+    });
+    btn.add_controller(rclick);
+
+    update_weather_pill(&btn, &label, &wcfg);
+    handles
+        .weather_pills
+        .push((btn.clone(), label.clone(), wcfg.clone()));
+
+    let btn_weak = btn.downgrade();
+    let lbl_weak = label.downgrade();
+    let last_gen = Cell::new(weather::generation());
+    glib::timeout_add_seconds_local(2, move || {
+        let (Some(b), Some(l)) = (btn_weak.upgrade(), lbl_weak.upgrade()) else {
+            return glib::ControlFlow::Break;
+        };
+        let gen = weather::generation();
+        if last_gen.replace(gen) != gen {
+            update_weather_pill(&b, &l, &wcfg);
+        }
+        glib::ControlFlow::Continue
+    });
+
+    btn.upcast()
 }
 
 fn build_custom_widget(
@@ -1146,6 +1244,9 @@ pub fn bar_action_to_ipc(action: BarAction) -> Option<IpcRequest> {
     match action {
         BarAction::ToggleOverlay => Some(IpcRequest::Toggle),
         BarAction::OpenModule(module) => Some(IpcRequest::Open { module }),
+        BarAction::ToggleWeatherPopover(monitor) => Some(IpcRequest::WeatherPopover {
+            monitor: (!monitor.is_empty()).then_some(monitor),
+        }),
         BarAction::ExecExCommand(command) => Some(IpcRequest::Exec { command }),
         BarAction::RunShell(cmd) => {
             let _ = crate::system::spawn_shell_detached(&cmd);

@@ -88,6 +88,11 @@ enum WallpaperCmd {
     ToggleMode,
     /// Rapid-fire through random wallpapers for 5 seconds (needs the running daemon).
     RapidFire,
+    /// Control live weather wallpapers (`train`, `window`, `bridge`, `fjord`, `harbor`, `tarn`, `auto [on|off]`, `refresh`, `status`).
+    Weather {
+        /// Optional action (`train`, `window`, `bridge`, `fjord`, `harbor`, `tarn`, `auto`, `refresh`, `status`).
+        args: Vec<String>,
+    },
     /// List discovered wallpapers.
     List,
 }
@@ -179,13 +184,17 @@ fn handle_wallpaper_cli(action: WallpaperCmd, config_path: Option<PathBuf>) -> R
     match action {
         WallpaperCmd::List => {
             for wp in wallpaper::discover_wallpapers(&cfg.wallpaper) {
-                let kind = match (wp.static_path.is_some(), wp.video_path.is_some()) {
-                    (true, true) => "static+animated",
-                    (true, false) => "static",
-                    (false, true) => "animated",
-                    (false, false) => "none",
+                let kind = if wp.is_weather_scene() {
+                    "live-weather"
+                } else {
+                    match (wp.static_path.is_some(), wp.video_path.is_some()) {
+                        (true, true) => "static+animated",
+                        (true, false) => "static",
+                        (false, true) => "animated",
+                        (false, false) => "none",
+                    }
                 };
-                if !write_line_safe(&format!("{}\t[{}]", wp.id, kind))? {
+                if !write_line_safe(&format!("{}\t[{kind}]", wp.id))? {
                     break;
                 }
             }
@@ -203,6 +212,67 @@ fn handle_wallpaper_cli(action: WallpaperCmd, config_path: Option<PathBuf>) -> R
         }
         WallpaperCmd::RapidFire => dispatch_ipc(&IpcRequest::WallpaperRapidFire)
             .map_err(|e| format!("rapid fire needs the laishell daemon ({e})")),
+        WallpaperCmd::Weather { args } => {
+            let joined = args.join(" ");
+            let trimmed = joined.trim();
+            if trimmed.eq_ignore_ascii_case("status") {
+                let _ = laishell::system::weather::load_cached();
+                let eff = laishell::system::weather::effective_weather(&cfg.wallpaper.weather);
+                let temp = cfg.wallpaper.weather.temp_unit.format(eff.temp_c);
+                let auto =
+                    laishell::system::weather::effective_auto_switch(&cfg.wallpaper.weather, &state);
+                let _ = write_line_safe(&format!(
+                    "{}\t{}\t{}\tauto={}",
+                    eff.location_name,
+                    eff.condition.label(),
+                    temp,
+                    if auto { "on" } else { "off" }
+                ))?;
+                return Ok(());
+            }
+            // Prefer routing to the running daemon so live animation and transitions run inside it.
+            let cmd = if trimmed.is_empty() {
+                "weather".to_string()
+            } else {
+                format!("weather {trimmed}")
+            };
+            if dispatch_ipc(&IpcRequest::Exec { command: cmd }).is_ok() {
+                return Ok(());
+            }
+            // Fallback when daemon is not running: handle scenes, auto-switch, and refresh locally.
+            if let Some(scene) = laishell::system::weather_scene::WeatherSceneId::parse(trimmed) {
+                let _ = laishell::system::weather::load_cached();
+                let msg = wallpaper::apply_weather_scene(scene, &cfg.wallpaper, &mut state)?;
+                let _ = write_line_safe(&msg)?;
+                return Ok(());
+            }
+            if trimmed.eq_ignore_ascii_case("refresh") {
+                let snap = laishell::system::weather::refresh_blocking(&cfg.wallpaper.weather)?;
+                let _ = wallpaper::apply_weather_auto_switch(&cfg.wallpaper, &mut state);
+                let _ = write_line_safe(&format!(
+                    "{}: {} ({})",
+                    snap.location_name,
+                    snap.current.condition.label(),
+                    cfg.wallpaper.weather.temp_unit.format(snap.current.temp_c)
+                ))?;
+                return Ok(());
+            }
+            if trimmed.to_ascii_lowercase().starts_with("auto") {
+                let rest = trimmed[4..].trim().to_ascii_lowercase();
+                let curr =
+                    laishell::system::weather::effective_auto_switch(&cfg.wallpaper.weather, &state);
+                let next = match rest.as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => !curr,
+                };
+                let _ = laishell::system::weather::load_cached();
+                let msg = wallpaper::set_weather_auto_switch(next, &cfg.wallpaper, &mut state)?;
+                let _ = write_line_safe(&msg)?;
+                return Ok(());
+            }
+            Err("Start `laishell daemon` or pass one of: train, window, bridge, fjord, harbor, tarn, auto [on|off], refresh, status".to_string())
+        }
         WallpaperCmd::ToggleMode => {
             let next = wallpaper::effective_animation_mode(&cfg.wallpaper, &state).next();
             state.animation_mode = Some(next);

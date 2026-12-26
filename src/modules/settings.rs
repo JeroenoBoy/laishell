@@ -195,6 +195,7 @@ const WIDGETS: &[(&str, &str, &str)] = &[
     ("bluetooth", "Bluetooth", "󰂯"),
     ("audio", "Volume", "󰕾"),
     ("wallpaper", "Wallpaper", "󰸉"),
+    ("weather", "Weather", "󰖕"),
     ("timer", "Timers & stopwatch", "󰔛"),
     ("notifications", "Notifications", "󰂚"),
     ("mode_indicator", "Mode indicator", "󰌌"),

@@ -1,6 +1,8 @@
 use crate::config::{expand_tilde, home_dir, AnimationMode, RuntimeState, WallpaperConfig};
 use crate::system::spawn_detached;
 use crate::system::stats::is_on_ac_power;
+use crate::system::weather;
+use crate::system::weather_scene::{self, WeatherSceneId};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -13,17 +15,23 @@ const VIDEO_EXTS: &[&str] = &["mp4", "webm", "mkv", "mov", "gif"];
 
 #[derive(Debug, Clone)]
 pub struct WallpaperEntry {
-    /// Stable identifier (e.g. `LaiOS/Cat Waterfall` or relative path).
+    /// Stable identifier (e.g. `LaiOS/Cat Waterfall`, relative path, or `weather:fjord`).
     pub id: String,
     pub name: String,
     pub pack: String,
     pub static_path: Option<PathBuf>,
     pub video_path: Option<PathBuf>,
+    /// Built-in live pixel-art weather scene, rendered directly by `wallfade`.
+    pub weather_scene: Option<WeatherSceneId>,
 }
 
 impl WallpaperEntry {
     pub fn has_animation(&self) -> bool {
-        self.video_path.is_some()
+        self.video_path.is_some() || self.weather_scene.is_some()
+    }
+
+    pub fn is_weather_scene(&self) -> bool {
+        self.weather_scene.is_some()
     }
 
     pub fn preview_path(&self) -> Option<&PathBuf> {
@@ -31,9 +39,29 @@ impl WallpaperEntry {
     }
 }
 
-/// Scans all configured wallpaper directories, supporting both:
-/// 1. Pack folders: `<root>/<pack>/<name>/wallpaper.{png,jpg,webp}` (+ optional `wallpaper.{mp4,webm}`)
-/// 2. Flat/nested media files: `<root>/**/*.(png|jpg|jpeg|webp|mp4|webm)`
+/// Builds a [`WallpaperEntry`] for a built-in live pixel-art weather scene.
+pub fn weather_scene_entry(scene: WeatherSceneId, cfg: &WallpaperConfig) -> WallpaperEntry {
+    let preview = scene.preview_png_path();
+    let static_path = if preview.is_file() {
+        Some(preview)
+    } else {
+        let eff = weather::effective_weather(&cfg.weather);
+        weather_scene::write_preview_png(scene, &eff)
+    };
+    WallpaperEntry {
+        id: scene.id().to_string(),
+        name: scene.name().to_string(),
+        pack: "Live Weather".to_string(),
+        static_path,
+        video_path: None,
+        weather_scene: Some(scene),
+    }
+}
+
+/// Scans all configured wallpaper directories, supporting:
+/// 1. Built-in live pixel-art weather scenes (`weather:fjord`, `weather:harbor`, `weather:tarn`)
+/// 2. Pack folders: `<root>/<pack>/<name>/wallpaper.{png,jpg,webp}` (+ optional `wallpaper.{mp4,webm}`)
+/// 3. Flat/nested media files: `<root>/**/*.(png|jpg|jpeg|webp|mp4|webm)`
 pub fn discover_wallpapers(cfg: &WallpaperConfig) -> Vec<WallpaperEntry> {
     let mut entries: BTreeMap<String, WallpaperEntry> = BTreeMap::new();
 
@@ -45,7 +73,14 @@ pub fn discover_wallpapers(cfg: &WallpaperConfig) -> Vec<WallpaperEntry> {
         scan_directory(&root, &root, &mut entries);
     }
 
-    entries.into_values().collect()
+    let mut result = Vec::with_capacity(entries.len() + WeatherSceneId::ALL.len());
+    if cfg.weather.enabled {
+        for &scene in WeatherSceneId::ALL {
+            result.push(weather_scene_entry(scene, cfg));
+        }
+    }
+    result.extend(entries.into_values());
+    result
 }
 
 fn scan_directory(root: &Path, dir: &Path, out: &mut BTreeMap<String, WallpaperEntry>) {
@@ -108,6 +143,7 @@ fn scan_directory(root: &Path, dir: &Path, out: &mut BTreeMap<String, WallpaperE
                 pack,
                 static_path: pack_static,
                 video_path: pack_video,
+                weather_scene: None,
             },
         );
         return;
@@ -156,6 +192,7 @@ fn scan_directory(root: &Path, dir: &Path, out: &mut BTreeMap<String, WallpaperE
                 pack,
                 static_path,
                 video_path,
+                weather_scene: None,
             },
         );
     }
@@ -283,18 +320,85 @@ fn shuffle<T>(items: &mut [T]) {
     }
 }
 
-/// Applies the given wallpaper entry.
+/// Applies the given wallpaper entry manually.
 ///
-/// Inside the daemon still images are drawn by the shell itself (`ui::wallfade`) so changes
-/// animate, and videos play through `mpvpaper` above that surface. Elsewhere (CLI, tests)
-/// `hyprpaper` or `mpvpaper` is started directly. Cancels a running rapid fire.
+/// Inside the daemon still images and live pixel-art weather scenes are drawn by the shell itself
+/// (`ui::wallfade`) so changes animate, and videos play through `mpvpaper` above that surface.
+/// Elsewhere (CLI, tests) `hyprpaper` or `mpvpaper` is started directly. Cancels a running rapid
+/// fire and pauses weather auto-switch so a manual pick isn't immediately overridden.
 pub fn apply_wallpaper(
     entry: &WallpaperEntry,
     cfg: &WallpaperConfig,
     state: &mut RuntimeState,
 ) -> Result<String, String> {
     RAPID_FIRE_RUN.with(|r| r.set(r.get() + 1));
+    if weather::effective_auto_switch(&cfg.weather, state) {
+        state.weather_auto_switch = Some(false);
+    }
     apply_entry(entry, cfg, state)
+}
+
+/// Applies a built-in live pixel-art weather scene (`weather:fjord`, `weather:harbor`, `weather:tarn`).
+pub fn apply_weather_scene(
+    scene: WeatherSceneId,
+    cfg: &WallpaperConfig,
+    state: &mut RuntimeState,
+) -> Result<String, String> {
+    let entry = weather_scene_entry(scene, cfg);
+    apply_wallpaper(&entry, cfg, state)
+}
+
+/// Evaluates `wallpaper.weather.rules` (and weather folder convention) for the current weather
+/// and transitions to the matched wallpaper if it differs from the currently active one.
+/// Returns `Ok(Some(msg))` when a wallpaper change happened, `Ok(None)` when unchanged or no rule
+/// matched.
+pub fn apply_weather_auto_switch(
+    cfg: &WallpaperConfig,
+    state: &mut RuntimeState,
+) -> Result<Option<String>, String> {
+    if !cfg.weather.enabled || !weather::effective_auto_switch(&cfg.weather, state) {
+        return Ok(None);
+    }
+    let eff = weather::effective_weather(&cfg.weather);
+    let library = discover_wallpapers(cfg);
+    let Some((target_id, matched)) = weather::resolve_auto_switch_target(
+        &cfg.weather,
+        &eff,
+        &library,
+        state.active_wallpaper.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    if state.active_wallpaper.as_deref() == Some(target_id.as_str()) {
+        // Still refresh live weather scene if one is active.
+        crate::ui::wallfade::refresh_live_weather_now(Some(&cfg.weather));
+        return Ok(None);
+    }
+    let Some(entry) = library.into_iter().find(|w| w.id == target_id) else {
+        return Ok(None);
+    };
+    RAPID_FIRE_RUN.with(|r| r.set(r.get() + 1));
+    let msg = apply_entry(&entry, cfg, state)?;
+    Ok(Some(format!("{msg} ({matched})")))
+}
+
+/// Enables or disables weather-driven automatic wallpaper switching and persists the choice.
+pub fn set_weather_auto_switch(
+    enabled: bool,
+    cfg: &WallpaperConfig,
+    state: &mut RuntimeState,
+) -> Result<String, String> {
+    state.weather_auto_switch = Some(enabled);
+    let _ = state.save();
+    if enabled {
+        if let Some(applied) = apply_weather_auto_switch(cfg, state)? {
+            return Ok(format!("Weather auto-switch on · {applied}"));
+        }
+        Ok("Weather auto-switch enabled (add rules in wallpaper.weather.rules or condition folders)"
+            .to_string())
+    } else {
+        Ok("Weather auto-switch paused".to_string())
+    }
 }
 
 fn apply_entry(
@@ -305,6 +409,62 @@ fn apply_entry(
     use crate::ui::wallfade;
 
     let want_animated = should_use_animation(cfg, state);
+    let fit_mode = cfg.hyprpaper_fit_mode.clone();
+
+    if let Some(scene) = entry.weather_scene {
+        let eff = weather::effective_weather(&cfg.weather);
+        let mode_label = if want_animated { "Live" } else { "Static" };
+        let msg = format!("{mode_label} weather scene: {}", scene.name());
+
+        if wallfade::available() {
+            let swap: wallfade::Swap = Box::new(|| {
+                kill_wallpaper_daemons();
+                Ok(())
+            });
+            let _ = wallfade::show_live_weather(
+                scene,
+                &fit_mode,
+                &cfg.transition,
+                want_animated,
+                &cfg.weather,
+                swap,
+            );
+            // Render fresh preview PNG + pywal colors off the UI thread so transition stays smooth.
+            let fit_bg = fit_mode.clone();
+            let eff_bg = eff.clone();
+            std::thread::spawn(move || {
+                if let Some(png) = weather_scene::write_preview_png(scene, &eff_bg) {
+                    let _ = write_hyprpaper_conf(&png, &fit_bg);
+                    let preview_entry = WallpaperEntry {
+                        id: scene.id().to_string(),
+                        name: scene.name().to_string(),
+                        pack: "Live Weather".to_string(),
+                        static_path: Some(png),
+                        video_path: None,
+                        weather_scene: Some(scene),
+                    };
+                    crate::system::wallcolors::generate_for_entry(&preview_entry);
+                }
+            });
+        } else {
+            let png = weather_scene::write_preview_png(scene, &eff)
+                .ok_or_else(|| format!("Failed to render weather scene {}", scene.name()))?;
+            start_hyprpaper(&png, &fit_mode)?;
+            let preview_entry = WallpaperEntry {
+                id: scene.id().to_string(),
+                name: scene.name().to_string(),
+                pack: "Live Weather".to_string(),
+                static_path: Some(png),
+                video_path: None,
+                weather_scene: Some(scene),
+            };
+            crate::system::wallcolors::generate_for_entry(&preview_entry);
+        }
+
+        state.active_wallpaper = Some(entry.id.clone());
+        let _ = state.save();
+        return Ok(msg);
+    }
 
     let (backend, msg) = match (&entry.static_path, &entry.video_path) {
         (_, Some(video)) if want_animated => (
@@ -322,7 +482,6 @@ fn apply_entry(
         (None, None) => return Err("Wallpaper entry has no valid image or video file".to_string()),
     };
 
-    let fit_mode = cfg.hyprpaper_fit_mode.clone();
     if let Some(img) = &entry.static_path {
         // Kept current so a plain `hyprpaper` (e.g. before the shell starts) shows the same image.
         let _ = write_hyprpaper_conf(img, &fit_mode);
@@ -400,6 +559,9 @@ pub fn apply_by_query(
     cfg: &WallpaperConfig,
     state: &mut RuntimeState,
 ) -> Result<String, String> {
+    if let Some(scene) = WeatherSceneId::parse(query) {
+        return apply_weather_scene(scene, cfg, state);
+    }
     let list = discover_wallpapers(cfg);
     let q = query.to_lowercase();
     let found = list
@@ -417,12 +579,22 @@ pub fn restore_last_wallpaper(cfg: &WallpaperConfig, state: &mut RuntimeState) {
     if !cfg.restore_on_start {
         return;
     }
+    if weather::effective_auto_switch(&cfg.weather, state) {
+        if let Ok(Some(_)) = apply_weather_auto_switch(cfg, state) {
+            return;
+        }
+    }
     let Some(active_id) = state.active_wallpaper.clone() else {
         return;
     };
+    if let Some(scene) = WeatherSceneId::parse(&active_id) {
+        let entry = weather_scene_entry(scene, cfg);
+        let _ = apply_entry(&entry, cfg, state);
+        return;
+    }
     let list = discover_wallpapers(cfg);
     if let Some(entry) = list.into_iter().find(|w| w.id == active_id) {
-        let _ = apply_wallpaper(&entry, cfg, state);
+        let _ = apply_entry(&entry, cfg, state);
     }
 }
 
@@ -499,6 +671,9 @@ pub fn delete_wallpaper(
     entry: &WallpaperEntry,
     state: &mut RuntimeState,
 ) -> Result<String, String> {
+    if entry.is_weather_scene() {
+        return Err(format!("{} is a built-in live weather scene", entry.name));
+    }
     let files: Vec<&PathBuf> = entry.static_path.iter().chain(&entry.video_path).collect();
     if files.is_empty() {
         return Err(format!("{} has no files to delete", entry.name));

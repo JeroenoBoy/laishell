@@ -127,6 +127,10 @@ impl BarManager {
         self.handles.refresh_power_profile();
     }
 
+    pub fn refresh_weather(&self) {
+        self.handles.refresh_weather();
+    }
+
     pub fn set_active_window(&self, title: &str) {
         self.handles.set_active_window(title);
     }

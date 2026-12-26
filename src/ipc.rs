@@ -30,6 +30,11 @@ pub enum IpcRequest {
     WallpaperToggleAnimated,
     /// Rapid-fire through random wallpapers (`laishell wallpaper rapid-fire`).
     WallpaperRapidFire,
+    /// Toggle the top-bar weather preview popover (optionally anchored to one monitor).
+    WeatherPopover {
+        #[serde(default)]
+        monitor: Option<String>,
+    },
     /// Lock the session with the built-in lockscreen.
     Lock,
     /// Show the lockscreen without locking (on one monitor, or all).

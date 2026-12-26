@@ -1451,7 +1451,15 @@ pub fn parse_ex_command(raw: &str, registry: &ModuleRegistry) -> ExCommand {
             module: "wallpaper".to_string(),
             args: format!("search {arg}"),
         },
-        "wall" | "wallpaper" | "wp" | "p" if arg.to_lowercase().starts_with("search") => {
+        "weather" => ExCommand::ModuleCommand {
+            module: "wallpaper".to_string(),
+            args: format!("weather {arg}").trim().to_string(),
+        },
+        "wall" | "wallpaper" | "wp" | "p"
+            if arg.to_lowercase().starts_with("search")
+                || arg.to_lowercase() == "weather"
+                || arg.to_lowercase().starts_with("weather ") =>
+        {
             ExCommand::ModuleCommand {
                 module: "wallpaper".to_string(),
                 args: arg.to_string(),
@@ -2204,12 +2212,31 @@ fn complete_arguments(
                 ("random", "Pick a random wallpaper"),
                 ("toggle", "Cycle static / animated playback"),
                 ("rapid", "Rapid-fire through wallpapers for 5 seconds"),
+                ("weather", "Open live weather wallpapers & auto-switch"),
+                ("weather train", "Live Pixel Train · Journey (5 biomes & tunnels)"),
+                ("weather window", "Live Pixel Train · Window Seat (cozy cabin POV)"),
+                ("weather bridge", "Live Pixel Train · Viaduct & Mt. Fuji station"),
+                ("weather fjord", "Live Nordic Fjord weather wallpaper"),
+                ("weather harbor", "Live Harbor Wharves weather wallpaper"),
+                ("weather tarn", "Live Forest Tarn weather wallpaper"),
+                ("weather auto", "Toggle weather-driven collection auto-switch"),
+                ("weather refresh", "Refresh live weather forecast now"),
+                ("weather preview sunset", "Preview Golden Sunset on wallpaper"),
+                ("weather preview rain", "Preview Rainy Day on wallpaper"),
+                ("weather preview snow", "Preview Snowy Night on wallpaper"),
+                ("weather preview storm", "Preview Thunderstorm on wallpaper"),
+                ("weather preview freeze", "Preview Frozen Winter (-8 °C)"),
+                ("weather preview live", "Return from preview to live weather"),
             ] {
                 options.push(CommandCompletion {
                     insert_text: format!("{verb} {val}"),
                     label: format!(":{verb} {val}"),
                     description: desc.to_string(),
-                    icon: "󰒝".to_string(),
+                    icon: if val.starts_with("weather") {
+                        "󰖕".to_string()
+                    } else {
+                        "󰑝".to_string()
+                    },
                     category: "Wallpaper".to_string(),
                 });
             }
@@ -2224,6 +2251,32 @@ fn complete_arguments(
                     });
                 }
             });
+        }
+        "weather" => {
+            for (val, desc) in [
+                ("train", "Apply live Pixel Train · Journey wallpaper"),
+                ("window", "Apply live Pixel Train · Window Seat wallpaper"),
+                ("bridge", "Apply live Pixel Train · Viaduct wallpaper"),
+                ("fjord", "Apply live Nordic Fjord weather wallpaper"),
+                ("harbor", "Apply live Harbor Wharves weather wallpaper"),
+                ("tarn", "Apply live Forest Tarn weather wallpaper"),
+                ("auto", "Toggle weather-driven collection auto-switch"),
+                ("refresh", "Fetch latest weather forecast"),
+                ("preview sunset", "Preview Golden Sunset"),
+                ("preview rain", "Preview Rainy Day"),
+                ("preview snow", "Preview Snowy Night"),
+                ("preview storm", "Preview Thunderstorm"),
+                ("preview freeze", "Preview Frozen Winter (-8 °C)"),
+                ("preview live", "Return to live forecast"),
+            ] {
+                options.push(CommandCompletion {
+                    insert_text: format!("{verb} {val}"),
+                    label: format!(":{verb} {val}"),
+                    description: desc.to_string(),
+                    icon: "󰖕".to_string(),
+                    category: "Weather".to_string(),
+                });
+            }
         }
         "movews" | "wsmove" | "mvws" => {
             let mut push = |val: &str, desc: String| {

@@ -326,6 +326,7 @@ impl Default for BarConfig {
                 "audio".to_string(),
                 "network".to_string(),
                 "bluetooth".to_string(),
+                "weather".to_string(),
                 "clock".to_string(),
                 "mode_indicator".to_string(),
             ],
@@ -413,6 +414,8 @@ pub struct WallpaperConfig {
     pub ac_power_supply: Option<String>,
     /// Online search on wallhaven.cc (`/` … `Search wallhaven.cc` in the picker, `:wh <query>`).
     pub wallhaven: WallhavenConfig,
+    /// Live weather-driven wallpapers (built-in pixel-art scenes + automatic collection switching).
+    pub weather: WeatherWallpaperConfig,
 }
 
 impl Default for WallpaperConfig {
@@ -426,6 +429,81 @@ impl Default for WallpaperConfig {
             mpvpaper_options: "no-audio --loop-file=inf --panscan=1.0".to_string(),
             ac_power_supply: Some("ACAD".to_string()),
             wallhaven: WallhavenConfig::default(),
+            weather: WeatherWallpaperConfig::default(),
+        }
+    }
+}
+
+/// Temperature unit displayed in weather bar pill, popover, and Wallpapers -> Weather view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WeatherTempUnit {
+    #[default]
+    #[serde(alias = "celsius")]
+    C,
+    #[serde(alias = "fahrenheit")]
+    F,
+    #[serde(alias = "kelvin")]
+    K,
+}
+
+impl WeatherTempUnit {
+    pub fn format(self, temp_c: f32) -> String {
+        match self {
+            Self::C => format!("{}°C", temp_c.round() as i32),
+            Self::F => format!("{}°F", (temp_c * 9.0 / 5.0 + 32.0).round() as i32),
+            Self::K => format!("{} K", (temp_c + 273.15).round() as i32),
+        }
+    }
+
+    pub fn format_short(self, temp_c: f32) -> String {
+        match self {
+            Self::C => format!("{}°", temp_c.round() as i32),
+            Self::F => format!("{}°", (temp_c * 9.0 / 5.0 + 32.0).round() as i32),
+            Self::K => format!("{}K", (temp_c + 273.15).round() as i32),
+        }
+    }
+}
+
+/// Weather-reactive wallpaper settings (`wallpaper.weather` in `config.yaml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherWallpaperConfig {
+    /// Fetch live weather in the background for live scenes, auto-switching, and the bar widget.
+    pub enabled: bool,
+    /// Automatically switch wallpapers from your collection (or built-in weather scenes) when
+    /// live weather or day/night changes.
+    pub auto_switch: bool,
+    /// Optional city / place name (e.g. `"Trondheim"` or `"Amsterdam"`). When unset and
+    /// `latitude`/`longitude` are unset, location is auto-detected via IP geolocation.
+    pub location: Option<String>,
+    /// Optional explicit latitude in degrees (-90..90). Must be paired with `longitude`.
+    pub latitude: Option<f64>,
+    /// Optional explicit longitude in degrees (-180..180). Must be paired with `latitude`.
+    pub longitude: Option<f64>,
+    /// Temperature display unit: `c` (default), `f`, or `k`.
+    pub temp_unit: WeatherTempUnit,
+    /// Forecast refresh interval in minutes (minimum 5).
+    pub refresh_minutes: u32,
+    /// Weather-to-wallpaper mapping for `auto_switch`.
+    /// Keys may be specific (`clear_day`, `clear_night`, `rain_night`, `clear_dawn`, `clear_dusk`)
+    /// or general (`clear`, `partly_cloudy`, `cloudy`, `fog`, `rain`, `snow`, `storm`, `day`,
+    /// `night`, `default`). Values may be a wallpaper name/id, pack/folder name, or a built-in
+    /// live scene id (`weather:fjord`, `weather:harbor`, `weather:tarn`).
+    pub rules: HashMap<String, String>,
+}
+
+impl Default for WeatherWallpaperConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_switch: false,
+            location: None,
+            latitude: None,
+            longitude: None,
+            temp_unit: WeatherTempUnit::C,
+            refresh_minutes: 15,
+            rules: HashMap::new(),
         }
     }
 }
@@ -619,6 +697,8 @@ pub struct RuntimeState {
     pub active_theme: Option<String>,
     pub active_wallpaper: Option<String>,
     pub animation_mode: Option<AnimationMode>,
+    /// Runtime override for `wallpaper.weather.auto_switch` (`None` = use config value).
+    pub weather_auto_switch: Option<bool>,
     pub app_launches: HashMap<String, u32>,
     /// Theme colours sent to Hyprland, set from the Hyprland module (`None` = `hyprland.sync_theme`).
     pub hypr_sync_theme: Option<bool>,

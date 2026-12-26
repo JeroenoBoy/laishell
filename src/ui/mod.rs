@@ -11,6 +11,7 @@ pub mod theme_fade;
 mod thumbs;
 pub mod wallcanvas;
 pub mod wallfade;
+pub mod weather_popover;
 pub mod wifi_view;
 
 use crate::bar::widgets::{bar_action_to_ipc, BarAction};
@@ -18,7 +19,7 @@ use crate::bar::BarManager;
 use crate::config::{load_config, RuntimeState};
 use crate::ipc::{self, IpcRequest};
 use crate::modules::ModuleRegistry;
-use crate::system::{hyprland, power, wallcolors, wallpaper};
+use crate::system::{hyprland, power, wallcolors, wallpaper, weather, weather_scene};
 use crate::theme;
 use crate::ui::overlay::{CommandOverlay, OverlaySignal};
 use gtk4::gdk;
@@ -63,10 +64,17 @@ pub fn run_daemon(
         power::set_adapt_shell(config.effective_power(&state).adapt_shell);
         power::seed_profile_cache();
 
+        // Seed cached weather snapshot before restoring wallpaper so `weather:*` live scenes
+        // render immediately with real conditions and astronomical lighting.
+        weather::load_cached();
+
         // Restore last active wallpaper if enabled
         wallpaper::restore_last_wallpaper(&config.wallpaper, &mut state);
         // First run (or wallpaper not restored): give the `pywal` theme colours to show.
         wallcolors::ensure(&config.wallpaper);
+        if config.wallpaper.weather.enabled {
+            weather::refresh_async(config.wallpaper.weather.clone());
+        }
 
         // Build extensible module registry
         let mut registry = ModuleRegistry::from_config(&config);
@@ -123,12 +131,23 @@ pub fn run_daemon(
         // Shortcut hotkeys (`keybinds.shortcuts[].global`) are registered with Hyprland.
         apply_global_hotkeys(&config);
 
-        // Built-in lockscreen (`laishell lock`) and polkit password pop-up.
+        // Built-in lockscreen (`laishell lock`), weather popover, and polkit password pop-up.
+        let weather_popover = {
+            let bar_mgr = Rc::clone(&bar_manager);
+            weather_popover::WeatherPopover::new(
+                ipc_tx.clone(),
+                Rc::new(move || {
+                    bar_mgr.borrow().refresh_weather();
+                }),
+            )
+        };
         let lock_screen = crate::lock::LockScreen::new();
         {
             let ov_ref = Rc::clone(&overlay);
+            let wp_ref = weather_popover.clone();
             lock_screen.connect_started(move || {
                 ov_ref.borrow_mut().close();
+                wp_ref.close();
             });
         }
         let polkit_agent = crate::polkit::PolkitAgent::start(&config.polkit);
@@ -194,6 +213,65 @@ pub fn run_daemon(
             let sync_power = Rc::clone(&sync_power_state);
             glib::timeout_add_seconds_local(5, move || {
                 sync_power();
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Sync bar weather pills, live weather wallpaper canvas, thumbnail previews, and
+        // collection auto-switch whenever weather data or preview state changes.
+        {
+            let cfg_ref = Rc::clone(&current_config);
+            let bar_mgr = Rc::clone(&bar_manager);
+            let last_gen = Cell::new(weather::generation());
+            let last_fetched = Cell::new(
+                weather::current_snapshot()
+                    .map(|s| s.fetched_at)
+                    .unwrap_or(0),
+            );
+            glib::timeout_add_seconds_local(2, move || {
+                let cur_gen = weather::generation();
+                if cur_gen != last_gen.get() {
+                    last_gen.set(cur_gen);
+                    bar_mgr.borrow().refresh_weather();
+                    let cfg = cfg_ref.borrow().clone();
+                    wallfade::refresh_live_weather_now(Some(&cfg.wallpaper.weather));
+                    if cfg.wallpaper.weather.enabled {
+                        let mut st = RuntimeState::load();
+                        let _ = wallpaper::apply_weather_auto_switch(&cfg.wallpaper, &mut st);
+                    }
+                    if let Some(snap) = weather::current_snapshot() {
+                        if snap.fetched_at != last_fetched.get() {
+                            last_fetched.set(snap.fetched_at);
+                            let eff = weather::effective_weather(&cfg.wallpaper.weather);
+                            std::thread::spawn(move || {
+                                weather_scene::refresh_all_previews(&eff);
+                            });
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Periodic forecast refresh + astronomical day/night auto-switch check.
+        {
+            let cfg_ref = Rc::clone(&current_config);
+            glib::timeout_add_seconds_local(60, move || {
+                let cfg = cfg_ref.borrow().clone();
+                if !cfg.wallpaper.weather.enabled {
+                    return glib::ControlFlow::Continue;
+                }
+                let refresh_secs = (cfg.wallpaper.weather.refresh_minutes.max(5) as i64) * 60;
+                let now = chrono::Utc::now().timestamp();
+                let stale = weather::current_snapshot()
+                    .map(|s| now - s.fetched_at >= refresh_secs)
+                    .unwrap_or(true);
+                if stale {
+                    weather::refresh_async(cfg.wallpaper.weather.clone());
+                } else {
+                    let mut st = RuntimeState::load();
+                    let _ = wallpaper::apply_weather_auto_switch(&cfg.wallpaper, &mut st);
+                }
                 glib::ControlFlow::Continue
             });
         }
@@ -298,6 +376,7 @@ pub fn run_daemon(
             let cfg_ref = Rc::clone(&current_config);
             let bar_mgr = Rc::clone(&bar_manager);
             let ov_ref = Rc::clone(&overlay);
+            let wp_ref = weather_popover.clone();
             let app_ref = app.clone();
             let bar_tx = bar_action_tx.clone();
             let cfg_path_reload = resolved_cfg_path.clone();
@@ -338,6 +417,10 @@ pub fn run_daemon(
                                 .update_config(new_cfg.clone(), new_state, new_reg);
                             apply_global_hotkeys(&new_cfg);
                             idle_ctl.reload(&new_cfg);
+                            if new_cfg.wallpaper.weather.enabled {
+                                weather::refresh_async(new_cfg.wallpaper.weather.clone());
+                            }
+                            wallfade::refresh_live_weather_now(Some(&new_cfg.wallpaper.weather));
                             *cfg_ref.borrow_mut() = new_cfg;
                             sync_power();
                         }
@@ -360,6 +443,9 @@ pub fn run_daemon(
                             sync_power();
                         }
                         OverlaySignal::VisibilityChanged(open) => {
+                            if open {
+                                wp_ref.close();
+                            }
                             idle_ctl.set_overlay_open(open);
                             bar_mgr
                                 .borrow()
@@ -373,6 +459,7 @@ pub fn run_daemon(
         // Handle incoming IPC requests (`laishell toggle`, `laishell open wifi`, etc.)
         {
             let ov_ref = Rc::clone(&overlay);
+            let wp_ref = weather_popover.clone();
             let cfg_ref = Rc::clone(&current_config);
             let bar_mgr = Rc::clone(&bar_manager);
             let fader = Rc::clone(&theme_fader);
@@ -391,21 +478,26 @@ pub fn run_daemon(
                 while let Ok(req) = ipc_rx.recv().await {
                     match req {
                         IpcRequest::Toggle => {
+                            wp_ref.close();
                             ov_ref.borrow_mut().toggle(&ov_ref);
                         }
                         IpcRequest::ToggleLeader => {
+                            wp_ref.close();
                             ov_ref.borrow_mut().toggle_leader(&ov_ref);
                         }
                         IpcRequest::Open { module } => {
+                            wp_ref.close();
                             ov_ref.borrow_mut().open_module_direct(&module, &ov_ref);
                         }
                         IpcRequest::Close => {
+                            wp_ref.close();
                             ov_ref.borrow_mut().close();
                         }
                         IpcRequest::Exec { command } => {
                             ov_ref.borrow_mut().execute_ex_raw(&command, &ov_ref);
                         }
                         IpcRequest::OpenCommand { initial } => {
+                            wp_ref.close();
                             ov_ref.borrow_mut().open_command(&initial, &ov_ref);
                         }
                         IpcRequest::Reload => {
@@ -435,6 +527,10 @@ pub fn run_daemon(
                             }
                             apply_global_hotkeys(&new_cfg);
                             idle_ctl.reload(&new_cfg);
+                            if new_cfg.wallpaper.weather.enabled {
+                                weather::refresh_async(new_cfg.wallpaper.weather.clone());
+                            }
+                            wallfade::refresh_live_weather_now(Some(&new_cfg.wallpaper.weather));
                             *cfg_ref.borrow_mut() = new_cfg;
                             sync_power();
                         }
@@ -465,11 +561,17 @@ pub fn run_daemon(
                                 .set(wallpaper::should_use_animation(&cfg.wallpaper, &st));
                             wallpaper::restore_last_wallpaper(&cfg.wallpaper, &mut st);
                         }
+                        IpcRequest::WeatherPopover { monitor } => {
+                            ov_ref.borrow_mut().close();
+                            wp_ref.toggle(&cfg_ref.borrow(), monitor.as_deref());
+                        }
                         IpcRequest::Lock => {
+                            wp_ref.close();
                             ov_ref.borrow_mut().close();
                             lock_screen.lock(&cfg_ref.borrow());
                         }
                         IpcRequest::LockPreview { monitor } => {
+                            wp_ref.close();
                             ov_ref.borrow_mut().close();
                             lock_screen.preview(&cfg_ref.borrow(), monitor.as_deref());
                         }
